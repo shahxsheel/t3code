@@ -85,7 +85,9 @@ model.
   once it has rewritten them, could send the login to another address or turn its shell back on, so
   each adapter pins what matters above both
   ([Claude](../../apps/server/src/agentPool/agents/ClaudePoolAdapter.ts),
-  [Codex](../../apps/server/src/agentPool/agents/CodexPoolAdapter.ts)). The saved sessions it writes
+  [Codex](../../apps/server/src/agentPool/agents/CodexPoolAdapter.ts),
+  [Antigravity](../../apps/server/src/agentPool/agents/AntigravityPoolAdapter.ts), whose own file
+  tools can read its login, so it also checks each file they ask for). The saved sessions it writes
   are read by T3 only through
   [`savedSessions`](../../apps/server/src/agentPool/agents/savedSessions.ts). A new agent needs both.
 - **Local MCP commands belong to one provider session.** Only its current credential can use its

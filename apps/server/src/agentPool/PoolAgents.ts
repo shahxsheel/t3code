@@ -10,6 +10,7 @@ import type { ModelCatalog } from "@t3tools/provider-core/server/ModelCatalog";
 import type { ProviderAdapter } from "@t3tools/provider-core/server/ProviderAdapter";
 import type { ProviderContinuationRequest } from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import type { ProviderEventLoggers } from "@t3tools/provider-core/server/ProviderEventLoggers";
+import type { ProviderHost } from "@t3tools/provider-core/server/ProviderHost";
 import type { PtyAdapter } from "@t3tools/shared/PtyAdapter";
 import type * as Digest from "effect/crypto/Digest";
 import type * as SecureRandom from "effect/crypto/SecureRandom";
@@ -25,6 +26,7 @@ import type * as ServerConfig from "../config.ts";
 import type * as PortScanner from "../preview/PortScanner.ts";
 import type * as ServerSettings from "../serverSettings.ts";
 import type { ConfinedProcess, ConfinedProjectAgent } from "./AgentSandbox.ts";
+import * as AntigravityPoolAgent from "./agents/AntigravityPoolAgent.ts";
 import * as ClaudePoolAgent from "./agents/ClaudePoolAgent.ts";
 import * as CodexPoolAgent from "./agents/CodexPoolAgent.ts";
 
@@ -38,6 +40,7 @@ export type PoolAgentEnv =
   | Path.Path
   | PortScanner.PortDiscovery
   | ProviderEventLoggers
+  | ProviderHost
   | SecureRandom.SecureRandom
   | ServerConfig.ServerConfig
   | ServerSettings.ServerSettingsService;
@@ -112,6 +115,7 @@ export interface PoolAgent {
 }
 
 const agents: Readonly<Record<string, PoolAgent>> = {
+  antigravity: AntigravityPoolAgent.agent,
   claudeAgent: ClaudePoolAgent.agent,
   codex: CodexPoolAgent.agent,
 };

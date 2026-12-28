@@ -1126,6 +1126,7 @@ const layerMakeRoutes = Layer.mergeAll(
   ),
   PoolAgentHost.layerRunning.pipe(
     Layer.provide(PoolAgentHost.layer),
+    Layer.provide(ProviderHostLive.layer),
     Layer.provide(CopyFileTools.layer),
     Layer.provide(IdAllocator.layer),
   ),

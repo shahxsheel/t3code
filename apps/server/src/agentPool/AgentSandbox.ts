@@ -183,6 +183,8 @@ export class AgentSandbox extends Context.Service<
 
 interface AgentProfile {
   readonly testedVersions: ReadonlyArray<string>;
+  /** Its adapter refuses any other version, so such a machine mustn't offer it. */
+  readonly onlyTested?: string;
   /** Programs beside the agent's own that it has to start. Never a shell. */
   readonly helpers: ReadonlyArray<string>;
   /** Its state folder inside HOME. */
@@ -250,6 +252,7 @@ const profiles: Partial<Record<string, AgentProfile>> = {
   },
   antigravity: {
     testedVersions: ["1.6.4"],
+    onlyTested: "Antigravity",
     helpers: [],
     state: ".gemini/antigravity-cli",
     sessions: ["conversations", "brain"],
@@ -947,11 +950,19 @@ const make = Effect.gen(function* () {
 
   const check = Effect.fn("AgentSandbox.check")((input: AgentInstallation) =>
     open(input, "check").pipe(
-      Effect.map(({ installation, version }) => ({
-        version,
-        tested: installation.profile.testedVersions.includes(version),
-        signedIn: installation.signedIn,
-      })),
+      Effect.flatMap(({ installation, version }) => {
+        const { testedVersions, onlyTested } = installation.profile;
+        const tested = testedVersions.includes(version);
+        return onlyTested !== undefined && !tested
+          ? Effect.fail(
+              new AgentSandboxUnavailableError({
+                driver: input.driver,
+                reason: "agent_version_failed",
+                setupStep: `The agent pool only runs ${onlyTested} ${testedVersions.join(" or ")}. Install that version on this machine.`,
+              }),
+            )
+          : Effect.succeed({ version, tested, signedIn: installation.signedIn });
+      }),
       Effect.scoped,
       withError(input.driver),
     ),

@@ -224,7 +224,9 @@ function SharedAgent({
   const ticked = new Set<string>(
     sharing.models.filter((held) => held.instanceId === instanceId).map((held) => held.model),
   );
-  const slugs = provider.models.map((model) => model.slug);
+  // The pool's sign-in can offer other models than this machine's own does.
+  const models = agent.models ?? provider.models;
+  const slugs = models.map((model) => model.slug);
   const sharedCount = slugs.filter((slug) => ticked.has(slug)).length;
   const total = slugs.length;
   const all = total > 0 && sharedCount === total;
@@ -292,7 +294,7 @@ function SharedAgent({
         <div className="border-t border-border/50">
           {total === 0 ? null : (
             <div className="grid gap-x-4 gap-y-2 px-3 py-3 ps-10 sm:grid-cols-2 sm:ps-11">
-              {provider.models.map((model) => (
+              {models.map((model) => (
                 <label key={model.slug} className="flex min-w-0 items-center gap-2 text-sm">
                   <Checkbox
                     checked={ticked.has(model.slug)}

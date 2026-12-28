@@ -33,6 +33,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import { ServerConfig } from "../config.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -388,12 +389,23 @@ const make = Effect.gen(function* () {
           Effect.map(paths.toProject),
         );
 
+      const noLongerShares = (model: string) =>
+        `${member.label} no longer shares ${model} with the pool.`;
+      const using = yield* SubscriptionRef.make<string | undefined>(undefined);
+      yield* Stream.zipLatest(membership.stateChanges, SubscriptionRef.changes(using)).pipe(
+        Stream.runForEach(([, model]) =>
+          Effect.gen(function* () {
+            if (model === undefined || (yield* sharesModel({ instanceId, model }))) return;
+            yield* session.end(ended("not_shared", noLongerShares(model)));
+          }),
+        ),
+        Effect.forkIn(scope),
+      );
       const selection = Effect.fnUntraced(function* (requested: ModelSelection) {
         if (!(yield* sharesModel({ instanceId, model: requested.model }))) {
-          return yield* new PoolCallError({
-            detail: `${member.label} no longer shares ${requested.model} with the pool.`,
-          });
+          return yield* new PoolCallError({ detail: noLongerShares(requested.model) });
         }
+        yield* SubscriptionRef.set(using, requested.model);
         return { ...requested, instanceId };
       });
       const runtimePolicy = Effect.fnUntraced(function* (policy: PoolRunPolicy) {

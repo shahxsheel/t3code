@@ -196,13 +196,22 @@ const make = Effect.gen(function* () {
       let closing = false;
       let providerSession: OrchestrationV2ProviderSession | undefined;
 
-      const explain = (error: PoolSessionEndedError) =>
-        error.reason === "disconnected"
-          ? new PoolSessionEndedError({
-              reason: error.reason,
-              detail: `The connection to ${peer} was lost, so this turn stopped. Its edits so far are in the project. Continue when ${peer} is back online.`,
-            })
-          : error;
+      const explain = Effect.fnUntraced(function* (error: PoolSessionEndedError) {
+        const { reason } = error;
+        if (reason === "disconnected") {
+          return new PoolSessionEndedError({
+            reason,
+            detail: `The connection to ${peer} was lost, so this turn stopped. Its edits so far are in the project. Continue when ${peer} is back online.`,
+          });
+        }
+        // Not when this machine is the one that left.
+        if (reason !== "member_removed" || Option.isNone(yield* membership.state)) return error;
+        const { model } = turn?.input.modelSelection ?? input.modelSelection;
+        return new PoolSessionEndedError({
+          reason,
+          detail: `${peer} no longer shares ${model} with the pool.`,
+        });
+      });
 
       // ── Commands, conflicts and MCP servers ────────────────────────
 
@@ -398,7 +407,8 @@ const make = Effect.gen(function* () {
         answer.pipe(
           Effect.map(fromHost),
           Effect.catchTags({
-            PoolSessionEndedError: (error) => Effect.fail(wrap(explain(error))),
+            PoolSessionEndedError: (error) =>
+              Effect.flatMap(explain(error), (explained) => Effect.fail(wrap(explained))),
             PoolCallError: (error) =>
               error.providerError === undefined
                 ? Effect.fail(wrap(error))
@@ -551,10 +561,7 @@ const make = Effect.gen(function* () {
         });
         Queue.endUnsafe(events);
       });
-      yield* session.ended.pipe(
-        Effect.flatMap((error) => lose(explain(error))),
-        Effect.forkScoped,
-      );
+      yield* session.ended.pipe(Effect.flatMap(explain), Effect.flatMap(lose), Effect.forkScoped);
       yield* session.connected.pipe(
         Stream.changes,
         Stream.runForEach((now) =>
@@ -601,9 +608,10 @@ const make = Effect.gen(function* () {
           turn = started;
           offers.set(runId, start);
           yield* side.beforeTurn.pipe(
-            Effect.mapError((error) =>
-              failed(error._tag === "PoolSessionEndedError" ? explain(error) : error),
-            ),
+            Effect.catchTags({
+              PoolSessionEndedError: (error) => Effect.flatMap(explain(error), Effect.fail),
+            }),
+            Effect.mapError(failed),
             Effect.andThen(
               call(
                 session.call.startTurn(

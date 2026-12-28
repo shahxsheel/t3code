@@ -960,9 +960,10 @@ const make = Effect.gen(function* () {
           hosting = input;
         }),
         () =>
-          Effect.sync(() => {
+          Effect.map(membership.state, (state) => {
             hosting = null;
-            for (const project of projects.values()) endAll(project, "ended");
+            const reason = Option.isNone(state) ? "member_removed" : "ended";
+            for (const project of projects.values()) endAll(project, reason);
           }),
       );
       return yield* Effect.never;

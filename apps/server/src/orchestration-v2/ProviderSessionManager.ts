@@ -3997,15 +3997,29 @@ export const layerWithOptions = (
           Effect.flatMap((isRetired) =>
             !isRetired || shutdownSignal.received
               ? Effect.void
-              : releaseEntry({
-                  providerSessionId,
-                  reason: "manual_shutdown",
-                  detail: `Provider instance ${entry.runtime.instanceId} was reconfigured.`,
-                  // A replacement opened under the same id belongs to the new instance.
-                  keepIf: Ref.get(sessions).pipe(
-                    Effect.map((current) => current.get(key)?.runtime !== entry.runtime),
-                  ),
-                }).pipe(logReleaseFailure(providerSessionId)),
+              : Effect.gen(function* () {
+                  const explained = Option.map(
+                    yield* entry.runtime.retirementError ?? Effect.succeedNone,
+                    (error) => Cause.fail(error),
+                  );
+                  yield* releaseEntry({
+                    providerSessionId,
+                    reason: "manual_shutdown",
+                    ...Option.match(explained, {
+                      onNone: () => ({
+                        detail: `Provider instance ${entry.runtime.instanceId} was reconfigured.`,
+                      }),
+                      onSome: (cause) => ({
+                        detail: makeProviderFailure({ cause }).message,
+                        eventStreamCause: cause,
+                      }),
+                    }),
+                    // A replacement opened under the same id belongs to the new instance.
+                    keepIf: Ref.get(sessions).pipe(
+                      Effect.map((current) => current.get(key)?.runtime !== entry.runtime),
+                    ),
+                  }).pipe(logReleaseFailure(providerSessionId));
+                }),
           ),
           Effect.forkIn(layerScope),
         );

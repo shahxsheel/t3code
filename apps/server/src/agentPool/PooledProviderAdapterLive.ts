@@ -222,6 +222,29 @@ const make = Effect.gen(function* () {
       let closing = false;
       let providerSession: OrchestrationV2ProviderSession | undefined;
 
+      const notShared = () => {
+        const { model } = turn?.input.modelSelection ?? input.modelSelection;
+        return `${peer} no longer shares ${model} with the pool.`;
+      };
+      // Dropping the instance closes this session before the host's own reason gets through.
+      const retirementError = Effect.gen(function* () {
+        const state = yield* membership.state;
+        // Not when this machine is the one that left.
+        if (turn?.active !== true || Option.isNone(state)) return Option.none();
+        const stillShares = PoolMembership.activeMember(
+          state.value,
+          hostedOn.environmentId,
+        )?.sharedModels.some(({ instanceId }) => instanceId === hostedOn.instanceId);
+        if (stillShares === true) return Option.none();
+        return Option.some(
+          new ProviderAdapterEventStreamError({
+            driver,
+            providerSessionId,
+            cause: new PoolSessionEndedError({ reason: "not_shared", detail: notShared() }),
+          }),
+        );
+      });
+
       const explain = Effect.fnUntraced(function* (error: PoolSessionEndedError) {
         const { reason } = error;
         // The host has the turn, so the agent can be asked to continue it.
@@ -239,11 +262,7 @@ const make = Effect.gen(function* () {
         }
         // Not when this machine is the one that left.
         if (reason !== "member_removed" || Option.isNone(yield* membership.state)) return error;
-        const { model } = turn?.input.modelSelection ?? input.modelSelection;
-        return new PoolSessionEndedError({
-          reason,
-          detail: `${peer} no longer shares ${model} with the pool.`,
-        });
+        return new PoolSessionEndedError({ reason, detail: notShared() });
       });
 
       // ── Commands, conflicts and MCP servers ────────────────────────
@@ -803,6 +822,7 @@ const make = Effect.gen(function* () {
         providerSessionId,
         providerSession,
         events: Stream.fromQueue(events),
+        retirementError,
         ...(opened.canResumeAfterRestart === undefined
           ? {}
           : { canResumeAfterRestart: opened.canResumeAfterRestart }),

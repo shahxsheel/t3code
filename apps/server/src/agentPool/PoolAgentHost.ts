@@ -219,7 +219,8 @@ const make = Effect.gen(function* () {
         Effect.map((tools) =>
           tools.map((tool) => ({
             ...tool,
-            call: (given: unknown) => tool.call(given).pipe(Effect.map(paths.toCopy)),
+            call: (given: unknown, callId?: string) =>
+              tool.call(given, callId).pipe(Effect.map(paths.toCopy)),
           })),
         ),
       );
@@ -232,8 +233,15 @@ const make = Effect.gen(function* () {
           );
       const server = yield* makePoolToolServer({
         tools: [...runTools, ...fileTools],
-        forward: (name, message) =>
-          session.send({ type: "mcp", server: name, message: paths.toProject(message) }),
+        forward: (name, client, message) =>
+          session.send({
+            type: "mcp",
+            server: name,
+            client,
+            message: paths.toProject(message),
+          }),
+        close: (name, client) =>
+          session.send({ type: "mcp", server: name, client, message: null, closed: true }),
       }).pipe(
         Effect.provideService(SecureRandom.SecureRandom, random),
         Effect.mapError((error) => ended("failed", error.message)),
@@ -701,7 +709,11 @@ const make = Effect.gen(function* () {
           return Effect.sync(() => {
             const heard: unknown = paths.toCopy(message.message);
             if (typeof heard === "object" && heard !== null && !Array.isArray(heard)) {
-              server.deliver(message.server, heard as Parameters<typeof server.deliver>[1]);
+              server.deliver(
+                message.server,
+                heard as Parameters<typeof server.deliver>[1],
+                message.client,
+              );
             }
           });
         },

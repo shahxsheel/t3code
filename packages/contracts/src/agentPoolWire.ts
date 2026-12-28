@@ -172,7 +172,9 @@ const PoolAttachment = Schema.Struct({
 const PoolMcpMessage = Schema.Struct({
   type: Schema.Literal("mcp"),
   server: TrimmedNonEmptyString,
+  client: TrimmedNonEmptyString,
   message: Schema.Json,
+  closed: Schema.optionalKey(Schema.Boolean),
 });
 
 // `message` is Effect RPC's own encoding, which also carries interruption and stream chunks.
@@ -617,7 +619,7 @@ export const PoolHostRpcs = RpcGroup.make(
 );
 
 export class PoolCommandError extends Schema.TaggedError<PoolCommandError>()("PoolCommandError", {
-  reason: Schema.Literals(["declined", "start_failed", "cwd_missing"]),
+  reason: Schema.Literals(["declined", "start_failed", "cwd_missing", "no_turn"]),
 }) {
   override get message(): string {
     switch (this.reason) {
@@ -627,6 +629,8 @@ export class PoolCommandError extends Schema.TaggedError<PoolCommandError>()("Po
         return "The command could not be started on the project's machine.";
       case "cwd_missing":
         return "The command's folder does not exist in the project.";
+      case "no_turn":
+        return "No turn is running. Start a turn before running a command.";
     }
   }
 }
@@ -690,6 +694,7 @@ export const PoolProjectRpcs = RpcGroup.make(
       command: Schema.String.check(Schema.isMaxLength(MAX_POOL_COMMAND_CHARS)),
       /** Null is the project's folder. */
       cwd: Schema.NullOr(PoolRelativePath),
+      id: Schema.optionalKey(Schema.String),
     },
     success: PoolCommandEvent,
     error: PoolCommandError,

@@ -1,4 +1,4 @@
-import { type ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   type ProviderAuthCancelInput,
   type ProviderAuthCompleteInput,
@@ -35,7 +35,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { AgentSandbox, claudeTokenSecret } from "./AgentSandbox.ts";
+import { AgentSandbox, poolTokenSecret } from "./AgentSandbox.ts";
 import {
   type PoolAgent,
   type PoolAgentInstance,
@@ -123,6 +123,7 @@ export class PoolLogins extends Context.Service<
   }
 >()("t3/agentPool/PoolLogins") {}
 
+const TOKEN_DRIVERS = ["claudeAgent", "cursor"].map((name) => ProviderDriverKind.make(name));
 const sameWindows = Schema.toEquivalence(Schema.Array(ServerProviderUsageWindow));
 
 const make = Effect.gen(function* () {
@@ -254,9 +255,9 @@ const make = Effect.gen(function* () {
         }),
         saveToken: (token) =>
           (token === null
-            ? secrets.remove(claudeTokenSecret(instanceId))
+            ? secrets.remove(poolTokenSecret(resolved.value.driver, instanceId))
             : secrets.set(
-                claudeTokenSecret(instanceId),
+                poolTokenSecret(resolved.value.driver, instanceId),
                 new TextEncoder().encode(Redacted.value(token)),
               )
           ).pipe(
@@ -282,7 +283,9 @@ const make = Effect.gen(function* () {
     );
     controllers.clear();
     for (const instanceId of yield* fileSystem.readDirectory(root)) {
-      yield* secrets.remove(claudeTokenSecret(ProviderInstanceId.make(instanceId)));
+      for (const driver of TOKEN_DRIVERS) {
+        yield* secrets.remove(poolTokenSecret(driver, ProviderInstanceId.make(instanceId)));
+      }
     }
     yield* fileSystem.remove(root, { recursive: true, force: true });
     expired.clear();

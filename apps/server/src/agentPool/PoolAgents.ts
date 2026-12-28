@@ -10,8 +10,12 @@ import type { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import type { ProviderAuthController } from "@t3tools/provider-core/server/auth";
 import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type { McpProviderSessions } from "@t3tools/provider-core/server/McpProviderSessions";
+import type * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import type { ModelCatalog } from "@t3tools/provider-core/server/ModelCatalog";
-import type { ProviderAdapter } from "@t3tools/provider-core/server/ProviderAdapter";
+import type {
+  ProviderAdapter,
+  ProviderAdapterError,
+} from "@t3tools/provider-core/server/ProviderAdapter";
 import type { ProviderContinuationRequest } from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import type { ProviderEventLoggers } from "@t3tools/provider-core/server/ProviderEventLoggers";
 import type { PtyAdapter } from "@t3tools/shared/PtyAdapter";
@@ -31,6 +35,7 @@ import type * as ServerSettings from "../serverSettings.ts";
 import type { ConfinedAgent, ConfinedProcess, ConfinedProjectAgent } from "./AgentSandbox.ts";
 import * as ClaudePoolAgent from "./agents/ClaudePoolAgent.ts";
 import * as CodexPoolAgent from "./agents/CodexPoolAgent.ts";
+import * as GrokPoolAgent from "./agents/GrokPoolAgent.ts";
 
 export type PoolAgentEnv =
   | ChildProcessSpawner.ChildProcessSpawner
@@ -42,6 +47,7 @@ export type PoolAgentEnv =
   | Path.Path
   | PortScanner.PortDiscovery
   | ProviderEventLoggers
+  | ProviderHost.ProviderHost
   | SecureRandom.SecureRandom
   | ServerConfig.ServerConfig
   | ServerSettings.ServerSettingsService;
@@ -115,6 +121,8 @@ export interface PoolAgent {
   ) => Effect.Effect<ProviderAuthController, never, PoolSignInEnv | Scope.Scope>;
   /** Whether a failed turn says that the sign-in no longer works. */
   readonly isSignedOut: (failure: OrchestrationV2ProviderFailure) => boolean;
+  /** For an agent that checks its sign-in before a turn, where only a call can fail. */
+  readonly refusedSignIn?: (error: ProviderAdapterError) => boolean;
   /** False gives it the pool's own tools for reading and searching the copy. */
   readonly readsFiles: boolean;
   readonly probe?: (
@@ -131,6 +139,7 @@ export interface PoolAgent {
 const agents: Readonly<Record<string, PoolAgent>> = {
   claudeAgent: ClaudePoolAgent.agent,
   codex: CodexPoolAgent.agent,
+  cursor: GrokPoolAgent.agent,
 };
 
 export const poolAgentFor = (driver: ProviderDriverKind): PoolAgent | undefined =>

@@ -17,6 +17,8 @@ export function buildMacSandboxProfile(input: {
   readonly trees: ReadonlyArray<string>;
   readonly readOnlyTrees: ReadonlyArray<string>;
   readonly programs: ReadonlyArray<string>;
+  /** Folders whose libraries a program may load, beside the system's own. Never writable. */
+  readonly libraries?: ReadonlyArray<string>;
   readonly metadata: ReadonlyArray<string>;
   /** Codex stops at startup when it can't ask for managed preferences. */
   readonly preferences: boolean;
@@ -79,7 +81,10 @@ export function buildMacSandboxProfile(input: {
     "(deny file-write-create (vnode-type SYMLINK))",
     "(deny file-link)",
     '(allow file-write-data (literal "/dev/null"))',
-    ...pathRule("allow file-map-executable", "subpath", runtimeTrees),
+    ...pathRule("allow file-map-executable", "subpath", [
+      ...runtimeTrees,
+      ...(input.libraries ?? []),
+    ]),
     ...pathRule("allow file-map-executable", "literal", input.programs),
     ...pathRule("allow process-exec", "literal", input.programs),
   ].join("\n");

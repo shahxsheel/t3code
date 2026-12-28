@@ -454,7 +454,23 @@ const make = Effect.gen(function* () {
         call: (runtime: ProviderAdapterSessionRuntime) => Effect.Effect<A, ProviderAdapterError>,
       ) =>
         current.pipe(
-          Effect.flatMap((runtime) => call(runtime).pipe(Effect.mapError(callError))),
+          Effect.flatMap((runtime) =>
+            call(runtime).pipe(
+              Effect.catch((error) =>
+                agent.refusedSignIn?.(error) !== true
+                  ? Effect.fail(callError(error))
+                  : logins
+                      .reportExpired(instanceId)
+                      .pipe(
+                        Effect.andThen(
+                          Effect.fail(
+                            new PoolCallError({ detail: signedOut(agent.name, member.label) }),
+                          ),
+                        ),
+                      ),
+              ),
+            ),
+          ),
           Effect.map(paths.toProject),
         );
 

@@ -200,7 +200,7 @@ describe("AgentSandbox", () => {
       const signedOut = sandbox.confine({ installation, copyRoot, loopbackPort: allowedPort });
       expect((yield* Effect.flip(signedOut)).reason).toBe("sign_in_needed");
       yield* secrets.set(
-        AgentSandbox.claudeTokenSecret(instanceId),
+        AgentSandbox.poolTokenSecret(ProviderDriverKind.make("claudeAgent"), instanceId),
         new TextEncoder().encode("made-up token\n"),
       );
       const agent = yield* sandbox.confine({ installation, copyRoot, loopbackPort: allowedPort });

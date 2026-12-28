@@ -1,6 +1,10 @@
 import { useAtomValue } from "@effect/atom-react";
 import { CommonActions, type StaticScreenProps, useNavigation } from "@react-navigation/native";
-import { formatPoolInvite, parsePoolInvite } from "@t3tools/client-runtime/agent-pool";
+import {
+  formatPoolInvite,
+  machineJoinedSince,
+  parsePoolInvite,
+} from "@t3tools/client-runtime/agent-pool";
 import { toServerClock } from "@t3tools/client-runtime/clock";
 import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
 import type { PoolInvite, PoolStatus } from "@t3tools/contracts/agentPool";
@@ -260,8 +264,14 @@ function PoolMachineSection(props: {
   const leave = usePoolCommand(agentPoolEnvironment.leave);
   const createInvite = usePoolCommand(agentPoolEnvironment.createInvite);
   const cancelInvite = usePoolCommand(agentPoolEnvironment.cancelInvite);
-  const [invite, setInvite] = useState<PoolInvite | null>(null);
+  const [created, setCreated] = useState<{
+    readonly invite: PoolInvite;
+    /** Who was in the pool when it was made. */
+    readonly members: PoolStatus["members"];
+  } | null>(null);
   const [busy, setBusy] = useState(false);
+  const joined = created === null ? null : machineJoinedSince(created.members, pool.members);
+  const invite = joined === null ? (created?.invite ?? null) : null;
   return (
     <>
       <SettingsSection
@@ -286,7 +296,7 @@ function PoolMachineSection(props: {
                 confirmText: gt`Leave pool`,
                 destructive: true,
                 onConfirm: () => {
-                  setInvite(null);
+                  setCreated(null);
                   void leave({ environmentId, input: {} }, gt`Could not leave the pool`);
                 },
               })
@@ -305,6 +315,9 @@ function PoolMachineSection(props: {
           }
           footer={gt`An invite lets one machine in and works for 10 minutes. Any machine in the pool can invite another.`}
         >
+          {joined === null ? null : (
+            <ListRowLayout label={gt`${{ machine: joined.label }} joined.`} />
+          )}
           {invite === null ? (
             <ListActionRow
               icon="person.badge.plus"
@@ -313,12 +326,21 @@ function PoolMachineSection(props: {
               loading={busy}
               onPress={() => {
                 setBusy(true);
+                // Another machine's invite may be the one that was used, leaving ours open.
+                if (created !== null) {
+                  void cancelInvite(
+                    { environmentId, input: { code: created.invite.code } },
+                    gt`Could not cancel the invite`,
+                  );
+                }
                 void createInvite(
                   { environmentId, input: {} },
                   gt`Could not create an invite`,
-                ).then((created) => {
+                ).then((result) => {
                   setBusy(false);
-                  if (created?._tag === "Success") setInvite(created.value);
+                  if (result?._tag === "Success") {
+                    setCreated({ invite: result.value, members: pool.members });
+                  }
                 });
               }}
             />
@@ -327,7 +349,7 @@ function PoolMachineSection(props: {
               environmentId={environmentId}
               invite={invite}
               onClose={(unused) => {
-                setInvite(null);
+                setCreated(null);
                 if (unused) {
                   void cancelInvite(
                     { environmentId, input: { code: invite.code } },

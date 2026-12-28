@@ -166,6 +166,11 @@ export const hasSharedAgent = (
   }>,
 ) => providers.some((provider) => provider.hostedOn !== undefined && provider.enabled);
 
+/** The machine that has appeared since an invite was made, which means the invite was used. */
+export const machineJoinedSince = (before: PoolStatus["members"], members: PoolStatus["members"]) =>
+  members.find((member) => !before.some((known) => known.environmentId === member.environmentId)) ??
+  null;
+
 /** Picker order: this machine's agents, then other machines', each in the order given. */
 export const thisMachineFirst = <T>(
   items: ReadonlyArray<T>,

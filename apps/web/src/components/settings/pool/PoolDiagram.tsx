@@ -56,7 +56,6 @@ export function PoolDiagram({
           />
         ))}
       </ul>
-      <Legend tasks={pool.tasks.some((task) => task.state === "running")} />
     </div>
   );
 }
@@ -315,35 +314,5 @@ function StateMark({
         "!"
       )}
     </span>
-  );
-}
-
-function Legend({ tasks }: { readonly tasks: boolean }) {
-  return (
-    <ul className="mt-4 flex flex-wrap justify-center gap-x-4 gap-y-1.5 text-2xs text-muted-foreground">
-      <li className="flex items-center gap-1.5">
-        <StateMark state="shared" />
-        <T context="an agent other machines of the pool can use">Shared</T>
-      </li>
-      <li className="flex items-center gap-1.5">
-        <StateMark state="not_shared" />
-        <T>Not shared</T>
-      </li>
-      <li className="flex items-center gap-1.5">
-        <StateMark state="unavailable" />
-        <T>Can't be used now</T>
-      </li>
-      {tasks ? (
-        <li className="flex items-center gap-1.5">
-          <span
-            aria-hidden
-            className="flex size-3.5 items-center justify-center rounded-full bg-primary text-3xs font-semibold text-primary-foreground forced-colors:border"
-          >
-            2
-          </span>
-          <T>Tasks running</T>
-        </li>
-      ) : null}
-    </ul>
   );
 }

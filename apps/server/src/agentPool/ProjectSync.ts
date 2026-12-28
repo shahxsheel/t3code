@@ -115,10 +115,13 @@ export class ProjectSyncError extends Schema.TaggedError<ProjectSyncError>()("Pr
         return `${file} changed while it was being synced. Retry when it stops changing.`;
       case "mass_deletion":
         return `The agent's copy of the project lost ${this.lost ?? "many"} of ${this.total ?? "its"} files, so syncing stopped before removing them here. The copy starts over next time.`;
+      // Either machine can be the one that says these.
       case "disk_full":
-        return "The machine this agent runs on has no room for a copy of the project.";
+        return "Couldn't sync the project: a disk is full. Free up space on the project's machine or the agent's.";
       case "file_system":
-        return "Could not sync the project with the machine this agent runs on.";
+        return this.path === undefined
+          ? "Couldn't sync the project between its machine and the agent's."
+          : `Couldn't sync ${this.path} between the project's machine and the agent's.`;
     }
   }
 }

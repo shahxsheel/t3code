@@ -349,6 +349,10 @@ class FolderNames {
     }
   }
 }
+interface RespelledFolder {
+  readonly from: PoolRelativePath;
+  readonly to: PoolRelativePath;
+}
 /** Folder listings by path, for the length of one operation. */
 export type NameCache = Map<string, FolderNames>;
 
@@ -487,35 +491,42 @@ export class PoolTree {
   }
 
   /**
-   * Gives the folders above `path` its spelling where theirs differs only in case or Unicode form,
-   * which is how such a rename arrives: as files leaving one spelling and appearing in the other.
-   * Whatever isn't synced moves along. `inUse` says whether a folder still holds synced files.
+   * The first folder above `path` whose spelling differs from the path's only in case or Unicode
+   * form, which is how such a rename arrives: as files leaving one spelling and appearing in the
+   * other.
    */
-  respell(path: PoolRelativePath, names: NameCache, inUse: (folder: string) => boolean) {
+  misspelled(path: PoolRelativePath, names: NameCache): RespelledFolder | undefined {
     let parent = "";
     for (const name of path.split("/").slice(0, -1)) {
-      const child = this.spelling(poolPath(parent ? `${parent}/${name}` : name), names);
-      if (child === undefined) return;
-      const actual = child.slice(child.lastIndexOf("/") + 1);
-      if (actual !== name) {
-        if (inUse(child)) return;
-        const fd = this.#directory(parent, false);
-        try {
-          // Only a folder: a file or link of that name is in the way for real.
-          NodeFS.closeSync(childDirectory(fd, actual, false));
-          check(native().rename(fd, actual, fd, name));
-        } catch (error) {
-          if (hasCode(error, "ENOENT", "ENOTDIR", "ELOOP") || isUnreadable(error)) return;
-          throw error;
-        } finally {
-          if (fd !== this.#fd) NodeFS.closeSync(fd);
-        }
-        for (const cached of names.keys())
-          if (cached === parent || cached === child || cached.startsWith(`${child}/`))
-            names.delete(cached);
-      }
-      parent = parent ? `${parent}/${name}` : name;
+      const to = poolPath(parent ? `${parent}/${name}` : name);
+      const from = this.spelling(to, names);
+      if (from === undefined) return;
+      if (from !== to) return { from, to };
+      parent = to;
     }
+  }
+
+  /** Gives a misspelled folder its new name. Whatever isn't synced moves along. */
+  respell({ from, to }: RespelledFolder, names: NameCache) {
+    const parent = from.slice(0, Math.max(0, from.lastIndexOf("/")));
+    const actual = from.slice(from.lastIndexOf("/") + 1);
+    const name = to.slice(to.lastIndexOf("/") + 1);
+    let fd: number | undefined;
+    try {
+      fd = this.#directory(parent, false);
+      // Only a folder: a file or link of that name is in the way for real.
+      NodeFS.closeSync(childDirectory(fd, actual, false));
+      check(native().rename(fd, actual, fd, name));
+    } catch (error) {
+      if (hasCode(error, "ENOENT", "ENOTDIR", "ELOOP") || isUnreadable(error)) return false;
+      throw error;
+    } finally {
+      if (fd !== undefined && fd !== this.#fd) NodeFS.closeSync(fd);
+    }
+    for (const cached of names.keys())
+      if (cached === parent || cached === from || cached.startsWith(`${from}/`))
+        names.delete(cached);
+    return true;
   }
 
   /** Whether the path is spelled as the disk spells it. Names that are free also pass. */

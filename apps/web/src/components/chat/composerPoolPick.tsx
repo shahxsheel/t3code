@@ -91,11 +91,13 @@ export function usePoolPickBannerItem(input: {
 export function useRunningPickBannerItem(input: {
   readonly run: PickedModel | null;
   readonly next: PickedModel | null;
+  /** Why `next` can't be used, which also holds the names of what is gone. */
+  readonly nextProblem: PoolPickProblem | null;
   readonly entries: ReadonlyArray<ProviderInstanceEntry>;
   readonly resolve: MessageResolver;
 }): ComposerBannerStackItem | null {
   const gt = useGT();
-  const { run, next, entries } = input;
+  const { run, next, nextProblem, entries } = input;
   if (run === null || next === null) return null;
   const describe = (pick: PickedModel) => {
     const entry = entries.find((candidate) => candidate.instanceId === pick.instanceId);
@@ -108,15 +110,28 @@ export function useRunningPickBannerItem(input: {
       : null;
     const model = entry?.models.find((candidate) => candidate.slug === slug);
     const name = model ? getDisplayModelName(model) : pick.model;
-    return { entry, slug: slug ?? pick.model, label: withMachineLabel(name, entry?.snapshot) };
+    return {
+      entry,
+      slug: slug ?? pick.model,
+      name,
+      label: withMachineLabel(name, entry?.snapshot),
+    };
   };
   const running = describe(run);
-  const picked = describe(next);
+  let picked = describe(next);
   if (run.instanceId === next.instanceId && running.slug === picked.slug) return null;
-  // Two accounts on one machine can name a model alike.
+  if (nextProblem !== null) {
+    const { modelName, machineLabel } = nextProblem;
+    picked = {
+      ...picked,
+      name: modelName,
+      label: machineLabel === null ? modelName : `${modelName} · ${machineLabel}`,
+    };
+  }
+  // Two accounts on one machine can name a model alike. A pooled account's name says where it is.
   const label = (side: typeof running) =>
     running.label === picked.label && side.entry
-      ? `${side.entry.displayName} · ${side.label}`
+      ? `${side.entry.displayName} · ${side.entry.machineLabel ? side.name : side.label}`
       : side.label;
   return {
     id: "running-pick",

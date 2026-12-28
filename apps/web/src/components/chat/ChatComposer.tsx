@@ -3688,6 +3688,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const runningPickItem = useRunningPickBannerItem({
     run: multipleModelSelections === null ? runSelection : null,
     next: nextPicks[0] ?? null,
+    nextProblem: pickProblem,
     entries: providerInstanceEntries,
     resolve: m,
   });

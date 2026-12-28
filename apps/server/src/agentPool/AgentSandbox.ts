@@ -421,17 +421,21 @@ const make = Effect.gen(function* () {
           reason: "agent_not_supported",
         });
       }
-      // The SDK names a folder after the copy's whole path, and a name holds 255 bytes. A copy
-      // is two hashes and `work` under `agent-pool/copies`.
-      const copyPath = path.join(
-        stateDir,
-        "agent-pool",
-        "copies",
-        "0".repeat(64),
-        "0".repeat(64),
-        "work",
+      // The SDK keeps a session's database in a folder named after the copy's whole path, so the
+      // data folder's path is in there twice, and SQLite opens none longer than 512 bytes.
+      const hash = "0".repeat(64);
+      const copy = path.join(stateDir, "agent-pool", "copies", hash, hash, "work");
+      const database = path.join(
+        folder,
+        "sessions",
+        copyKey(copy),
+        "projects",
+        copy.slice(1).replaceAll(path.sep, "-"),
+        "sdk-agent-store",
+        hash,
+        "index.db",
       );
-      if (Buffer.byteLength(copyPath) > 256) {
+      if (Buffer.byteLength(database) > 500) {
         return yield* new AgentSandboxUnavailableError({
           driver,
           reason: "setup_needed",

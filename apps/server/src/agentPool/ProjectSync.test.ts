@@ -92,14 +92,22 @@ const channel = <Message>() =>
     };
   });
 
-const pair = Effect.fn("ProjectSyncTest.pair")(function* (root: string) {
+const pair = Effect.fn("ProjectSyncTest.pair")(function* (
+  root: string,
+  { thread = threadId, host = hostPeer } = {},
+) {
   const service = yield* ProjectSync.ProjectSync;
   const toHost = yield* channel<PoolToHost>();
   const toProject = yield* channel<PoolToProject>();
-  const common = { sessionId, threadId, connected: Stream.succeed(true), ended: Effect.never };
+  const common = {
+    sessionId,
+    threadId: thread,
+    connected: Stream.succeed(true),
+    ended: Effect.never,
+  };
   const projectSession: PoolProjectSession = {
     ...common,
-    peer: hostPeer,
+    peer: host,
     call: {} as PoolProjectSession["call"],
     send: toHost.send,
     settled: toHost.settled,
@@ -701,14 +709,20 @@ it.live("keeps an ignored secret from an agent that edits the ignore file, until
       Effect.gen(function* () {
         yield* write(root, ".gitignore", ".env\nlater\n");
         yield* write(root, ".env", "secret");
-        const visit = (exposeSecrets = false) =>
+        const visit = (exposeSecrets = false, host = hostPeer) =>
           Effect.scoped(
             Effect.gen(function* () {
-              const session = yield* pair(root);
+              // A second thread that is open meanwhile and writes the list too.
+              const other = exposeSecrets
+                ? yield* pair(root, { thread: ThreadId.make("other") })
+                : undefined;
+              const session = yield* pair(root, { host });
               if (exposeSecrets) {
                 yield* write(session.copy.root, ".gitignore", "# nothing\n");
                 yield* session.settle;
                 yield* write(root, "later", "secret");
+                yield* write(other!.copy.root, ".gitignore", "# mine\n");
+                yield* other!.settle;
               }
               yield* session.settle;
               yield* session.project.beforeTurn;
@@ -721,10 +735,10 @@ it.live("keeps an ignored secret from an agent that edits the ignore file, until
           );
         const hidden = [".git", ".gitignore"];
         const exposed = yield* visit(true);
-        assert.equal(yield* read(root, ".gitignore"), "# nothing\n");
         assert.deepEqual(exposed, { copy: hidden, leftOut: [".env", "later"] });
         yield* disk(() => NodeFSP.rm(NodePath.join(root, "later")));
         assert.deepEqual((yield* visit()).copy, hidden);
+        assert.deepEqual((yield* visit(false, EnvironmentId.make("machine-c"))).copy, hidden);
         const service = yield* ProjectSync.ProjectSync;
         const { entries } = yield* service.ignoredFiles({
           projectId,

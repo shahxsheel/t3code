@@ -1313,8 +1313,9 @@ const make = Effect.gen(function* () {
 
   const choiceFile = (project: ProjectId, host: EnvironmentId) =>
     NodePath.join(choices, key(JSON.stringify([project, host])));
-  const withheldFile = (project: ProjectId, host: EnvironmentId) =>
-    `${choiceFile(project, host)}.withheld`;
+  // One per project: an agent on any machine can expose a file to all the others.
+  const withheldFile = (project: ProjectId) => NodePath.join(choices, `${key(project)}.withheld`);
+  const withholding = yield* Semaphore.make(1);
   const rebuildFile = (project: ProjectId, host: EnvironmentId, thread: ThreadId) =>
     NodePath.join(rebuilds, key(JSON.stringify([project, host, thread])));
   const copyDir = (project: EnvironmentId, thread: ThreadId) =>
@@ -1352,8 +1353,20 @@ const make = Effect.gen(function* () {
       return text === undefined ? undefined : parseChoice(text);
     });
 
-  const loadWithheld = (project: ProjectId, host: EnvironmentId) =>
-    io(async () => new Set(parsePaths((await optionalText(withheldFile(project, host))) ?? "[]")));
+  const loadWithheld = (project: ProjectId) =>
+    io(async () => new Set(parsePaths((await optionalText(withheldFile(project))) ?? "[]")));
+
+  /** Adds to what is stored, which other sessions of the project write too. */
+  const saveWithheld = (project: ProjectId, paths: ReadonlySet<PoolRelativePath>) =>
+    loadWithheld(project).pipe(
+      Effect.flatMap((stored) =>
+        io(async () => {
+          await privateDirectory(choices);
+          await atomicText(withheldFile(project), JSON.stringify([...stored.union(paths)]));
+        }),
+      ),
+      withholding.withPermit,
+    );
 
   const requireGit = Effect.fnUntraced(function* (root: string) {
     const result = yield* git
@@ -1372,7 +1385,7 @@ const make = Effect.gen(function* () {
   }: Parameters<ProjectSync["Service"]["ignoredFiles"]>[0]) {
     const choice = yield* loadChoice(projectId, host);
     if (checkOnly && choice) return { entries: [], choice: Option.some(choice), leftOut: [] };
-    const withheld = yield* loadWithheld(projectId, host);
+    const withheld = yield* loadWithheld(projectId);
     return yield* Effect.scoped(
       Effect.gen(function* () {
         const tree = yield* openTree(projectRoot);
@@ -1443,7 +1456,6 @@ const make = Effect.gen(function* () {
       for (const { path } of choice.entries) poolPath(path);
       await privateDirectory(choices);
       await atomicText(choiceFile(choice.projectId, choice.environmentId), JSON.stringify(choice));
-      await NodeFSP.rm(withheldFile(choice.projectId, choice.environmentId), { force: true });
     });
   });
 
@@ -1463,7 +1475,7 @@ const make = Effect.gen(function* () {
     );
     const blobRoot = NodePath.join(directory, "blobs");
     yield* io(() => privateDirectory(blobRoot));
-    const withheld = yield* loadWithheld(projectId, session.peer);
+    const withheld = yield* loadWithheld(projectId);
     const rebuild = rebuildFile(projectId, session.peer, session.threadId);
     return yield* projectSession({
       session,
@@ -1472,10 +1484,7 @@ const make = Effect.gen(function* () {
       rulesDir: NodePath.join(directory, "rules"),
       loadChoice: loadChoice(projectId, session.peer),
       withheld,
-      saveWithheld: io(async () => {
-        await privateDirectory(choices);
-        await atomicText(withheldFile(projectId, session.peer), JSON.stringify([...withheld]));
-      }),
+      saveWithheld: saveWithheld(projectId, withheld),
       rebuild: (yield* io(() => optionalText(rebuild))) ?? null,
       requestRebuild: io(async () => {
         await privateDirectory(rebuilds);

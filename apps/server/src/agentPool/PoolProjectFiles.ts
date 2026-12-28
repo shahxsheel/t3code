@@ -9,6 +9,7 @@ import {
   fdChunks,
   isBlockedPoolPath,
   nameKey,
+  poolPath,
   type PoolTree,
 } from "./PoolFilesystem.ts";
 import {
@@ -326,8 +327,20 @@ export function projectFiles(input: {
     return accepted;
   });
 
+  /**
+   * Whether renaming the folder `from` to `to` would take a file out from under what keeps it
+   * here, as it can where names are case-sensitive.
+   */
+  const exposes = Effect.fnUntraced(function* (from: PoolRelativePath, to: PoolRelativePath) {
+    for (const path of withheld) if (path === from || within(from, path) !== undefined) return true;
+    const hidden = yield* git.ignored(atStart, yield* inside(from));
+    const moved = [...hidden].map((path) => poolPath(`${to}${path.slice(from.length)}`));
+    return (yield* git.ignored(atStart, moved)).size < moved.length;
+  });
+
   return {
     accepted,
+    exposes,
     freeze,
     ignored,
     ignoredEntries,

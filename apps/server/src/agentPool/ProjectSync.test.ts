@@ -844,3 +844,44 @@ it.live("syncs a folder renamed in case only, from either machine", () =>
     ),
   ),
 );
+
+it.live("never exposes or moves ignored files to follow an agent's spelling of a folder", () =>
+  live(
+    fixture((root) =>
+      Effect.gen(function* () {
+        for (const folder of ["config", "Logs"])
+          yield* disk(() => NodeFSP.mkdir(NodePath.join(root, folder)));
+        yield* write(root, ".gitignore", "config/*.env\n*.log\n");
+        yield* write(root, "config/example", "example");
+        yield* write(root, "config/secrets.env", "secret");
+        yield* write(root, "Logs/today.log", "log");
+        const session = yield* pair(root);
+        const settle = session.settle.pipe(Effect.andThen(session.settle));
+        // A new folder of the agent's own isn't a rename of the user's.
+        yield* disk(() => NodeFSP.mkdir(NodePath.join(session.copy.root, "logs")));
+        yield* write(session.copy.root, "logs/new", "new");
+        yield* settle;
+        assert.include(yield* names(root), "Logs");
+        // A rename whose new spelling the ignore rules may not cover.
+        yield* disk(() =>
+          NodeFSP.rename(
+            NodePath.join(session.copy.root, "config"),
+            NodePath.join(session.copy.root, "Config"),
+          ),
+        );
+        yield* settle;
+        yield* session.project.beforeTurn;
+        yield* session.toHost.settled;
+        assert.isFalse(
+          yield* disk(() =>
+            NodeFSP.access(NodePath.join(session.copy.root, "Config/secrets.env")).then(
+              () => true,
+              () => false,
+            ),
+          ),
+        );
+        assert.equal(yield* read(root, "config/secrets.env"), "secret");
+      }),
+    ),
+  ),
+);

@@ -569,15 +569,28 @@ const projectSession = Effect.fn("ProjectSync.projectSession")(function* (input:
   });
   yield* lock.withPermit(start);
 
+  /** Folders a synced file left, where an agent's other spelling is a rename and not its own. */
+  const vacated = new Set<string>();
   const inUse = (folder: string) => {
     for (const path of advertised.keys())
       if (!late.has(path) && path.startsWith(`${folder}/`)) return true;
     return false;
   };
+  const respell = Effect.fnUntraced(function* (path: PoolRelativePath, names: NameCache) {
+    while (true) {
+      const folder = yield* io(async () => tree.misspelled(path, names), path);
+      if (!folder || !vacated.has(folder.from) || inUse(folder.from)) return;
+      const exposes = yield* files
+        .exposes(folder.from, folder.to)
+        .pipe(Effect.mapError((cause) => syncError(cause)));
+      if (exposes) return;
+      if (!(yield* io(async () => tree.respell(folder, names), path))) return;
+    }
+  });
   const mergeFile = Effect.fnUntraced(function* (change: PoolFileChange, names: NameCache) {
     const { path, base, file: agent } = change;
     const refused = { path, file: null, conflict: true, refused: true };
-    if (agent) yield* io(async () => tree.respell(path, names, inUse), path);
+    if (agent) yield* respell(path, names);
     for (let attempt = 0; attempt < 4; attempt++) {
       // Another spelling of a name can open a file the agent may not have.
       if (!(yield* io(async () => tree.exact(path, names), path)))
@@ -705,6 +718,8 @@ const projectSession = Effect.fn("ProjectSync.projectSession")(function* (input:
               );
               yield* Queue.offer(conflicts, conflict);
             }
+            if (!result.file && advertised.has(change.path) && !late.has(change.path))
+              withParents(change.path, (path) => (vacated.add(path), false));
             setFile(advertised, change.path, result.file);
             merged.push(result);
           }
@@ -917,7 +932,13 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
     const settled: JournalEntry = held ? { path, file, blocked: true } : { path, file };
     // Whatever can't be replaced now is taken for the agent's edit, which the project judges.
     let entry: JournalEntry = { path, file, editBase: expected ?? null };
-    if (wanted) yield* io(async () => tree.respell(path, names, inUse), path);
+    if (wanted)
+      yield* io(async () => {
+        // The copy holds nothing of the user's, so only synced files keep a folder's name.
+        let folder = tree.misspelled(path, names);
+        while (folder && !inUse(folder.from) && tree.respell(folder, names))
+          folder = tree.misspelled(path, names);
+      }, path);
     // A file to delete whose folder was since renamed in case only is gone already.
     const gone = !wanted && !(yield* io(async () => tree.exact(path, names), path));
     if (gone) entry = settled;
@@ -1428,7 +1449,8 @@ const make = Effect.gen(function* () {
           const known = new Set(listed.map(({ path }) => path));
           // Exposed by an agent's edit to an ignore file. The answer given here settles them.
           for (const path of withheld) {
-            if (withParents(path, (path) => known.has(path))) continue;
+            // What led to it may be a file or a link by now.
+            if (withParents(path, (path) => known.has(path)) || tree.parentBlocked(path)) continue;
             const entry = size(path);
             if (entry) listed.push({ path, directory: entry.kind === "directory" });
           }

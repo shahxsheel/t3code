@@ -220,7 +220,8 @@ const make = Effect.gen(function* () {
         Effect.map((tools) =>
           tools.map((tool) => ({
             ...tool,
-            call: (given: unknown) => tool.call(given).pipe(Effect.map(paths.toCopy)),
+            call: (given: unknown, callId?: string) =>
+              tool.call(given, callId).pipe(Effect.map(paths.toCopy)),
           })),
         ),
       );

@@ -683,6 +683,7 @@ export const PoolProjectRpcs = RpcGroup.make(
       command: Schema.String.check(Schema.isMaxLength(MAX_POOL_COMMAND_CHARS)),
       /** Null is the project's folder. */
       cwd: Schema.NullOr(PoolRelativePath),
+      id: Schema.optionalKey(Schema.String),
     },
     success: PoolCommandEvent,
     error: PoolCommandError,

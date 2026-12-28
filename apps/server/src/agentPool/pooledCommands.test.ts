@@ -19,7 +19,7 @@ import { makePooledCommands } from "./pooledCommands.ts";
 
 const driver = ProviderDriverKind.make("agentPool");
 const turnItem = Schema.decodeUnknownSync(Schema.toType(OrchestrationV2TurnItem));
-const runTool = (id: string, command: string): ProviderAdapterEvent => ({
+const runTool = (id: string, command: string, cwd?: string): ProviderAdapterEvent => ({
   type: "turn_item.updated",
   driver,
   turnItem: turnItem({
@@ -39,7 +39,7 @@ const runTool = (id: string, command: string): ProviderAdapterEvent => ({
     updatedAt: DateTime.makeUnsafe(0),
     type: "dynamic_tool",
     toolName: "mcp__t3-project__run_command",
-    input: { command },
+    input: cwd === undefined ? { command } : { command, cwd },
   }),
 });
 
@@ -85,6 +85,45 @@ it.effect("in Ask first, a command runs only once the user accepts it", () =>
     assert.equal((yield* answered("rm -rf .", "decline"))._tag, "Failure");
     assert.deepEqual(ran, ["make"]);
     assert.isFalse(commands.isRunning());
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(IdAllocator.layer.pipe(Layer.provideMerge(NodeCrypto.layer))),
+  ),
+);
+
+it.effect("pairs identical commands with the folder they ran in", () =>
+  Effect.gen(function* () {
+    const events = yield* Queue.unbounded<ProviderAdapterEvent>();
+    const commands = yield* makePooledCommands({
+      driver,
+      providerSessionId: ProviderSessionId.make("session"),
+      emit: (event) => Queue.offerUnsafe(events, event),
+      isActive: () => true,
+      asksFirst: () => false,
+      stopTurn: Effect.void,
+      execute: ({ cwd }) =>
+        Stream.make(
+          { type: "output" as const, stream: "stdout" as const, text: cwd ?? "root" },
+          { type: "exited" as const, exitCode: 0 },
+        ),
+    });
+    commands.show(runTool("row-a", "pwd", "a"));
+    commands.show(runTool("row-b", "pwd", "b"));
+    yield* commands.run({ command: "pwd", cwd: "b" }).pipe(Stream.runDrain);
+    yield* commands.run({ command: "pwd", cwd: "a" }).pipe(Stream.runDrain);
+    const outputs = new Map<string, string>();
+    let event = yield* Queue.poll(events);
+    while (event._tag === "Some") {
+      if (
+        event.value.type === "turn_item.updated" &&
+        event.value.turnItem.type === "command_execution"
+      ) {
+        outputs.set(event.value.turnItem.id, event.value.turnItem.output ?? "");
+      }
+      event = yield* Queue.poll(events);
+    }
+    assert.equal(outputs.get("row-a"), "a");
+    assert.equal(outputs.get("row-b"), "b");
   }).pipe(
     Effect.scoped,
     Effect.provide(IdAllocator.layer.pipe(Layer.provideMerge(NodeCrypto.layer))),

@@ -381,7 +381,8 @@ const make = Effect.gen(function* () {
           }),
           answerApprovalRequests: ({ message, approved }) =>
             mcpSessions.answerApprovalRequests(threadId, message, approved),
-          runCommand: ({ command, cwd: folder }) => commands.run({ command, cwd: folder }),
+          runCommand: ({ command, cwd: folder, id }) =>
+            commands.run({ command, cwd: folder, ...(id === undefined ? {} : { id }) }),
         },
       });
 

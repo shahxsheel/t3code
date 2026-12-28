@@ -30,6 +30,8 @@ class PoolToolServerError extends Schema.TaggedError<PoolToolServerError>()("Poo
 type JsonRpc = Readonly<Record<string, Schema.Json>>;
 const isMessage = (value: unknown): value is JsonRpc =>
   Predicate.isObject(value) && !Array.isArray(value);
+const idOf = (value: unknown) =>
+  typeof value === "string" ? value : typeof value === "number" ? String(value) : undefined;
 const MessageJson = Schema.fromJsonString(Schema.Unknown);
 const decodeJson = Schema.decodeUnknownExit(MessageJson);
 const encodeJson = Schema.encodeSync(MessageJson);
@@ -110,7 +112,7 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
       return undefined;
     }
     const fiber = runFork(
-      tool.call(params.arguments).pipe(
+      tool.call(params.arguments, idOf(message.id)).pipe(
         Effect.exit,
         Effect.flatMap((exit) =>
           Effect.sync(() => {

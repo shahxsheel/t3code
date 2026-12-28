@@ -9,6 +9,7 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as Layer from "effect/Layer";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 const SESSION_HEADER = "mcp-session-id";
@@ -19,6 +20,9 @@ interface ClientState {
   sessionId: string | undefined;
   protocolVersion: string | undefined;
   used: number;
+  /** The client's own `initialize`, to start over with when the server forgets the session. */
+  hello?: Schema.Json;
+  readonly renewing: Semaphore.Semaphore;
 }
 
 interface Upstream {
@@ -88,6 +92,7 @@ export const makePoolMcpUpstreams = Effect.fn("PoolMcpUpstreams.make")(function*
       sessionId: undefined,
       protocolVersion: undefined,
       used: ++used,
+      renewing: Semaphore.makeUnsafe(1),
     };
     upstream.clients.set(client, created);
     return created;
@@ -98,18 +103,40 @@ export const makePoolMcpUpstreams = Effect.fn("PoolMcpUpstreams.make")(function*
       const state = stateOf(upstream, client);
       const id = requestId(message);
       let answered = id === undefined;
-      const response = yield* HttpClientRequest.post(upstream.url).pipe(
-        HttpClientRequest.setHeaders({
-          accept: "application/json, text/event-stream",
-          ...upstream.headers,
-          ...(state.sessionId === undefined ? {} : { [SESSION_HEADER]: state.sessionId }),
-          ...(state.protocolVersion === undefined
-            ? {}
-            : { "mcp-protocol-version": state.protocolVersion }),
-        }),
-        HttpClientRequest.bodyJson(message),
-        Effect.flatMap(http.execute),
-      );
+      const exchange = (body: Schema.Json, session: string | undefined) =>
+        HttpClientRequest.post(upstream.url).pipe(
+          HttpClientRequest.setHeaders({
+            accept: "application/json, text/event-stream",
+            ...upstream.headers,
+            ...(session === undefined ? {} : { [SESSION_HEADER]: session }),
+            ...(state.protocolVersion === undefined
+              ? {}
+              : { "mcp-protocol-version": state.protocolVersion }),
+          }),
+          HttpClientRequest.bodyJson(body),
+          Effect.flatMap(http.execute),
+        );
+      if (Predicate.isObject(message) && message.method === "initialize") {
+        state.hello = message;
+        state.sessionId = undefined;
+      }
+      const sent = state.sessionId;
+      let response = yield* exchange(message, sent);
+      // The server forgot the session, as after a restart. The agent can't see that from here, so
+      // start the next one for it.
+      const { hello } = state;
+      if (response.status === 404 && sent !== undefined && hello !== undefined) {
+        yield* Effect.gen(function* () {
+          if (state.sessionId !== sent) return;
+          const started = yield* exchange(hello, undefined);
+          yield* started.text;
+          const session = started.headers[SESSION_HEADER];
+          const ready = { jsonrpc: "2.0", method: "notifications/initialized" };
+          yield* (yield* exchange(ready, session)).text;
+          state.sessionId = session;
+        }).pipe(state.renewing.withPermits(1));
+        response = yield* exchange(message, state.sessionId);
+      }
       state.sessionId = response.headers[SESSION_HEADER] ?? state.sessionId;
       const deliver = Effect.fnUntraced(function* (text: string) {
         const decoded = yield* decodeMessages(text);

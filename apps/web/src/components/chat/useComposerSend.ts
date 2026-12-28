@@ -704,7 +704,14 @@ export function useComposerSend(input: ComposerSendInput) {
       );
       return true;
     };
-    if (onSideChat && sendCtx && sideChatCommand && sideChatDisabledReason === null) {
+    if (
+      onSideChat &&
+      sendCtx &&
+      sideChatCommand &&
+      sideChatDisabledReason === null &&
+      !sendCtx.poolPickBlocked &&
+      !sendCtx.steerOnlyReason
+    ) {
       const replyTo =
         useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.replyTo ?? null;
       const prompt = withReplyReference(sideChatCommand.prompt, replyTo);
@@ -844,6 +851,20 @@ export function useComposerSend(input: ComposerSendInput) {
     }
     if (!sendCtx?.providerAvailable) {
       notifyDirectAnnotationAttached();
+      return;
+    }
+    // A model about to be taken away only takes guidance for the task it is running.
+    if (sendCtx.steerOnlyReason && dispatchMode !== "steer") {
+      notifyDirectAnnotationAttached();
+      if (!directAnnotation) {
+        toastManager.add(
+          stackedThreadToast({
+            type: "warning",
+            title: sendCtx.steerOnlyReason,
+            description: m(msg("Only guidance for the running task can be sent with this model.")),
+          }),
+        );
+      }
       return;
     }
     const multipleModelSelections = sendCtx.multipleModelSelections;

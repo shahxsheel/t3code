@@ -1,3 +1,5 @@
+import { withMachineLabel } from "@t3tools/client-runtime/agent-pool";
+import { providerBrandDriver } from "@t3tools/client-runtime/state/provider-instance-display";
 import { useAtomValue } from "@effect/atom-react";
 import { AuthProvidersManageScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
@@ -190,9 +192,12 @@ export function ThreadDetailsUsage({
         {groups.map(({ key, group, limits, weeklyLimits }) => {
           const { driver, accountLabel, window: first } = group[0];
           const pool = "members" in first ? first : null;
-          const label =
-            (driver === provider?.driver && !pool && provider?.displayName?.trim()) ||
-            (driver ? (providerClients.get(driver)?.label ?? driver) : gt`Usage limits`);
+          const ownName = driver === provider?.driver && !pool && provider?.displayName?.trim();
+          const label = ownName
+            ? withMachineLabel(ownName, provider)
+            : driver
+              ? (providerClients.get(driver)?.label ?? driver)
+              : gt`Usage limits`;
           const count = pool?.columns.length ?? 1;
           const [weekly] = weeklyLimits;
           const summary = weekly ? [weekly] : limits.length > 3 ? limits.slice(0, 2) : limits;
@@ -209,7 +214,11 @@ export function ThreadDetailsUsage({
               <CollapsibleTrigger render={<ThreadDetailsControl />} className="group/limits">
                 {driver ? (
                   <ProviderInstanceIcon
-                    driverKind={driver}
+                    driverKind={
+                      driver === provider?.driver && provider
+                        ? providerBrandDriver(provider)
+                        : driver
+                    }
                     displayName={label}
                     iconClassName="size-4"
                   />

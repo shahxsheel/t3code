@@ -339,6 +339,7 @@ function sameSidebarProviderEntries(
       other === undefined ||
       other.driverKind !== entry.driverKind ||
       other.brandDriverKind !== entry.brandDriverKind ||
+      other.machineLabel !== entry.machineLabel ||
       other.enabled !== entry.enabled ||
       other.displayName !== entry.displayName ||
       other.accentColor !== entry.accentColor ||

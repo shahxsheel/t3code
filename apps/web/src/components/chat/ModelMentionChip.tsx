@@ -1,3 +1,4 @@
+import { withMachineLabel } from "@t3tools/client-runtime/agent-pool";
 import { useGT } from "gt-react";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
@@ -47,7 +48,7 @@ const modelMentionPresentationAtom = Atom.family((key: string) =>
     );
     if (!entry) return null;
     const next: ModelMentionPresentation = {
-      label: getDisplayModelName(option),
+      label: withMachineLabel(getDisplayModelName(option), provider),
       providerLabel: option.subProvider ?? entry.displayName,
       driverKind: entry.brandDriverKind ?? entry.driverKind,
       providerDisplayName: entry.displayName,

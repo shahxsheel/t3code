@@ -1,3 +1,4 @@
+import { withMachineLabel } from "@t3tools/client-runtime/agent-pool";
 import { rankComposerModelMentions } from "@t3tools/client-runtime/composer-model-mentions";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 
@@ -39,7 +40,9 @@ export function matchComposerModelItems(input: {
     acpRegistryAgentId: entry.acpRegistryAgentId,
     acpRegistryIconUrl: entry.acpRegistryIconUrl,
     label: getDisplayModelName(option),
-    description: option.subProvider ?? entry.displayName,
+    description: option.subProvider
+      ? withMachineLabel(option.subProvider, entry.snapshot)
+      : entry.displayName,
     modelSearchText: searchText,
   }));
 }

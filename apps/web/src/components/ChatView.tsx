@@ -1,3 +1,4 @@
+import { withMachineLabel } from "@t3tools/client-runtime/agent-pool";
 import {
   POOL_CONTINUE_MESSAGE,
   poolContinueOffer,
@@ -304,7 +305,6 @@ import { useDeadlinePassed, useNowAfter, useNowAfterDeadlines } from "../hooks/u
 import { usePanelAnimationSettings, usePanelPresence } from "../panelAnimations";
 import { useNewThreadHandler } from "../hooks/useHandleNewThread";
 import { useNewThreadAgentSpace } from "../state/agentSpace";
-import { isInstanceInAgentSpace } from "@t3tools/client-runtime/state/agent-space";
 import { useWorktreeRepositoryChoices } from "../hooks/useWorktreeRepositoryChoices";
 import { useRememberedWorktreeRepositories } from "../worktreeRepositoryChoiceStore";
 import { useActiveCopyReferenceReader } from "../hooks/useActiveCopyReferenceTarget";
@@ -1678,12 +1678,8 @@ export default function ChatView(props: ChatViewProps) {
     !threadHasStarted(activeThread) && !composerModelSelectionExplicit,
   );
   const { selectedProviderEntry, requestedDriverKind } = resolveComposerProviderSelection({
-    entries:
-      newThreadSpace.space === "both"
-        ? providerInstanceEntries
-        : providerInstanceEntries.filter((entry) =>
-            isInstanceInAgentSpace(entry.instanceId, newThreadSpace.space),
-          ),
+    entries: providerInstanceEntries,
+    space: newThreadSpace.space,
     candidateInstanceIds: [
       selectedProviderByThreadId,
       activeRuntime?.providerInstanceId,
@@ -2215,9 +2211,12 @@ export default function ChatView(props: ChatViewProps) {
   const providerSubagentCatalogModel = providerSubagentModels.find(
     (model) => model.slug === providerSubagentModelSlug,
   );
-  const providerSubagentModelLabel = providerSubagentCatalogModel
-    ? getTriggerDisplayModelName(providerSubagentCatalogModel, selectedProviderEntry?.driverKind)
-    : formatModelSlugName(activeThread?.modelSelection.model ?? "");
+  const providerSubagentModelLabel = withMachineLabel(
+    providerSubagentCatalogModel
+      ? getTriggerDisplayModelName(providerSubagentCatalogModel, selectedProviderEntry?.driverKind)
+      : formatModelSlugName(activeThread?.modelSelection.model ?? ""),
+    selectedProviderEntry?.snapshot,
+  );
   const providerSubagentEffortLabel =
     activeThread === undefined
       ? null

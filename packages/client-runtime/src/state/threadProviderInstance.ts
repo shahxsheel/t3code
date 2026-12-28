@@ -19,6 +19,8 @@ export interface ThreadRowProviderInstance {
   readonly accentColor?: string | undefined;
   readonly showBadge: boolean;
   readonly initials: string;
+  /** Set for another machine's agent. */
+  readonly machineLabel?: string | undefined;
 }
 
 /** Scope by environment; default instance ids name different accounts on different servers. */
@@ -46,6 +48,7 @@ export function resolveThreadProviderInstance(
     accentColor: entry.accentColor,
     showBadge: shouldShowInstanceBadge(entry, entries),
     initials: resolveProviderInstanceInitials(entry, entries),
+    ...(snapshot.hostedOn ? { machineLabel: snapshot.hostedOn.label } : {}),
   };
 }
 

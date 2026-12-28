@@ -40,6 +40,8 @@ For Grok Build, sign in with your browser or paste an API key.
 
 On the other machine, open a thread in your project and pick a model in the model picker. A shared agent is named after its machine, such as **Claude · mac-mini**. Its usage counts against the account on that machine.
 
+The machine's name also stays on the model button under the message box and on the agent's models. If the machine stops sharing what you picked, T3 Code keeps it picked, says why, and waits for you to choose another. It never switches for you. While a task runs, you see what it runs on and what your next message will use.
+
 The first time a project uses a machine, T3 Code asks which files Git ignores should go along. Choose **Choose files**, review the ticks, and save.
 
 > [!WARNING]

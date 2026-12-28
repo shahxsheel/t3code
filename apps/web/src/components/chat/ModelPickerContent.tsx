@@ -550,12 +550,30 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     });
   };
 
+  /** A model its machine is about to stop sharing takes no new work. */
+  const endingOn = (instanceId: ProviderInstanceId, model: string) => {
+    const hostedOn = instanceEntries.find((entry) => entry.instanceId === instanceId)?.snapshot
+      .hostedOn;
+    return hostedOn?.endingModels?.includes(model) ? hostedOn.label : null;
+  };
+  const disabledReasonFor = (instanceId: ProviderInstanceId, model: string) => {
+    const machine = endingOn(instanceId, model);
+    // A picked one of several models can still be unticked.
+    if (
+      machine !== null &&
+      !props.selectedModels?.some((held) => held.instanceId === instanceId && held.model === model)
+    ) {
+      return gt`${{ machine }} is about to stop sharing this model.`;
+    }
+    return getModelDisabledReason?.(instanceId, model) ?? null;
+  };
+
   const handleModelSelect = (
     modelSlug: string,
     instanceId: ProviderInstanceId,
     additive = false,
   ): string | null => {
-    if (getModelDisabledReason?.(instanceId, modelSlug)) {
+    if (disabledReasonFor(instanceId, modelSlug)) {
       return null;
     }
     const options = modelOptionsByInstance.get(instanceId);
@@ -870,7 +888,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   });
 
   const modelJumpModelKeys = visibleModels
-    .filter((model) => !getModelDisabledReason?.(model.instanceId, model.slug))
+    .filter((model) => !disabledReasonFor(model.instanceId, model.slug))
     .slice(0, MODEL_PICKER_JUMP_KEYBINDING_COMMANDS.length)
     .map((model) => modelPickerModelKey(model.instanceId, model.slug));
   const allItemKeys = ((): string[] => [
@@ -1003,6 +1021,8 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         ref={pickerContentRef}
         className={cn(
           "relative flex w-screen max-w-90 flex-row overflow-hidden",
+          // Rows of another machine's models also name it.
+          instanceEntries.some((entry) => entry.machineLabel) && "sm:max-w-108",
           props.docked ? "max-sm:h-56 max-sm:w-full max-sm:max-w-none" : "max-h-86.5",
         )}
         // Docked, the popup sets the height; a minimum here would overflow short windows.
@@ -1253,8 +1273,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                 if (!model) {
                   return null;
                 }
-                const disabledReason =
-                  getModelDisabledReason?.(model.instanceId, model.slug) ?? null;
+                const disabledReason = disabledReasonFor(model.instanceId, model.slug);
                 return (
                   <ModelListRow
                     key={modelKey}
@@ -1265,6 +1284,8 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                     instanceId={model.instanceId}
                     driverKind={model.brandDriverKind ?? model.driverKind}
                     providerDisplayName={model.instanceDisplayName}
+                    machineLabel={entryByInstanceId.get(model.instanceId)?.snapshot.hostedOn?.label}
+                    ending={endingOn(model.instanceId, model.slug) !== null}
                     providerAccentColor={model.instanceAccentColor}
                     acpRegistryAgentId={model.acpRegistryAgentId}
                     acpRegistryIconUrl={model.acpRegistryIconUrl}

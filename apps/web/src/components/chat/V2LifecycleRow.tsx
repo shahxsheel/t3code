@@ -1,3 +1,4 @@
+import { withMachineLabel } from "@t3tools/client-runtime/agent-pool";
 import { T, Var, msg, useGT, useMessages, type Msg } from "gt-react";
 import { textDirection } from "~/textDirection";
 import { runStopReasonLabel } from "@t3tools/client-runtime/contract-labels";
@@ -919,6 +920,7 @@ function HandoffEndpoint(props: {
       : model !== undefined && model.length > 0
         ? model
         : (entry?.displayName ?? props.instanceId);
+  const namedLabel = withMachineLabel(label, entry?.snapshot);
   const labelColor = providerTextColor(
     entry?.brandDriverKind ?? entry?.driverKind ?? ProviderDriverKind.make(props.instanceId),
   );
@@ -950,7 +952,7 @@ function HandoffEndpoint(props: {
             className={cn("min-w-0 wrap-anywhere font-medium", labelColor.className)}
             style={labelColor.style}
           >
-            {label}
+            {namedLabel}
           </span>
         </span>
       }

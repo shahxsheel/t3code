@@ -18,6 +18,7 @@ const decodeMessages = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.J
 interface ClientState {
   sessionId: string | undefined;
   protocolVersion: string | undefined;
+  used: number;
 }
 
 interface Upstream {
@@ -65,11 +66,29 @@ export const makePoolMcpUpstreams = Effect.fn("PoolMcpUpstreams.make")(function*
     upstream.clients.delete(client);
   };
 
+  let used = 0;
   const stateOf = (upstream: Upstream, client: string) => {
     const held = upstream.clients.get(client);
-    if (held !== undefined) return held;
-    if (upstream.clients.size >= MAX_CLIENTS) return undefined;
-    const created: ClientState = { sessionId: undefined, protocolVersion: undefined };
+    if (held !== undefined) {
+      held.used = ++used;
+      return held;
+    }
+    if (upstream.clients.size >= MAX_CLIENTS) {
+      let oldest: string | undefined;
+      let oldestUsed = Infinity;
+      for (const [id, state] of upstream.clients) {
+        if (state.used < oldestUsed) {
+          oldest = id;
+          oldestUsed = state.used;
+        }
+      }
+      if (oldest !== undefined) drop(upstream, oldest);
+    }
+    const created: ClientState = {
+      sessionId: undefined,
+      protocolVersion: undefined,
+      used: ++used,
+    };
     upstream.clients.set(client, created);
     return created;
   };
@@ -77,9 +96,6 @@ export const makePoolMcpUpstreams = Effect.fn("PoolMcpUpstreams.make")(function*
   const post = Effect.fnUntraced(
     function* (name: string, client: string, upstream: Upstream, message: Schema.Json) {
       const state = stateOf(upstream, client);
-      if (state === undefined) {
-        return yield* Effect.fail("Too many MCP clients are already connected.");
-      }
       const id = requestId(message);
       let answered = id === undefined;
       const response = yield* HttpClientRequest.post(upstream.url).pipe(

@@ -348,6 +348,8 @@ const layerPolicyWatch = Layer.effectDiscard(
     yield* settings.streamChanges.pipe(Stream.runForEach(gateway.policyChanged), Effect.forkScoped);
     if (Option.isSome(membership)) {
       yield* membership.value.statusChanges.pipe(
+        Stream.mapEffect(() => membership.value.mcpServers.pipe(Effect.orElseSucceed(() => []))),
+        Stream.changesWith((before, after) => JSON.stringify(before) === JSON.stringify(after)),
         Stream.runForEach(() => settings.getSettings.pipe(Effect.flatMap(gateway.policyChanged))),
         Effect.forkScoped,
       );

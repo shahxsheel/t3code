@@ -30,8 +30,16 @@ class PoolToolServerError extends Schema.TaggedError<PoolToolServerError>()("Poo
 type JsonRpc = Readonly<Record<string, Schema.Json>>;
 const isMessage = (value: unknown): value is JsonRpc =>
   Predicate.isObject(value) && !Array.isArray(value);
-const idOf = (value: unknown) =>
-  typeof value === "string" ? value : typeof value === "number" ? String(value) : undefined;
+const toolCallId = (message: JsonRpc) => {
+  const params = isMessage(message.params) ? message.params : undefined;
+  const meta = params !== undefined && isMessage(params._meta) ? params._meta : undefined;
+  if (meta === undefined) return undefined;
+  for (const key of ["claudecode/toolUseId", "codex/callId", "codex/toolCallId"] as const) {
+    const value = meta[key];
+    if (typeof value === "string" && value !== "") return value;
+  }
+  return undefined;
+};
 const MessageJson = Schema.fromJsonString(Schema.Unknown);
 const decodeJson = Schema.decodeUnknownExit(MessageJson);
 const encodeJson = Schema.encodeSync(MessageJson);
@@ -66,11 +74,13 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
   const forwarded = new Map<
     string,
     {
-      readonly answers: Map<unknown, { readonly id: Schema.Json; readonly answer: Answer }>;
+      readonly answers: Map<
+        unknown,
+        { readonly id: Schema.Json; readonly answer: Answer; readonly client: string }
+      >;
       /** A client's own ID for a request to the one it got here. */
       readonly ids: Map<string, number>;
       readonly notices: Map<string, Answer>;
-      readonly clients: Set<string>;
     }
   >();
   let requests = 0;
@@ -112,7 +122,7 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
       return undefined;
     }
     const fiber = runFork(
-      tool.call(params.arguments, idOf(message.id)).pipe(
+      tool.call(params.arguments, toolCallId(message)).pipe(
         Effect.exit,
         Effect.flatMap((exit) =>
           Effect.sync(() => {
@@ -194,7 +204,7 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
       const key = callKey(client, message.id);
       const id = (requests += 1);
       const answer = openStream(response);
-      server.answers.set(id, { id: message.id, answer });
+      server.answers.set(id, { id: message.id, answer, client });
       server.ids.set(key, id);
       sent = { ...message, id };
       response.once("close", () => {
@@ -242,7 +252,6 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
       const session = request.headers["mcp-session-id"];
       if (typeof session === "string") {
         const route = forwarded.get(server)!;
-        route.clients.delete(session);
         route.notices.delete(session);
         if (input.close !== undefined) runFork(input.close(server, session).pipe(Effect.ignore));
       }
@@ -265,20 +274,15 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
         }
         // An agent, and each of its subagents, can be a client of its own.
         const session = request.headers["mcp-session-id"];
-        const client = typeof session === "string" ? session : NodeCrypto.randomUUID();
+        const client =
+          typeof session === "string"
+            ? session
+            : message.value.method === "initialize"
+              ? NodeCrypto.randomUUID()
+              : "sessionless";
         if (message.value.method === "initialize") response.setHeader("mcp-session-id", client);
         if (server === PROJECT_SERVER) own(client, message.value, response);
-        else {
-          const route = forwarded.get(server);
-          if (route !== undefined) {
-            if (!route.clients.has(client) && route.clients.size >= 32) {
-              response.writeHead(503).end();
-              return;
-            }
-            route.clients.add(client);
-          }
-          relay(client, server, message.value, response);
-        }
+        else relay(client, server, message.value, response);
       }),
     );
   };
@@ -333,7 +337,6 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
               answers: new Map(),
               ids: new Map(),
               notices: new Map(),
-              clients: new Set(),
             });
           }
           return describe(name);
@@ -350,7 +353,7 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
       }
       const open =
         (client === undefined ? undefined : server.notices.get(client)) ??
-        [...server.answers.values()].at(-1)?.answer;
+        [...server.answers.values()].find((asked) => asked.client === client)?.answer;
       open?.write(message);
     },
   };

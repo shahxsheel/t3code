@@ -86,6 +86,7 @@ type StartKind = CallPayload<"startTurn">["kind"];
 interface Turn {
   readonly input: ProviderAdapterTurnInput;
   active: boolean;
+  stopping: boolean;
   completed: boolean;
   providerTurnId: ProviderTurnId | undefined;
   /** Of the newest row, so what the pool adds lands after it. */
@@ -227,8 +228,9 @@ const make = Effect.gen(function* () {
         providerSessionId,
         emit,
         isActive,
-        turnActive: () => turn?.active === true,
+        turnActive: () => turn?.active === true && turn.stopping !== true,
         currentRun: () => turn?.input.runId,
+        projectRoot: cwd,
         asksFirst: () =>
           policyNow.runtimeMode !== "full-access" || policyNow.interactionMode === "plan",
         stopTurn,
@@ -600,6 +602,7 @@ const make = Effect.gen(function* () {
           const started: Turn = {
             input: start,
             active: true,
+            stopping: false,
             completed: false,
             providerTurnId: undefined,
             ordinal: 0,
@@ -649,7 +652,7 @@ const make = Effect.gen(function* () {
           const stopping = turn;
           const wasActive = stopping?.active === true;
           if (wasActive && stopping !== undefined) {
-            stopping.active = false;
+            stopping.stopping = true;
             commands.stopTurn(stopping.input.runId);
           }
           const stopped = connected
@@ -666,6 +669,7 @@ const make = Effect.gen(function* () {
             : Option.none();
           if (Option.isSome(stopped) || stopping === undefined || !wasActive) return;
           // The host can't be asked. Ending the session stops the agent as soon as it can hear it.
+          stopping.active = false;
           emit({
             type: "turn.terminal",
             driver,

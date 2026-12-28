@@ -54,6 +54,7 @@ it.effect("in Ask first, a command runs only once the user accepts it", () =>
       isActive: () => true,
       turnActive: () => true,
       currentRun: () => "run",
+      projectRoot: "/project",
       asksFirst: () => true,
       stopTurn: Effect.void,
       execute: ({ command, approve }) =>
@@ -103,6 +104,7 @@ it.effect("pairs identical commands with the folder they ran in", () =>
       isActive: () => true,
       turnActive: () => true,
       currentRun: () => "run",
+      projectRoot: "/project",
       asksFirst: () => false,
       stopTurn: Effect.void,
       execute: ({ cwd }) =>
@@ -144,6 +146,7 @@ it.effect("refuses a command when this session has no active turn", () =>
       isActive: () => true,
       turnActive: () => false,
       currentRun: () => undefined,
+      projectRoot: "/project",
       asksFirst: () => false,
       stopTurn: Effect.void,
       execute: ({ command }) =>
@@ -175,6 +178,7 @@ it.effect("Stop ends commands of the stopped turn and leaves earlier ones runnin
       isActive: () => true,
       turnActive: () => active,
       currentRun: () => run,
+      projectRoot: "/project",
       asksFirst: () => false,
       stopTurn: Effect.void,
       execute: ({ command }) =>

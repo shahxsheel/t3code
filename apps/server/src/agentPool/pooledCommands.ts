@@ -55,32 +55,31 @@ const commandOf = ({ input }: ToolItem) =>
     ? input.command
     : undefined;
 
-const folderOf = (cwd: unknown): string | null => {
+const folderOf = (cwd: unknown, projectRoot: string): string | null => {
   if (typeof cwd !== "string") return null;
-  const parts = cwd.split("/").filter((part) => part !== "" && part !== ".");
+  const root = projectRoot.replace(/\/+$/u, "");
+  const relative =
+    cwd === root ? "" : cwd.startsWith(`${root}/`) ? cwd.slice(root.length + 1) : cwd;
+  const parts = relative.split("/").filter((part) => part !== "" && part !== ".");
   return parts.length === 0 ? null : parts.join("/");
 };
 
-const folderOfRow = ({ input }: ToolItem) =>
-  folderOf(Predicate.isObject(input) && "cwd" in input ? input.cwd : undefined);
+const idOf = (value: unknown): string | undefined =>
+  typeof value === "string" && value !== "" ? value : undefined;
 
-const idOf = (value: unknown): string | undefined => {
-  if (typeof value === "string" && value !== "") return value;
-  if (typeof value === "number") return String(value);
-  return undefined;
-};
-
-const idOfRow = (item: ToolItem) =>
-  idOf(item.nativeItemRef?.nativeId) ??
-  (Predicate.isObject(item.input) ? idOf(item.input.id) : undefined);
+const idOfRow = (item: ToolItem) => idOf(item.nativeItemRef?.nativeId);
 
 const shown = (command: string, cwd: string | null) =>
-  cwd === null ? command : `${command} (${cwd})`;
+  cwd === null ? command : `${cwd} $ ${command}`;
 
-const matches = (row: Row, call: Call) => {
+const matches = (row: Row, call: Call, projectRoot: string) => {
+  const folder = folderOf(
+    Predicate.isObject(row.item.input) && "cwd" in row.item.input ? row.item.input.cwd : undefined,
+    projectRoot,
+  );
+  if (commandOf(row.item) !== call.command || folder !== call.cwd) return false;
   const rowId = idOfRow(row.item);
-  if (rowId !== undefined && call.id !== undefined) return rowId === call.id;
-  return commandOf(row.item) === call.command && folderOfRow(row.item) === call.cwd;
+  return rowId === undefined || call.id === undefined || rowId === call.id;
 };
 
 const approvalKey = (command: string, cwd: string | null) => `${command}\0${cwd ?? ""}`;
@@ -106,6 +105,7 @@ export const makePooledCommands = Effect.fn("pooledCommands.make")(function* (in
   readonly isActive: (item: OrchestrationV2TurnItem) => boolean;
   readonly turnActive: () => boolean;
   readonly currentRun: () => string | undefined;
+  readonly projectRoot: string;
   readonly asksFirst: () => boolean;
   /** The user answered a command with "cancel", which stops the turn too. */
   readonly stopTurn: Effect.Effect<void>;
@@ -146,7 +146,13 @@ export const makePooledCommands = Effect.fn("pooledCommands.make")(function* (in
     const command = {
       ...base,
       type: "command_execution" as const,
-      input: shown(commandOf(item) ?? "", folderOfRow(item)),
+      input: shown(
+        commandOf(item) ?? "",
+        folderOf(
+          Predicate.isObject(item.input) && "cwd" in item.input ? item.input.cwd : undefined,
+          input.projectRoot,
+        ),
+      ),
     };
     if (call === undefined) {
       const text = textOf(output);
@@ -351,7 +357,9 @@ export const makePooledCommands = Effect.fn("pooledCommands.make")(function* (in
       }
       row.item = turnItem;
       if (row.call === undefined) {
-        const call = [...unmatchedCalls].find((candidate) => matches(row, candidate));
+        const call = [...unmatchedCalls].find((candidate) =>
+          matches(row, candidate, input.projectRoot),
+        );
         if (call !== undefined) match(row, call);
       }
       return { ...event, turnItem: render(row) };
@@ -369,7 +377,7 @@ export const makePooledCommands = Effect.fn("pooledCommands.make")(function* (in
           const { command } = request;
           const call: Call = {
             command,
-            cwd: folderOf(request.cwd),
+            cwd: folderOf(request.cwd, input.projectRoot),
             id: request.id,
             runId: input.currentRun(),
             halt: yield* Deferred.make<void>(),
@@ -377,7 +385,9 @@ export const makePooledCommands = Effect.fn("pooledCommands.make")(function* (in
             output: "",
           };
           calls.add(call);
-          const row = [...unmatchedRows].find((candidate) => matches(candidate, call));
+          const row = [...unmatchedRows].find((candidate) =>
+            matches(candidate, call, input.projectRoot),
+          );
           if (row === undefined) unmatchedCalls.add(call);
           else match(row, call);
           let exitCode: number | null | undefined;

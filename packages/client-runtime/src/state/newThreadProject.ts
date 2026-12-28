@@ -50,6 +50,8 @@ export function projectHasReadyProvider(
         ? resolveReportedProviderEnabled(settings, projectId, provider)
         : provider.enabled) &&
       provider.availability !== "unavailable" &&
+      // Another machine's agent is only used when the user picks it.
+      provider.hostedOn === undefined &&
       provider.auth.status !== "unauthenticated",
   );
   if (usable.some(isProviderSnapshotPickerReady)) return true;

@@ -43,6 +43,7 @@ export function buildLinuxSandboxArgs(input: {
   readonly copyRoot: string;
   /** Its home first, then its saved sessions and login. */
   readonly writable: ReadonlyArray<string>;
+  readonly readOnly?: ReadonlyArray<string>;
   readonly programs: ReadonlyArray<{ readonly path: string; readonly staged: string }>;
   readonly command: string;
   readonly args: ReadonlyArray<string>;
@@ -51,7 +52,9 @@ export function buildLinuxSandboxArgs(input: {
   readonly listens: boolean;
   readonly probe?: { readonly blocked: string; readonly decoy: string; readonly temp: string };
 }): ReadonlyArray<string> {
-  const noexecPaths = [...input.writable, input.copyRoot];
+  const readOnly = input.readOnly ?? [];
+  const writable = [...input.writable, input.copyRoot];
+  const noexecPaths = [...writable, ...readOnly];
   const programPaths = input.programs.map((program) => program.path);
   const runtime = [
     ...runtimeFiles,
@@ -87,7 +90,8 @@ export function buildLinuxSandboxArgs(input: {
     "--ro-bind",
     input.launcher,
     linuxSandboxLauncher,
-    ...noexecPaths.flatMap((source) => ["--bind", source, source]),
+    ...writable.flatMap((source) => ["--bind", source, source]),
+    ...readOnly.flatMap((source) => ["--ro-bind", source, source]),
     ...input.programs.flatMap((program) => ["--ro-bind", program.staged, program.path]),
     ...(input.probe === undefined ? [] : ["--ro-bind", input.probe.blocked, input.probe.blocked]),
     "--remount-ro",

@@ -220,6 +220,10 @@ describe("parseAppLink", () => {
       kind: "settings",
       screen: { name: "VoiceAdvanced" },
     });
+    expect(parseAppLink("t3code://settings/pool")).toEqual({
+      kind: "settings",
+      screen: { name: "AgentPool" },
+    });
     expect(parseAppLink("t3code://new/project")).toEqual({ kind: "new-chat" });
     expect(parseAppLink("https://app.t3.codes/new/project?prompt=Start+app")).toEqual({
       kind: "new-chat",

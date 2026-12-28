@@ -5,6 +5,7 @@ import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { EnvironmentThreadShell } from "./models.ts";
 import {
   normalizeProviderAccentColor,
+  providerBrandDriver,
   resolveProviderInstanceDisplayName,
   shouldShowInstanceBadge,
 } from "./providerInstanceDisplay.ts";
@@ -28,7 +29,7 @@ export function resolveThreadProviderInstance(
   const snapshot = providers.find((provider) => provider.instanceId === instanceId);
   if (!snapshot) return null;
   const entry = {
-    driverKind: snapshot.driver,
+    driverKind: providerBrandDriver(snapshot),
     displayName: resolveProviderInstanceDisplayName(snapshot),
     accentColor: normalizeProviderAccentColor(snapshot.accentColor),
   };
@@ -37,7 +38,7 @@ export function resolveThreadProviderInstance(
     showBadge: shouldShowInstanceBadge(
       { ...entry, enabled: snapshot.enabled, acpRegistryAgentId: snapshot.acpRegistryAgentId },
       providers.map((provider) => ({
-        driverKind: provider.driver,
+        driverKind: providerBrandDriver(provider),
         enabled: provider.enabled,
         acpRegistryAgentId: provider.acpRegistryAgentId,
       })),

@@ -205,6 +205,8 @@ export class PoolMembership extends Context.Service<
     ) => Effect.Effect<void, PoolJoinError | PoolStorageError | ManagedPolicyRefusedError>;
     /** Kept in memory only, so a restart withdraws it, as leaving the pool does. */
     readonly createInvite: Effect.Effect<PoolInvite, PoolNotJoinedError | PoolNoAddressError>;
+    /** Withdraws one unused invite. */
+    readonly cancelInvite: (code: string) => Effect.Effect<void>;
     /** Uses the code up even when a later step fails. */
     readonly acceptJoin: (
       request: PoolJoinRequest,
@@ -247,6 +249,12 @@ export class PoolMembership extends Context.Service<
     readonly state: Effect.Effect<Option.Option<PoolState>>;
     /** Starts with the current one. */
     readonly stateChanges: Stream.Stream<Option.Option<PoolState>>;
+    /**
+     * Each pool this machine is out of for good, starting with the stored one, whose cleanup may
+     * not have finished. Only this may delete what belongs to a pool: `state` is also none while
+     * managed policy rules the pool out or its file can't be read.
+     */
+    readonly departures: Stream.Stream<PoolState>;
     /**
      * Merges only for the same pool. A machine that finds itself removed leaves. `sender` is the
      * member it came from, which can't vouch for having joined again itself.
@@ -347,6 +355,8 @@ const sameAgents = Schema.toEquivalence(Schema.Array(PoolSharedAgent));
 interface View {
   readonly state: PoolState | null;
   readonly left: PoolState | null;
+  /** `left` while this machine is in no pool. */
+  readonly departed: PoolState | null;
   readonly agents: SharedAgents;
   readonly approved: Readonly<Record<string, string>>;
   readonly unapproved: PoolStatus["unapprovedServers"];
@@ -372,6 +382,7 @@ const peerAgentIn = (
 const EMPTY: View = {
   state: null,
   left: null,
+  departed: null,
   agents: {},
   approved: {},
   unapproved: [],
@@ -619,6 +630,7 @@ const make = Effect.gen(function* () {
     yield* SubscriptionRef.update(view, (current) => ({
       ...current,
       ...next,
+      departed: next.state === null ? next.left : null,
       online: new Map([...current.online].filter(([id]) => activeMember(next.state, id))),
       missingSecrets: missing,
       unapproved,
@@ -1002,6 +1014,10 @@ const make = Effect.gen(function* () {
           ],
     ),
     shareableAgents: current.shareable,
+    hasAddress: (activeMember(current.state, self)?.urls.length ?? 0) > 0,
+    setupRevision: (current.state?.setup ?? [])
+      .map(({ version }) => `${version.counter}.${version.environmentId}`)
+      .join(),
     missingSecrets: current.missingSecrets,
     unapprovedServers: current.unapproved,
   });
@@ -1064,6 +1080,8 @@ const make = Effect.gen(function* () {
           ),
     ),
   );
+  const departed = Option.isSome(stored) && stored.value.state === null ? stored.value.left : null;
+  yield* SubscriptionRef.set(view, { ...EMPTY, departed });
   // A policy that rules the pool out leaves the file and the user's instances for when it changes.
   if (allowed && Option.isSome(stored)) {
     const { state, agents, approved } = stored.value;
@@ -1071,6 +1089,7 @@ const make = Effect.gen(function* () {
     yield* SubscriptionRef.set(view, {
       ...EMPTY,
       ...stored.value,
+      departed,
       instances: wanted.instances,
       missingSecrets: yield* missingSecrets(state),
       unapproved: yield* unapprovedServers(state, approved),
@@ -1091,6 +1110,9 @@ const make = Effect.gen(function* () {
     ),
     join,
     createInvite,
+    cancelInvite: Effect.fn("PoolMembership.cancelInvite")((code: string) =>
+      Effect.sync(() => void invites.delete(code)),
+    ),
     acceptJoin,
     leave,
     removeMember: Effect.fn("PoolMembership.removeMember")(function* (environmentId) {
@@ -1109,6 +1131,11 @@ const make = Effect.gen(function* () {
       Stream.map(({ state }) => state),
       Stream.changesWith((before, after) => before === after),
       Stream.map(Option.fromNullOr),
+    ),
+    departures: SubscriptionRef.changes(view).pipe(
+      Stream.map(({ departed }) => departed),
+      Stream.changesWith((before, after) => before === after),
+      Stream.filter((left) => left !== null),
     ),
     mergeState,
     refreshSelf,

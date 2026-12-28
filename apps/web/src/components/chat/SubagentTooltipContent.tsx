@@ -29,6 +29,7 @@ import { MiddleTruncate } from "../ui/middle-truncate";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
 import { cn } from "~/lib/utils";
 import { deriveProviderInstanceEntries, shouldShowInstanceBadge } from "../../providerInstances";
+import { providerBrandDriver } from "@t3tools/client-runtime/state/provider-instance-display";
 
 export function SubagentTooltipContent(props: {
   title: string;
@@ -123,7 +124,7 @@ export function SubagentTooltipContent(props: {
         })
         .find(Boolean)
     : undefined;
-  const driver = props.provider?.driver ?? props.driver;
+  const driver = props.provider ? providerBrandDriver(props.provider) : props.driver;
   const entries = deriveProviderInstanceEntries(props.providers ?? []);
   const entry = entries.find((candidate) => candidate.instanceId === props.provider?.instanceId);
   const showInstanceBadge = entry !== undefined && shouldShowInstanceBadge(entry, entries);

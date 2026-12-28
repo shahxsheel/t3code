@@ -56,9 +56,11 @@ import type * as RpcGroup from "effect/rpc/RpcGroup";
 import type * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import { ServerConfig } from "../config.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { forkParked } from "../serverActivation.ts";
+import { makeAttachmentSender } from "./poolAttachments.ts";
 import * as PoolConnection from "./PoolConnection.ts";
 import { type PoolProjectSession, PoolSessionEndedError } from "./PoolConnection.ts";
 import { makePoolMcpUpstreams } from "./PoolMcpUpstreams.ts";
@@ -80,7 +82,6 @@ type CallPayload<Tag extends RpcGroup.Rpcs<typeof PoolHostRpcs>["_tag"]> = Param
   PoolProjectSession["call"][Tag]
 >[0];
 type StartKind = CallPayload<"startTurn">["kind"];
-type TurnMessage = ProviderAdapterTurnInput["message"];
 
 interface Turn {
   readonly input: ProviderAdapterTurnInput;
@@ -124,7 +125,6 @@ const pooledCapabilities = (
 ): OrchestrationV2ProviderCapabilities => ({
   ...capabilities,
   sessions: { ...capabilities.sessions, supportsMultipleProviderThreadsPerSession: false },
-  turns: { ...capabilities.turns, activeSteeringAcceptsAttachments: false },
   tools: { ...capabilities.tools, supportsBackgroundWait: false },
 });
 
@@ -140,12 +140,8 @@ const runPolicy = (policy: ProviderAdapterRuntimePolicy) =>
         refuse("Agents on other machines run with Full access or Ask first. Pick one of the two."),
       );
 
-const withoutAttachments = ({ attachments }: Pick<TurnMessage, "attachments">) =>
-  attachments.length === 0
-    ? Effect.void
-    : Effect.fail(refuse("Agents on other machines can't receive attachments yet."));
-
 const make = Effect.gen(function* () {
+  const { attachmentsDir } = yield* ServerConfig;
   const connection = yield* PoolConnection.PoolConnection;
   const membership = yield* PoolMembership.PoolMembership;
   const sync = yield* ProjectSync.ProjectSync;
@@ -200,13 +196,22 @@ const make = Effect.gen(function* () {
       let closing = false;
       let providerSession: OrchestrationV2ProviderSession | undefined;
 
-      const explain = (error: PoolSessionEndedError) =>
-        error.reason === "disconnected"
-          ? new PoolSessionEndedError({
-              reason: error.reason,
-              detail: `The connection to ${peer} was lost, so this turn stopped. Its edits so far are in the project. Continue when ${peer} is back online.`,
-            })
-          : error;
+      const explain = Effect.fnUntraced(function* (error: PoolSessionEndedError) {
+        const { reason } = error;
+        if (reason === "disconnected") {
+          return new PoolSessionEndedError({
+            reason,
+            detail: `The connection to ${peer} was lost, so this turn stopped. Its edits so far are in the project. Continue when ${peer} is back online.`,
+          });
+        }
+        // Not when this machine is the one that left.
+        if (reason !== "member_removed" || Option.isNone(yield* membership.state)) return error;
+        const { model } = turn?.input.modelSelection ?? input.modelSelection;
+        return new PoolSessionEndedError({
+          reason,
+          detail: `${peer} no longer shares ${model} with the pool.`,
+        });
+      });
 
       // ── Commands, conflicts and MCP servers ────────────────────────
 
@@ -392,6 +397,7 @@ const make = Effect.gen(function* () {
         projectRoot: cwd,
         handlers,
       });
+      const sendAttachments = yield* makeAttachmentSender(session, attachmentsDir);
       yield* Effect.addFinalizer(() => Effect.sync(() => (closing = true)));
 
       const call = <A>(
@@ -401,7 +407,8 @@ const make = Effect.gen(function* () {
         answer.pipe(
           Effect.map(fromHost),
           Effect.catchTags({
-            PoolSessionEndedError: (error) => Effect.fail(wrap(explain(error))),
+            PoolSessionEndedError: (error) =>
+              Effect.flatMap(explain(error), (explained) => Effect.fail(wrap(explained))),
             PoolCallError: (error) =>
               error.providerError === undefined
                 ? Effect.fail(wrap(error))
@@ -554,10 +561,7 @@ const make = Effect.gen(function* () {
         });
         Queue.endUnsafe(events);
       });
-      yield* session.ended.pipe(
-        Effect.flatMap((error) => lose(explain(error))),
-        Effect.forkScoped,
-      );
+      yield* session.ended.pipe(Effect.flatMap(explain), Effect.flatMap(lose), Effect.forkScoped);
       yield* session.connected.pipe(
         Stream.changes,
         Stream.runForEach((now) =>
@@ -592,7 +596,7 @@ const make = Effect.gen(function* () {
               cause,
             });
           policyNow = yield* runPolicy(start.runtimePolicy).pipe(Effect.mapError(failed));
-          yield* withoutAttachments(start.message).pipe(Effect.mapError(failed));
+          yield* call(sendAttachments(start.message.attachments), failed);
           const started: Turn = {
             input: start,
             active: true,
@@ -604,9 +608,10 @@ const make = Effect.gen(function* () {
           turn = started;
           offers.set(runId, start);
           yield* side.beforeTurn.pipe(
-            Effect.mapError((error) =>
-              failed(error._tag === "PoolSessionEndedError" ? explain(error) : error),
-            ),
+            Effect.catchTags({
+              PoolSessionEndedError: (error) => Effect.flatMap(explain(error), Effect.fail),
+            }),
+            Effect.mapError(failed),
             Effect.andThen(
               call(
                 session.call.startTurn(
@@ -768,7 +773,7 @@ const make = Effect.gen(function* () {
               providerTurnId,
               cause,
             });
-          yield* withoutAttachments(message).pipe(Effect.mapError(wrap));
+          yield* call(sendAttachments(message.attachments), wrap);
           yield* call(
             session.call.steerTurn(
               toHost({
@@ -864,12 +869,13 @@ const make = Effect.gen(function* () {
 
 export const layer = Layer.effect(PooledProviderAdapter, make);
 
-/** While in a pool, has the other machines drop their copies for threads nobody will reopen soon. */
+/** While in a pool, has the other machines drop their copies of archived and deleted threads. */
 export const layerCopyCleanup = Layer.effectDiscard(
   Effect.gen(function* () {
     const connection = yield* PoolConnection.PoolConnection;
     const membership = yield* PoolMembership.PoolMembership;
     const events = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
     const discardFrom = Effect.fnUntraced(function* (
       eventType: "thread.archived" | "thread.deleted",
     ) {
@@ -878,13 +884,36 @@ export const layerCopyCleanup = Layer.effectDiscard(
         .stream({ eventType, afterSequence })
         .pipe(Stream.runForEach(({ event }) => connection.discardCopies(event.threadId)));
     });
-    const discarding = Effect.all([discardFrom("thread.archived"), discardFrom("thread.deleted")], {
-      concurrency: "unbounded",
-      discard: true,
-    }).pipe(
-      Effect.catch((error) =>
-        Effect.logWarning("agent pool copies are left to expire", { cause: error }),
+    const logged = Effect.catch((error: { readonly message: string }) =>
+      Effect.logWarning("Some agent pool copies stay until their machine links up again", {
+        cause: error,
+      }),
+    );
+    /** For what happened while the host was offline. A thread that was reopened keeps its copy. */
+    const answerHosts = connection.heldCopies.pipe(
+      Stream.runForEach(({ host, threadIds }) =>
+        Effect.forEach(
+          threadIds,
+          (threadId) =>
+            projections.findThread(threadId).pipe(
+              Effect.flatMap((thread) =>
+                thread !== null && thread.archivedAt === null && thread.deletedAt === null
+                  ? Effect.void
+                  : connection.discardUnusedCopy({ host, threadId }),
+              ),
+              logged,
+            ),
+          { discard: true },
+        ),
       ),
+    );
+    const discarding = Effect.all(
+      [
+        discardFrom("thread.archived").pipe(logged),
+        discardFrom("thread.deleted").pipe(logged),
+        answerHosts,
+      ],
+      { concurrency: "unbounded", discard: true },
     );
     yield* forkParked(
       membership.stateChanges.pipe(

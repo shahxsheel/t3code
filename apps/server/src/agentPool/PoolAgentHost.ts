@@ -1,7 +1,6 @@
 import {
   PoolRelativePath,
   type PoolSharedModel,
-  type PoolState,
   type PoolStatus,
 } from "@t3tools/contracts/agentPool";
 import {
@@ -10,7 +9,6 @@ import {
   type PoolSessionEndReason,
   type PoolSharedAgent,
 } from "@t3tools/contracts/agentPoolWire";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationV2ProviderCapabilities } from "@t3tools/contracts/orchestrationV2";
 import type { ServerProviderModel } from "@t3tools/contracts/server";
@@ -38,13 +36,16 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 
+import { ServerConfig } from "../config.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AgentSandbox from "./AgentSandbox.ts";
 import * as CopyFileTools from "./CopyFileTools.ts";
 import type { PoolAgentEnv } from "./PoolAgents.ts";
+import { makeAttachmentStore } from "./poolAttachments.ts";
 import * as PoolConnection from "./PoolConnection.ts";
 import {
   type PoolHostHandlers,
@@ -122,6 +123,8 @@ const withoutPartialPaths = (event: ProviderAdapterEvent, paths: PoolPaths) => {
 };
 
 const make = Effect.gen(function* () {
+  const config = yield* ServerConfig;
+  const store = makeAttachmentStore(config.stateDir);
   const connection = yield* PoolConnection.PoolConnection;
   const membership = yield* PoolMembership.PoolMembership;
   const logins = yield* PoolLogins.PoolLogins;
@@ -239,9 +242,10 @@ const make = Effect.gen(function* () {
         ),
       );
       const setup = yield* membership.setup.pipe(Effect.orElseSucceed(() => []));
+      const attachments = yield* store.open().pipe(Effect.mapError(failed));
       const fileTools = agent.readsFiles
         ? []
-        : yield* makeFileTools(copy.root, setup).pipe(
+        : yield* makeFileTools(copy.root, setup, attachments.dir).pipe(
             Effect.provideService(CopyFileTools.CopyFileTools, files),
           );
       const server = yield* makePoolToolServer({
@@ -257,6 +261,7 @@ const make = Effect.gen(function* () {
           installation: installationOf(resolved.value, executable.value),
           copyRoot: copy.root,
           loopbackPort: server.port,
+          attachmentsDir: attachments.dir,
         })
         .pipe(
           Effect.mapError((error) =>
@@ -400,12 +405,23 @@ const make = Effect.gen(function* () {
           Effect.map(paths.toProject),
         );
 
+      const noLongerShares = (model: string) =>
+        `${member.label} no longer shares ${model} with the pool.`;
+      const using = yield* SubscriptionRef.make<string | undefined>(undefined);
+      yield* Stream.zipLatest(membership.stateChanges, SubscriptionRef.changes(using)).pipe(
+        Stream.runForEach(([, model]) =>
+          Effect.gen(function* () {
+            if (model === undefined || (yield* sharesModel({ instanceId, model }))) return;
+            yield* session.end(ended("not_shared", noLongerShares(model)));
+          }),
+        ),
+        Effect.forkIn(scope),
+      );
       const selection = Effect.fnUntraced(function* (requested: ModelSelection) {
         if (!(yield* sharesModel({ instanceId, model: requested.model }))) {
-          return yield* new PoolCallError({
-            detail: `${member.label} no longer shares ${requested.model} with the pool.`,
-          });
+          return yield* new PoolCallError({ detail: noLongerShares(requested.model) });
         }
+        yield* SubscriptionRef.set(using, requested.model);
         return { ...requested, instanceId };
       });
       const runtimePolicy = Effect.fnUntraced(function* (policy: PoolRunPolicy) {
@@ -523,6 +539,7 @@ const make = Effect.gen(function* () {
             onContinuation,
           })
           .pipe(
+            Effect.provideService(ServerConfig, { ...config, attachmentsDir: attachments.dir }),
             Effect.provideContext(agentContext),
             Effect.provideService(McpProviderSessions.McpProviderSessions, mcpSessions),
             Scope.provide(scope),
@@ -558,11 +575,20 @@ const make = Effect.gen(function* () {
         });
       });
 
-      const turnMessage = (message: TurnMessage) => withoutUndefined(message);
+      const turnMessage = Effect.fnUntraced(function* ({
+        attachments: incoming,
+        ...message
+      }: TurnMessage) {
+        return {
+          ...withoutUndefined(paths.toCopy(message)),
+          attachments: yield* attachments.resolve(incoming),
+        };
+      });
 
       const startTurn: Calls["startTurn"] = Effect.fnUntraced(function* (input) {
         const runtime = yield* current;
-        const { kind, awaitsPromptOffer, bareCommand, policy, ...turn } = paths.toCopy(input);
+        const { message, ...rest } = input;
+        const { kind, awaitsPromptOffer, bareCommand, policy, ...turn } = paths.toCopy(rest);
         const modelSelection = yield* selection(turn.modelSelection);
         const policyHere = yield* runtimePolicy(policy);
         yield* copy.beforeTurn.pipe(Effect.mapError(callFailed));
@@ -572,7 +598,7 @@ const make = Effect.gen(function* () {
           threadId,
           modelSelection,
           runtimePolicy: policyHere,
-          message: turnMessage(turn.message),
+          message: yield* turnMessage(message),
           ...(awaitsPromptOffer
             ? {
                 onPromptOffer: session.call.offerPrompt({ runId }).pipe(
@@ -641,14 +667,16 @@ const make = Effect.gen(function* () {
           );
         }),
         steerTurn: Effect.fnUntraced(function* (input) {
-          const { modelSelection: _selection, message, ...turn } = paths.toCopy(input);
-          const allowed = yield* checked({ modelSelection: input.modelSelection });
+          const { modelSelection, message: original, ...rest } = input;
+          const turn = paths.toCopy(rest);
+          const message = yield* turnMessage(original);
+          const allowed = yield* checked({ modelSelection });
           yield* answer((runtime) =>
             runtime.steerTurn({
               ...withoutUndefined(turn),
               ...allowed,
               threadId,
-              message: turnMessage(message),
+              message,
             } as Parameters<typeof runtime.steerTurn>[0]),
           );
         }),
@@ -681,7 +709,8 @@ const make = Effect.gen(function* () {
       return {
         calls,
         receive: (message) => {
-          if (message.type === "attachment") return Effect.void;
+          if (message.type === "attachment")
+            return attachments.receive(message).pipe(Effect.mapError(failed));
           if (message.type !== "mcp") {
             return copy
               .receive(message)
@@ -872,27 +901,26 @@ const make = Effect.gen(function* () {
     ),
   );
 
-  /** Copies of a machine's projects don't outlive its membership. */
-  const discardLeftCopies = Effect.suspend(() => {
-    let members = new Set<EnvironmentId>();
-    const discard = (project: EnvironmentId) =>
-      sync
-        .discardCopiesOf(project)
-        .pipe(Effect.catch((error) => Effect.logWarning(error.message, error)));
-    const follow = Effect.fnUntraced(function* (state: PoolState | null) {
-      const active = (state?.members ?? []).filter((member) => !member.removed);
-      const next = new Set(active.map(({ environmentId }) => environmentId));
-      const gone = new Set(
-        (state?.members ?? []).flatMap((member) => (member.removed ? [member.environmentId] : [])),
-      );
-      for (const held of members) if (!next.has(held)) gone.add(held);
-      members = next;
-      yield* Effect.forEach(gone, discard, { discard: true });
-    });
-    return membership.stateChanges.pipe(
-      Stream.runForEach((state) => follow(Option.getOrNull(state))),
-    );
-  });
+  /** Copies of a machine's projects don't outlive its membership, or this machine's. */
+  const discardLeftCopies = Stream.merge(
+    membership.stateChanges.pipe(
+      Stream.map((state) =>
+        (Option.getOrNull(state)?.members ?? []).filter(({ removed }) => removed),
+      ),
+    ),
+    membership.departures.pipe(Stream.map(({ members }) => members)),
+  ).pipe(
+    Stream.runForEach((gone) =>
+      Effect.forEach(
+        gone,
+        ({ environmentId }) =>
+          sync
+            .discardCopiesOf(environmentId)
+            .pipe(Effect.catch((error) => Effect.logWarning(error.message, error))),
+        { discard: true },
+      ),
+    ),
+  );
 
   const hosting = Effect.gen(function* () {
     yield* Effect.addFinalizer(() =>
@@ -908,12 +936,19 @@ const make = Effect.gen(function* () {
         sync
           .discardCopy(copy)
           .pipe(Effect.catch((error) => Effect.logWarning(error.message, error))),
+      heldCopies: (project) =>
+        sync
+          .heldCopies(project)
+          .pipe(
+            Effect.catch((error) => Effect.logWarning(error.message, error).pipe(Effect.as([]))),
+          ),
     });
   }).pipe(Effect.scoped);
 
   return PoolAgentHost.of({
     open,
     run: Effect.gen(function* () {
+      yield* store.sweep.pipe(Effect.catch(Effect.logWarning));
       yield* discardLeftCopies.pipe(Effect.forkScoped);
       yield* membership.stateChanges.pipe(
         Stream.map(Option.isSome),

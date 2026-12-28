@@ -115,9 +115,11 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   // A pool member can run its agents' work here and spend this machine's subscriptions.
   [WS_METHODS.agentPoolJoin]: AuthAccessWriteScope,
   [WS_METHODS.agentPoolCreateInvite]: AuthAccessWriteScope,
+  [WS_METHODS.agentPoolCancelInvite]: AuthAccessWriteScope,
   [WS_METHODS.agentPoolLeave]: AuthAccessWriteScope,
   [WS_METHODS.agentPoolRemoveMember]: AuthAccessWriteScope,
   [WS_METHODS.agentPoolSetSharedModels]: AuthAccessWriteScope,
+  [WS_METHODS.agentPoolSaveIgnoredFiles]: AuthOrchestrationOperateScope,
   // The setup holds MCP servers, which are commands, and instructions for every agent.
   [WS_METHODS.agentPoolGetSetup]: AuthProvidersManageScope,
   [WS_METHODS.agentPoolEditSetup]: AuthProvidersManageScope,

@@ -71,6 +71,13 @@ export type DetailRoutes = AddProjectRoutes & {
   NewChatRepositories: undefined;
   NewChatProject: undefined;
   NewChatEnvironment: undefined;
+  AgentPoolIgnoredFiles: {
+    readonly environmentId: EnvironmentId;
+    readonly projectId: ProjectId;
+    readonly machineId: EnvironmentId;
+    readonly machineLabel: string;
+    readonly threadId?: ThreadId;
+  };
   Thread: {
     readonly environmentId: EnvironmentId;
     readonly threadId: ThreadId;
@@ -328,6 +335,21 @@ export type SettingsRoutes = {
   Environments: undefined;
   Environment: { readonly environmentId: EnvironmentId };
   Access: undefined;
+  /** Per environment: start or join a pool, invite, leave, and the machines in it. */
+  AgentPool: { readonly environmentId?: EnvironmentId } | undefined;
+  AgentPoolJoin: { readonly environmentId: EnvironmentId };
+  AgentPoolShare: { readonly environmentId: EnvironmentId };
+  AgentPoolSetup: { readonly environmentId: EnvironmentId };
+  AgentPoolInstructions: { readonly environmentId: EnvironmentId };
+  AgentPoolSkill: { readonly environmentId: EnvironmentId };
+  AgentPoolMcp: { readonly environmentId: EnvironmentId; readonly name: string | null };
+  AgentPoolSecret: {
+    readonly environmentId: EnvironmentId;
+    readonly server: string;
+    readonly variable: string | null;
+  };
+  AgentPoolApprove: { readonly environmentId: EnvironmentId; readonly server: string };
+  AgentPoolIgnoredFilesSettings: { readonly environmentId: EnvironmentId };
   AccessPermissions: undefined;
   /** One client, by its row's key; `everywhere` shows it past the Settings filter. */
   AccessClient: { readonly clientKey: string; readonly everywhere?: boolean };

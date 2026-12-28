@@ -3,11 +3,12 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import {
+  POOL_LARGE_IGNORED_FOLDER_BYTES,
   PoolRelativePath,
   type PoolIgnoredEntry,
   PoolIgnoredFilesChoice,
 } from "@t3tools/contracts/agentPool";
-import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { type EnvironmentId, type ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -207,13 +208,16 @@ export class ProjectSync extends Context.Service<
       readonly project: EnvironmentId;
       readonly threadId: ThreadId;
     }) => Effect.Effect<void, ProjectSyncError>;
+    /** B. The threads of a machine's projects that have a copy here. */
+    readonly heldCopies: (
+      project: EnvironmentId,
+    ) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectSyncError>;
     /** B. For a machine that left the pool. */
     readonly discardCopiesOf: (project: EnvironmentId) => Effect.Effect<void, ProjectSyncError>;
   }
 >()("t3/agentPool/ProjectSync") {}
 
 const leaseDuration = 7 * 24 * 60 * 60 * 1_000;
-const GiB = 1024 ** 3;
 // A change can include two 4096-character link targets plus a path, with JSON escaping.
 const fileBatchSize = 180;
 // Two blobs per change, and one large file with its base on top of a full batch.
@@ -1220,6 +1224,8 @@ const make = Effect.gen(function* () {
     NodePath.join(rebuilds, key(JSON.stringify([project, host, thread])));
   const copyDir = (project: EnvironmentId, thread: ThreadId) =>
     NodePath.join(copies, key(project), key(thread));
+  /** In the copy's folder, which is named by hash. */
+  const threadFile = (directory: string) => NodePath.join(directory, "thread");
 
   // Deleting a folder takes time, and a copy that is half gone looks like the agent deleted the
   // rest. The rename takes all of it away at once.
@@ -1323,7 +1329,7 @@ const make = Effect.gen(function* () {
               path,
               kind: directory ? "directory" : "file",
               bytes,
-              preselected: answer(path) ?? (!directory || bytes <= GiB),
+              preselected: answer(path) ?? (!directory || bytes <= POOL_LARGE_IGNORED_FOLDER_BYTES),
             });
           }
           return entries;
@@ -1418,6 +1424,7 @@ const make = Effect.gen(function* () {
         }
         await privateDirectory(root);
         await privateDirectory(blobRoot);
+        await atomicText(threadFile(directory), session.threadId);
         return usable ? known : [];
       });
       yield* touch();
@@ -1505,6 +1512,18 @@ const make = Effect.gen(function* () {
     yield* discard(copyDir(project, threadId));
   }, lifecycle.withPermit);
 
+  const heldCopies = Effect.fn("ProjectSync.heldCopies")(function* (project: EnvironmentId) {
+    const directory = NodePath.join(copies, key(project));
+    return yield* io(async () => {
+      const threads: Array<ThreadId> = [];
+      for (const copy of await copyFolders(directory)) {
+        const thread = await optionalText(threadFile(NodePath.join(directory, copy)));
+        if (thread !== undefined) threads.push(ThreadId.make(thread));
+      }
+      return threads;
+    });
+  });
+
   const discardCopiesOf = Effect.fn("ProjectSync.discardCopiesOf")(function* (
     project: EnvironmentId,
   ) {
@@ -1570,6 +1589,7 @@ const make = Effect.gen(function* () {
     attachProject,
     attachCopy,
     discardCopy,
+    heldCopies,
     discardCopiesOf,
   });
 });

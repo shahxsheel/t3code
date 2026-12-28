@@ -6,6 +6,7 @@
  * except `PoolHello` and `PoolRefused`, which are how two versions find out.
  */
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 
@@ -25,7 +26,7 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
-import { ChatAttachment } from "./chatAttachment.ts";
+import { AgentChatFileAttachment, ChatImageAttachment } from "./chatAttachment.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import {
   OrchestrationV2AppThread,
@@ -56,6 +57,7 @@ export const MAX_POOL_BLOB_CHUNK_BYTES = 256 * 1024;
 /** A sender waits once this much is unacknowledged, per session and direction. */
 export const MAX_POOL_UNACKED_BYTES = 64 * 1024 * 1024;
 export const MAX_POOL_FILES_PER_MESSAGE = 1_000;
+export const MAX_POOL_COPIES_PER_FRAME = 1_000;
 export const MAX_POOL_COMMAND_CHARS = 64 * 1024;
 export const MAX_POOL_COMMAND_OUTPUT_CHARS = 64 * 1024;
 /** How long a session waits for the other machine before it ends. */
@@ -150,11 +152,18 @@ const PoolBlobChunk = Schema.Struct({
   bytes: Schema.Uint8ArrayFromBase64.check(Schema.isMaxLength(MAX_POOL_BLOB_CHUNK_BYTES)),
 });
 
-/** The bytes of a chat attachment, for the machine that doesn't store it yet. */
+export const PoolAttachmentInfo = Schema.Union([
+  ChatImageAttachment.mapFields(Struct.omit(["source"])),
+  AgentChatFileAttachment.mapFields(Struct.omit(["source"])),
+]);
+
+/** One upload at a time. Metadata starts it, and the last chunk carries the digest. */
 const PoolAttachment = Schema.Struct({
   type: Schema.Literal("attachment"),
-  attachment: ChatAttachment,
-  hash: PoolContentHash,
+  attachment: Schema.optionalKey(PoolAttachmentInfo),
+  offset: NonNegativeInt,
+  bytes: Schema.Uint8ArrayFromBase64.check(Schema.isMaxLength(MAX_POOL_BLOB_CHUNK_BYTES)),
+  hash: Schema.optionalKey(PoolContentHash),
 });
 
 // ── Relays ───────────────────────────────────────────────────────────
@@ -340,7 +349,7 @@ export const PoolFrameToHost = Schema.Union([
   }),
   PoolAck,
   PoolPing,
-  /** The thread was archived or deleted. */
+  /** The thread was archived or deleted, now or before a `held_copies` that named it. */
   Schema.Struct({ type: Schema.Literal("discard_copy"), threadId: ThreadId }),
 ]);
 export type PoolFrameToHost = typeof PoolFrameToHost.Type;
@@ -353,6 +362,14 @@ export const PoolFrameToProject = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("shared_agents"),
     agents: Schema.Array(PoolSharedAgent),
+  }),
+  /**
+   * Threads this host still holds a copy for, sent once the two are linked. The answer is a
+   * `discard_copy` for each that was archived or deleted while the host couldn't hear it.
+   */
+  Schema.Struct({
+    type: Schema.Literal("held_copies"),
+    threadIds: Schema.Array(ThreadId).check(Schema.isMaxLength(MAX_POOL_COPIES_PER_FRAME)),
   }),
   PoolSessionClosed,
   Schema.Struct({

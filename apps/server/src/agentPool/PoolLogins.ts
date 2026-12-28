@@ -248,10 +248,8 @@ const make = Effect.gen(function* () {
       Effect.logError("Could not remove the agent pool's sign-ins from this machine", cause),
     ),
   );
-  yield* membership.stateChanges.pipe(
-    Stream.map(Option.isSome),
-    Stream.changes,
-    Stream.runForEach((joined) => (joined ? Effect.void : removeAll)),
+  yield* membership.departures.pipe(
+    Stream.runForEach(() => removeAll),
     Effect.forkScoped,
   );
 

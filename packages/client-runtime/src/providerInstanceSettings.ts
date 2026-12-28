@@ -10,6 +10,7 @@ import {
   type ManagedPolicySummary,
 } from "@t3tools/contracts/managedPolicy";
 import {
+  AGENT_POOL_DRIVER,
   defaultInstanceIdForDriver,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -366,6 +367,8 @@ export function deriveProviderInstanceRows(
     );
     byDriver.delete(driver);
   }
+  // The agent pool makes and removes these itself, so there is nothing to set up or delete.
+  byDriver.delete(AGENT_POOL_DRIVER);
   // Drivers this build does not know keep their rows, so a fork's instances stay reachable.
   return [...rows, ...[...byDriver.values()].flat()];
 }

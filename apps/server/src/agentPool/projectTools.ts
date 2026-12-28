@@ -279,31 +279,38 @@ const makeSkillTools = (setup: ReadonlyArray<PoolSetupEntry>): ReadonlyArray<Pro
 export const makeFileTools = Effect.fn("projectTools.makeFileTools")(function* (
   copyRoot: string,
   setup: ReadonlyArray<PoolSetupEntry>,
+  attachmentsDir: string,
 ) {
   const files = yield* CopyFileTools;
-  /** Agents name files by the copy's full path too, as they find them in their instructions. */
-  const withoutRoot = (given: unknown) => {
-    if (typeof given !== "object" || given === null || !("path" in given)) return given;
-    const { path, ...rest } = given;
-    if (path === copyRoot || path === "." || path === "") return rest;
-    return typeof path === "string" && path.startsWith(`${copyRoot}/`)
-      ? { ...rest, path: path.slice(copyRoot.length + 1) }
-      : given;
-  };
-  const tools: ReadonlyArray<ProjectTool> = [
+  const read = (root: string) =>
     defineTool(
       "read_file",
       "Reads a text file of the project, with paths relative to its root.",
       CopyReadInput,
       (input) =>
         files
-          .read(copyRoot, input)
+          .read(root, input)
           .pipe(
             Effect.map(({ text, totalLines, truncated }) =>
               truncated ? `${text}\n[Cut off. The file has ${totalLines} lines.]` : text,
             ),
           ),
-    ),
+    );
+  const readAttachment = read(attachmentsDir);
+  const call = Effect.fn("projectTools.call")((tool: ProjectTool, given: unknown) => {
+    if (typeof given !== "object" || given === null || !("path" in given)) return tool.call(given);
+    const { path, ...rest } = given;
+    if (path === copyRoot || path === "." || path === "") return tool.call(rest);
+    if (typeof path !== "string") return tool.call(given);
+    if (tool.name === readAttachment.name && path.startsWith(attachmentsDir + "/")) {
+      return readAttachment.call({ ...rest, path: path.slice(attachmentsDir.length + 1) });
+    }
+    return tool.call(
+      path.startsWith(copyRoot + "/") ? { ...rest, path: path.slice(copyRoot.length + 1) } : given,
+    );
+  });
+  const tools: ReadonlyArray<ProjectTool> = [
+    read(copyRoot),
     defineTool(
       "list_files",
       "Lists one folder of the project. Without a path, its root.",
@@ -340,7 +347,7 @@ export const makeFileTools = Effect.fn("projectTools.makeFileTools")(function* (
     ),
   ];
   return [
-    ...tools.map((tool) => ({ ...tool, call: (given: unknown) => tool.call(withoutRoot(given)) })),
+    ...tools.map((tool) => ({ ...tool, call: (given: unknown) => call(tool, given) })),
     ...makeSkillTools(setup),
   ];
 });

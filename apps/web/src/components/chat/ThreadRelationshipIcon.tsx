@@ -10,6 +10,7 @@ import {
   type ProviderInstanceEntry,
 } from "../../providerInstances";
 import { ProviderInstanceIcon } from "./ProviderInstanceIcon";
+import { providerBrandDriver } from "@t3tools/client-runtime/state/provider-instance-display";
 
 export function threadRelationshipStatusLabel(
   status: string | null,
@@ -78,7 +79,7 @@ export function ThreadRelationshipIcon({
     <span className="relative inline-flex h-4 min-w-4 shrink-0 items-center justify-center">
       {driver ? (
         <ProviderInstanceIcon
-          driverKind={driver}
+          driverKind={provider ? providerBrandDriver(provider) : driver}
           displayName={entry?.displayName ?? provider?.displayName ?? driver}
           accentColor={entry?.accentColor}
           acpRegistryAgentId={entry?.acpRegistryAgentId}

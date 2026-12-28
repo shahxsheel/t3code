@@ -176,7 +176,10 @@ export function useModelSummary(ref: ThreadRef) {
   return {
     driver: current?.driver ?? null,
     iconUrl: current?.providerIconUrl ?? null,
-    label: current?.shortName ?? selection?.model ?? m(msg("Model")),
+    label:
+      current?.machineLabel == null
+        ? (current?.shortName ?? selection?.model ?? m(msg("Model")))
+        : `${current.shortName} · ${current.machineLabel}`,
     effortLabel: getProviderOptionCurrentLabel(effort, selection),
   };
 }

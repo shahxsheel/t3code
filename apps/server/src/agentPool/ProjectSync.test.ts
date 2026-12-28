@@ -132,7 +132,12 @@ const pair = Effect.fn("ProjectSyncTest.pair")(function* (root: string) {
 const fixture = Effect.fn("ProjectSyncTest.fixture")(function* <A, E>(
   test: (
     root: string,
-  ) => Effect.Effect<A, E, ProjectSync.ProjectSync | CopyFileTools.CopyFileTools | Scope.Scope>,
+  ) => Effect.Effect<
+    A,
+    E,
+    ProjectSync.ProjectSync | CopyFileTools.CopyFileTools | ServerConfig.ServerConfig | Scope.Scope
+  >,
+  blobLimit?: number,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pool-sync-" });
@@ -153,6 +158,11 @@ const fixture = Effect.fn("ProjectSyncTest.fixture")(function* <A, E>(
     Effect.provide(
       Layer.merge(
         ProjectSync.layer.pipe(
+          Layer.provide(
+            blobLimit === undefined
+              ? Layer.empty
+              : Layer.succeed(ProjectSync.PoolBlobLimit, blobLimit),
+          ),
           Layer.provide(AgentSandbox.layer),
           Layer.provide(ServerSecretStore.layer.pipe(Layer.provide(PlatformCrypto.layer))),
           Layer.provideMerge(vcs),
@@ -688,6 +698,41 @@ it.live("keeps an ignored secret from an agent that edits the ignore file, until
         });
         assert.include((yield* visit()).copy, ".env");
       }),
+    ),
+  ),
+);
+
+it.live("drops old versions on both machines, and sends one again when a file returns to it", () =>
+  live(
+    fixture(
+      (root) =>
+        Effect.gen(function* () {
+          yield* write(root, "file", "version 0\n");
+          const sync = yield* pair(root);
+          // Twice, for the answer to a prune asked for during the first pass.
+          const settle = sync.settle.pipe(Effect.andThen(sync.settle));
+          for (let version = 1; version <= 6; version++) {
+            yield* write(version % 2 ? sync.copy.root : root, "file", `version ${version}\n`);
+            yield* settle;
+          }
+          const { stateDir } = yield* ServerConfig.ServerConfig;
+          const pool = NodePath.join(stateDir, "agent-pool");
+          const stored = yield* disk(() => NodeFSP.readdir(pool, { recursive: true }));
+          for (const side of ["project-", "copies"]) {
+            const blobs = stored.filter(
+              (path) => path.startsWith(side) && /[/\\]blobs[/\\]/.test(path),
+            );
+            assert.isAtMost(blobs.length, 3, `${side}: ${blobs.length} versions kept`);
+          }
+          // Each machine once had each of these sent to it, and has dropped it since.
+          yield* write(root, "file", "version 0\n");
+          yield* settle;
+          assert.equal(yield* read(sync.copy.root, "file"), "version 0\n");
+          yield* write(sync.copy.root, "file", "version 1\n");
+          yield* settle;
+          assert.equal(yield* read(root, "file"), "version 1\n");
+        }),
+      0,
     ),
   ),
 );

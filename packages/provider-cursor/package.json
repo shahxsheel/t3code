@@ -7,6 +7,8 @@
     "./settings": "./src/settings.ts",
     "./server": "./src/server.ts",
     "./testing": "./src/testing.ts",
+    "./server/status": "./src/server/status.ts",
+    "./server/CursorSdkCatalog": "./src/server/CursorSdkCatalog.ts",
     "./server/CursorAgentSdk": "./src/server/CursorAgentSdk.ts",
     "./server/CursorAgentSdkProcessRunner": "./src/server/CursorAgentSdkProcessRunner.ts",
     "./server/worker": "./src/server/CursorAgentSdkWorker.ts",

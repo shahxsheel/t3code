@@ -1,11 +1,14 @@
 import { type ProviderAuthMethod, ProviderSetupError } from "@t3tools/contracts/providerSetup";
+import { CursorSettings } from "@t3tools/provider-cursor/settings";
 import { loadCursorSdk } from "@t3tools/provider-cursor/server/sdk";
 import * as ProviderAuthFlow from "@t3tools/provider-core/server/providerAuthFlow";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
 
-import type { PoolAgent, PoolSignInInput } from "../PoolAgents.ts";
+import type { PoolAccount, PoolAgent, PoolSignInInput } from "../PoolAgents.ts";
 
 const METHODS: ReadonlyArray<ProviderAuthMethod> = [
   {
@@ -107,11 +110,41 @@ const signIn = Effect.fn("GrokPoolAgent.signIn")(function* (input: PoolSignInInp
   });
 });
 
+const decodeCursorConfig = Schema.decodeUnknownOption(CursorSettings);
+const defaults = Schema.decodeSync(CursorSettings)({});
+
+/**
+ * The catalog of the pool's account: this machine's own instance lists no models while its user
+ * isn't signed in to it. T3 asks for it over HTTPS, so no agent starts.
+ */
+const probe = Effect.fn("GrokPoolAgent.probe")(function* (
+  _executable: string,
+  _confined: unknown,
+  discoverModels: boolean,
+  account: PoolAccount,
+) {
+  if (!discoverModels || Option.isNone(account.token)) return {};
+  const { checkCursorProviderStatus } = yield* Effect.promise(
+    () => import("@t3tools/provider-cursor/server/status"),
+  );
+  const { layer } = yield* Effect.promise(
+    () => import("@t3tools/provider-cursor/server/CursorSdkCatalog"),
+  );
+  const config = Option.getOrElse(decodeCursorConfig(account.instance.config), () => defaults);
+  const found = yield* checkCursorProviderStatus(
+    { ...config, enabled: true },
+    { CURSOR_API_KEY: Redacted.value(account.token.value) },
+  ).pipe(Effect.provide(layer));
+  // A check that failed lists only custom models, which mustn't replace the last catalog.
+  return found.status === "ready" ? { models: found.models } : {};
+});
+
 export const agent: PoolAgent = {
   name: "Grok Build",
   // This server's Node: the agent is T3's own worker.
   command: () => process.execPath,
   signIn,
+  probe,
   isSignedOut: ({ message }) => /api key|unauthenticated|authenticat/iu.test(message),
   // Opening its thread exchanges the key, so an expired one fails there, before any turn.
   refusedSignIn: (error) => {

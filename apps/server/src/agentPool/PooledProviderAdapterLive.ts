@@ -869,12 +869,13 @@ const make = Effect.gen(function* () {
 
 export const layer = Layer.effect(PooledProviderAdapter, make);
 
-/** While in a pool, has the other machines drop their copies for threads nobody will reopen soon. */
+/** While in a pool, has the other machines drop their copies of archived and deleted threads. */
 export const layerCopyCleanup = Layer.effectDiscard(
   Effect.gen(function* () {
     const connection = yield* PoolConnection.PoolConnection;
     const membership = yield* PoolMembership.PoolMembership;
     const events = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
     const discardFrom = Effect.fnUntraced(function* (
       eventType: "thread.archived" | "thread.deleted",
     ) {
@@ -883,13 +884,36 @@ export const layerCopyCleanup = Layer.effectDiscard(
         .stream({ eventType, afterSequence })
         .pipe(Stream.runForEach(({ event }) => connection.discardCopies(event.threadId)));
     });
-    const discarding = Effect.all([discardFrom("thread.archived"), discardFrom("thread.deleted")], {
-      concurrency: "unbounded",
-      discard: true,
-    }).pipe(
-      Effect.catch((error) =>
-        Effect.logWarning("agent pool copies are left to expire", { cause: error }),
+    const logged = Effect.catch((error: { readonly message: string }) =>
+      Effect.logWarning("Some agent pool copies stay until their machine links up again", {
+        cause: error,
+      }),
+    );
+    /** For what happened while the host was offline. A thread that was reopened keeps its copy. */
+    const answerHosts = connection.heldCopies.pipe(
+      Stream.runForEach(({ host, threadIds }) =>
+        Effect.forEach(
+          threadIds,
+          (threadId) =>
+            projections.findThread(threadId).pipe(
+              Effect.flatMap((thread) =>
+                thread !== null && thread.archivedAt === null && thread.deletedAt === null
+                  ? Effect.void
+                  : connection.discardUnusedCopy({ host, threadId }),
+              ),
+              logged,
+            ),
+          { discard: true },
+        ),
       ),
+    );
+    const discarding = Effect.all(
+      [
+        discardFrom("thread.archived").pipe(logged),
+        discardFrom("thread.deleted").pipe(logged),
+        answerHosts,
+      ],
+      { concurrency: "unbounded", discard: true },
     );
     yield* forkParked(
       membership.stateChanges.pipe(

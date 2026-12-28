@@ -273,6 +273,7 @@ it.live(
               assert.equal(resumed.toProject.sent(), frames);
             }),
           );
+          assert.deepEqual(yield* service.heldCopies(projectPeer), [threadId]);
           yield* service.discardCopy({ project: projectPeer, threadId });
           assert.isFalse(
             yield* disk(() =>

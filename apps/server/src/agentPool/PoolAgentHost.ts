@@ -858,6 +858,12 @@ const make = Effect.gen(function* () {
         sync
           .discardCopy(copy)
           .pipe(Effect.catch((error) => Effect.logWarning(error.message, error))),
+      heldCopies: (project) =>
+        sync
+          .heldCopies(project)
+          .pipe(
+            Effect.catch((error) => Effect.logWarning(error.message, error).pipe(Effect.as([]))),
+          ),
     });
   }).pipe(Effect.scoped);
 

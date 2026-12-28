@@ -1,6 +1,7 @@
 import * as NodeWS from "@effect/platform-node/NodeWS";
 import type { PoolState } from "@t3tools/contracts/agentPool";
 import {
+  MAX_POOL_COPIES_PER_FRAME,
   MAX_POOL_FRAME_BYTES,
   POOL_CONNECT_JWT_TYP,
   POOL_CONNECT_ROUTE,
@@ -19,6 +20,7 @@ import {
 } from "@t3tools/contracts/agentPoolWire";
 import { EnvironmentId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as Arr from "effect/Array";
 import type * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -157,6 +159,11 @@ export interface PoolSessionRequest {
   readonly projectRoot: string;
 }
 
+interface HeldCopies {
+  readonly host: EnvironmentId;
+  readonly threadIds: ReadonlyArray<ThreadId>;
+}
+
 type PoolCaller = Effect.Success<
   ReturnType<PoolMembership.PoolMembership["Service"]["verifyProof"]>
 >;
@@ -183,8 +190,15 @@ export class PoolConnection extends Context.Service<
       | ManagedPolicyRefusedError,
       Scope.Scope
     >;
-    /** A. Best effort: a host that is offline drops its copy when it expires. */
+    /** A. Reaches only linked hosts. The others name their copy in `heldCopies` later. */
     readonly discardCopies: (threadId: ThreadId) => Effect.Effect<void>;
+    /** A. The threads a host holds copies for, each time the two link up. For one consumer. */
+    readonly heldCopies: Stream.Stream<HeldCopies>;
+    /** A. Leaves the copy alone while a session of this machine uses it. */
+    readonly discardUnusedCopy: (input: {
+      readonly host: EnvironmentId;
+      readonly threadId: ThreadId;
+    }) => Effect.Effect<void>;
 
     /** B. Runs one caller's socket until it closes or the caller leaves the pool. */
     readonly serve: (input: {
@@ -202,6 +216,7 @@ export class PoolConnection extends Context.Service<
         readonly project: EnvironmentId;
         readonly threadId: ThreadId;
       }) => Effect.Effect<void>;
+      readonly heldCopies: (project: EnvironmentId) => Effect.Effect<ReadonlyArray<ThreadId>>;
     }) => Effect.Effect<never, never, Scope.Scope>;
     /** B. Replaces what connected members, and those that connect later, see. */
     readonly announceAgents: (agents: ReadonlyArray<PoolSharedAgent>) => Effect.Effect<void>;
@@ -417,6 +432,7 @@ const make = Effect.gen(function* () {
   const projects = new Map<EnvironmentId, Peer<HostCore>>();
   let hosting: Hosting | null = null;
   let shared: ReadonlyArray<PoolSharedAgent> | null = null;
+  const heldCopies = yield* Queue.unbounded<HeldCopies>();
 
   const uuid = random.uuidV4().pipe(Effect.orDie);
   const memberNow = (environmentId: EnvironmentId) =>
@@ -565,6 +581,8 @@ const make = Effect.gen(function* () {
         return merge(environmentId, frame.state);
       case "shared_agents":
         return reportLinks(environmentId, frame.agents);
+      case "held_copies":
+        return Queue.offer(heldCopies, { host: environmentId, threadIds: frame.threadIds });
       case "session_closed":
       case "session_message":
       case "ack": {
@@ -738,6 +756,14 @@ const make = Effect.gen(function* () {
 
   // ── The host's side: answering projects ──────────────────────────
 
+  /** Once a machine is linked and this one hosts, whichever comes last. */
+  const listCopies = Effect.fnUntraced(function* (environmentId: EnvironmentId, link: PoolLink) {
+    const threadIds = yield* hosting?.heldCopies(environmentId) ?? Effect.succeed([]);
+    for (const part of Arr.chunksOf(threadIds, MAX_POOL_COPIES_PER_FRAME)) {
+      link.send(encodeToProject({ type: "held_copies", threadIds: part }));
+    }
+  });
+
   const onFrameFromProject = (
     project: Peer<HostCore>,
     link: PoolLink,
@@ -844,6 +870,7 @@ const make = Effect.gen(function* () {
         for (const [sessionId, session] of Array.from(project.sessions)) {
           yield* session.attach(link, listed.get(sessionId) ?? 0);
         }
+        yield* listCopies(environmentId, link).pipe(Effect.forkScoped);
         yield* run(...shareState(environmentId, link, encodeToProject), Effect.forever(readFrame));
       }).pipe(
         Effect.ensuring(detachAll(project, link).pipe(Effect.andThen(reportLinks(environmentId)))),
@@ -953,6 +980,20 @@ const make = Effect.gen(function* () {
         for (const host of hosts.values()) host.link?.send(frame);
       });
     }),
+    heldCopies: Stream.fromQueue(heldCopies),
+    discardUnusedCopy: Effect.fn("PoolConnection.discardUnusedCopy")(function* (input) {
+      yield* Effect.sync(() => {
+        const host = hosts.get(input.host);
+        // The host handles this before any session that opens from here on.
+        if (
+          [...(host?.sessions.values() ?? [])].some(
+            ({ session }) => session.threadId === input.threadId,
+          )
+        )
+          return;
+        host?.link?.send(encodeToHost({ type: "discard_copy", threadId: input.threadId }));
+      });
+    }),
     serve,
     host: Effect.fn("PoolConnection.host")(function* (input) {
       yield* Effect.acquireRelease(
@@ -966,6 +1007,9 @@ const make = Effect.gen(function* () {
             for (const project of projects.values()) endAll(project, reason);
           }),
       );
+      for (const [environmentId, { link }] of projects) {
+        if (link !== null) yield* listCopies(environmentId, link).pipe(Effect.forkScoped);
+      }
       return yield* Effect.never;
     }),
     announceAgents: Effect.fn("PoolConnection.announceAgents")(function* (agents) {

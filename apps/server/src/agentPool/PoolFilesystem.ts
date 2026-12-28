@@ -736,6 +736,29 @@ export class PoolTree {
         if (fd !== this.#fd) NodeFS.closeSync(fd);
       }
     }
+    if (file === null) this.#removeEmptied(parts, names);
+  }
+
+  /** As Git does, takes the folders a deletion left empty with it. */
+  #removeEmptied(folders: ReadonlyArray<string>, names: NameCache) {
+    for (let depth = folders.length; depth > 0; depth--) {
+      const parent = folders.slice(0, depth - 1).join("/");
+      const name = folders[depth - 1]!;
+      let fd: number;
+      try {
+        fd = this.#directory(parent, false);
+      } catch {
+        return;
+      }
+      try {
+        // Fails on a folder that holds anything.
+        if (native().unlink(fd, name, native().isDirectory) < 0) return;
+      } finally {
+        if (fd !== this.#fd) NodeFS.closeSync(fd);
+      }
+      names.delete(folders.slice(0, depth).join("/"));
+      names.get(parent)?.delete(name);
+    }
   }
 
   /**

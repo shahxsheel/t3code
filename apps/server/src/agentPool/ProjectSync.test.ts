@@ -801,6 +801,20 @@ it.live("syncs a folder renamed in case only, from either machine", () =>
         yield* rename(session.copy.root, "parts", "PARTS");
         assert.deepEqual(yield* names(root), [".git", ".gitignore", "PARTS"]);
         assert.equal(yield* read(root, "PARTS/a"), "a");
+        // A folder emptied by a move doesn't stay behind on the other machine.
+        yield* disk(() => NodeFSP.mkdir(NodePath.join(session.copy.root, "moved")));
+        yield* rename(session.copy.root, "PARTS/a", "moved/a");
+        yield* disk(() =>
+          NodeFSP.rm(NodePath.join(session.copy.root, "PARTS"), { recursive: true }),
+        );
+        yield* session.settle;
+        assert.deepEqual(yield* names(root), [".git", ".gitignore", "PARTS", "moved"]);
+        yield* disk(() => NodeFSP.rm(NodePath.join(root, "PARTS/.DS_Store")));
+        yield* write(root, "PARTS/b", "b");
+        yield* session.settle;
+        yield* disk(() => NodeFSP.rm(NodePath.join(root, "PARTS/b")));
+        yield* session.settle;
+        assert.deepEqual(yield* names(session.copy.root), [".git", ".gitignore", "moved"]);
       }),
     ),
   ),

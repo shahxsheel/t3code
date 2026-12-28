@@ -2,11 +2,28 @@ import { expect, it } from "@effect/vitest";
 import type { PoolMcpServer, PoolSetupEdit } from "@t3tools/contracts/agentPool";
 import { POOL_CONNECT_JWT_TYP } from "@t3tools/contracts/agentPoolWire";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
-import { joinPool, startMachine } from "./pool.testkit.ts";
+import { ServerConfig } from "../config.ts";
+import { joinPool, type Machine, startMachine } from "./pool.testkit.ts";
+
+/** Whether the machine deletes what it keeps for a pool. */
+const hasDeparted = Effect.fn("hasDeparted")(function* ({ membership }: Machine) {
+  const departure = yield* membership.departures.pipe(
+    Stream.runHead,
+    Effect.timeoutOption("1 second"),
+    Effect.forkScoped,
+  );
+  yield* TestClock.adjust("1 second");
+  return Option.isSome(yield* Fiber.join(departure));
+});
 
 const mcpEdit = (server: PoolMcpServer): PoolSetupEdit => ({
   kind: "mcp_server",
@@ -192,7 +209,7 @@ it.effect("accepts a member's proof once, and nobody else's", () =>
   }),
 );
 
-it.effect("keeps the pool across a restart, and holds it back while policy rules it out", () =>
+it.effect("only leaving the pool counts as a departure, not a policy or an unreadable file", () =>
   Effect.gen(function* () {
     const a = yield* startMachine("a");
     const b = yield* startMachine("b");
@@ -207,13 +224,26 @@ it.effect("keeps the pool across a restart, and holds it back while policy rules
       { label: "b", sharedModels: [{ model: "gpt" }] },
     ]);
 
-    const managed = yield* startMachine("b", {
-      stateFolder,
-      policy: { version: 1, organization: "Acme", limits: { agentPool: false } } as never,
-    });
+    const policy = { version: 1, organization: "Acme", limits: { agentPool: false } } as never;
+    const managed = yield* startMachine("b", { stateFolder, policy });
     expect((yield* managed.membership.status).poolId).toBeNull();
     expect(yield* Effect.flip(managed.membership.join(null))).toMatchObject({
       _tag: "ManagedPolicyRefusedError",
     });
+    expect(yield* hasDeparted(managed)).toBe(false);
+
+    // The server may have stopped before it cleaned up after leaving.
+    yield* restarted.membership.leave;
+    expect(yield* hasDeparted(yield* startMachine("b", { stateFolder }))).toBe(true);
+    expect(yield* hasDeparted(yield* startMachine("b", { stateFolder, policy }))).toBe(true);
+
+    const { stateDir } = Context.get(a.services, ServerConfig);
+    yield* Context.get(a.services, FileSystem.FileSystem).writeFileString(
+      `${stateDir}/agent-pool.json`,
+      "{",
+    );
+    const unreadable = yield* startMachine("a", { stateFolder: a.stateFolder });
+    expect((yield* unreadable.membership.status).poolId).toBeNull();
+    expect(yield* hasDeparted(unreadable)).toBe(false);
   }),
 );

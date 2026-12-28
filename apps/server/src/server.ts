@@ -1121,7 +1121,9 @@ const layerMakeRoutes = Layer.mergeAll(
   ),
   // Shares the WebSocket's ProviderMaintenanceRunner, so its updates queue behind manual ones.
   ProviderAutoUpdate.layer,
-  PooledProviderAdapterLive.layerCopyCleanup.pipe(Layer.provide(RuntimeLayer.layerEventSink)),
+  PooledProviderAdapterLive.layerCopyCleanup.pipe(
+    Layer.provide(Layer.merge(ProjectionStoreV2.layer, RuntimeLayer.layerEventSink)),
+  ),
   PoolAgentHost.layerRunning.pipe(
     Layer.provide(PoolAgentHost.layer),
     Layer.provide(CopyFileTools.layer),

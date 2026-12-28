@@ -1,5 +1,6 @@
 import { expect, it } from "@effect/vitest";
 import {
+  MAX_POOL_COPIES_PER_FRAME,
   type PoolCommandEvent,
   POOL_CONNECT_JWT_TYP,
   POOL_RECONNECT_WINDOW_MS,
@@ -15,12 +16,14 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import { joinPool, type Machine, startMachine } from "./pool.testkit.ts";
 import type {
+  PoolConnection,
   PoolHostHandlers,
   PoolHostSession,
   PoolProjectHandlers,
@@ -82,6 +85,7 @@ const openSession = (
 const hostAgents = (
   host: Machine,
   handlers: (session: PoolHostSession) => Partial<PoolHostHandlers> = () => ({}),
+  copies: Partial<Parameters<PoolConnection["Service"]["host"]>[0]> = {},
 ) =>
   host.connection
     .host({
@@ -92,6 +96,8 @@ const hostAgents = (
           ...handlers(session),
         })),
       discardCopy: () => Effect.void,
+      heldCopies: () => Effect.succeed([]),
+      ...copies,
     })
     .pipe(Effect.forkScoped({ startImmediately: true }));
 
@@ -176,6 +182,36 @@ it.live("a session loses, repeats and reorders nothing when its socket drops", (
     expect(commands).toEqual(["build"]);
     expect(output).toMatchObject([{ text: "1" }, { text: "2" }, { text: "3" }, { exitCode: 0 }]);
     expect(b.network.dials).toBeGreaterThan(5);
+  }),
+);
+
+it.live("a host names its copies at every link, and one in use can't be discarded", () =>
+  Effect.gen(function* () {
+    const [a, b] = yield* Effect.all([startMachine("a"), startMachine("b")]);
+    const held = Array.from({ length: MAX_POOL_COPIES_PER_FRAME + 1 }, (_, index) =>
+      ThreadId.make(index === 0 ? "thread" : `thread-${index}`),
+    );
+    const discarded = yield* Queue.unbounded<ThreadId>();
+    yield* hostAgents(b, undefined, {
+      heldCopies: () => Effect.succeed(held),
+      discardCopy: ({ threadId }) => Queue.offer(discarded, threadId),
+    });
+    yield* joinPool(a, b);
+    const named = a.connection.heldCopies.pipe(
+      Stream.take(2),
+      Stream.runCollect,
+      Effect.map((frames) => frames.flatMap(({ threadIds }) => threadIds)),
+    );
+    expect(yield* named).toEqual(held);
+
+    yield* openSession(a, b);
+    for (const threadId of held.slice(0, 2)) {
+      yield* a.connection.discardUnusedCopy({ host: b.id, threadId });
+    }
+    expect(yield* Queue.take(discarded)).toBe("thread-1");
+
+    b.cut();
+    expect(yield* named).toEqual(held);
   }),
 );
 

@@ -338,7 +338,12 @@ function SharedAgent({
             </div>
           </div>
           {tasks.length === 0 ? null : (
-            <RunningTasks environmentId={environmentId} providers={providers} tasks={tasks} />
+            <RunningTasks
+              environmentId={environmentId}
+              providers={providers}
+              agent={agent}
+              tasks={tasks}
+            />
           )}
           {canSignIn && account !== null ? (
             <div className="border-t border-border/50">
@@ -371,10 +376,12 @@ function SharedAgent({
 function RunningTasks({
   environmentId,
   providers,
+  agent,
   tasks,
 }: {
   readonly environmentId: EnvironmentPresentation["environmentId"];
   readonly providers: ReadonlyArray<ServerProvider>;
+  readonly agent: ShareableAgent;
   readonly tasks: ReadonlyArray<PoolTask>;
 }) {
   const gt = useGT();
@@ -394,7 +401,7 @@ function RunningTasks({
             </p>
             <ul className="grid gap-1">
               {held.map((task) => {
-                const { model } = poolTaskNames(providers, task);
+                const { model } = poolTaskNames(providers, [agent], task);
                 const age = poolTaskAge(task.since, now, m);
                 return (
                   <li key={task.taskId} className="flex items-center justify-between gap-3">

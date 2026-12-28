@@ -1,7 +1,12 @@
 import { useAtomValue } from "@effect/atom-react";
 import { poolBusyCopy, poolTaskAge } from "@t3tools/client-runtime/agent-pool-sharing";
 import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
-import type { PoolPendingChange, PoolTask, PoolWhenBusy } from "@t3tools/contracts/agentPool";
+import type {
+  PoolPendingChange,
+  PoolStatus,
+  PoolTask,
+  PoolWhenBusy,
+} from "@t3tools/contracts/agentPool";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { T, useGT, useMessages } from "gt-react";
@@ -9,6 +14,7 @@ import { useState } from "react";
 
 import { useNowMinute } from "../../../hooks/useNowMinute";
 import { agentPoolEnvironment } from "../../../state/agentPool";
+import { useEnvironmentQuery } from "../../../state/query";
 import { providersIgnoringCheckedAtAtom } from "../../../state/server";
 import {
   AlertDialog,
@@ -102,14 +108,18 @@ export function usePoolChange(environmentId: EnvironmentId) {
 /** The agent and model of a task by the names this machine knows them by. */
 export function poolTaskNames(
   providers: ReadonlyArray<ServerProvider>,
+  shareableAgents: PoolStatus["shareableAgents"],
   task: Pick<PoolTask, "instanceId" | "model">,
 ) {
   const provider = providers.find(
     (candidate) => candidate.hostedOn === undefined && candidate.instanceId === task.instanceId,
   );
+  // The pool's sign-in can offer models this machine's own doesn't list.
+  const models = shareableAgents.find((agent) => agent.instanceId === task.instanceId)?.models;
   return {
     agent: provider ? resolveProviderInstanceDisplayName(provider) : task.instanceId,
-    model: provider?.models.find(({ slug }) => slug === task.model)?.name ?? task.model,
+    model:
+      (models ?? provider?.models)?.find(({ slug }) => slug === task.model)?.name ?? task.model,
   };
 }
 
@@ -127,6 +137,7 @@ function PoolBusyDialog({
   const gt = useGT();
   const m = useMessages();
   const providers = useAtomValue(providersIgnoringCheckedAtAtom(environmentId));
+  const status = useEnvironmentQuery(agentPoolEnvironment.status({ environmentId, input: {} }));
   const now = Date.parse(`${useNowMinute()}:00Z`);
   const copy = poolBusyCopy(kind, tasks.length, m);
   return (
@@ -144,7 +155,11 @@ function PoolBusyDialog({
           </AlertDialogDescription>
           <ul className="grid max-h-48 gap-1 overflow-y-auto text-start text-sm">
             {tasks.map((task) => {
-              const { agent, model } = poolTaskNames(providers, task);
+              const { agent, model } = poolTaskNames(
+                providers,
+                status.data?.shareableAgents ?? [],
+                task,
+              );
               const age = poolTaskAge(task.since, now, m);
               const values = { agent, model, machine: task.machineLabel, age };
               return (

@@ -4,7 +4,6 @@ import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import * as NodeURL from "node:url";
 
 import { buildLinuxSandboxArgs } from "./AgentSandboxLinux.ts";
 
@@ -32,7 +31,7 @@ function listen(server) {
   });
 }
 
-async function check(arch) {
+async function check(arch, binaries) {
   const root = NodeFS.realpathSync(NodeFS.mkdtempSync("/tmp/t3-pool-linux-"));
   const allowedServer = NodeNet.createServer((socket) => socket.destroy());
   const blockedServer = NodeNet.createServer((socket) => socket.destroy());
@@ -48,7 +47,7 @@ async function check(arch) {
     }
 
     function fixture(name) {
-      const source = NodeURL.fileURLToPath(new URL(`./${name}-${arch}`, import.meta.url));
+      const source = NodePath.join(binaries, `${name}-${arch}`);
       const destination = NodePath.join(root, name);
       NodeFS.copyFileSync(source, destination);
       NodeFS.chmodSync(destination, 0o700);
@@ -127,7 +126,7 @@ try {
   // oxlint-disable-next-line t3code/no-global-process-runtime -- Selects a prebuilt fixture for the actual host.
   const arch = NodeOS.arch();
   if (arch !== "x64" && arch !== "arm64") throw new Error("Use an x64 or arm64 Linux host.");
-  await check(arch);
+  await check(arch, process.argv[2] ?? import.meta.dirname);
 } catch (error) {
   console.error(error.message);
   process.exitCode = 1;

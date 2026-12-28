@@ -89,7 +89,7 @@ const threadConfig = (config: unknown) =>
 /**
  * Codex's own sandbox can't run inside T3's, which already holds every limit it would add. T3's has
  * to let Codex reach its own sign-in though, and `apply_patch` would reach it too, so every patch
- * asks first, in Full access as well. `guardPatches` answers.
+ * asks first, in Full access as well. `guardPatches` answers. `codexPatchHook` checks each one too.
  */
 const PATCHES_ASK = { approvalPolicy: "untrusted", approvalsReviewer: "user" } as const;
 
@@ -119,15 +119,24 @@ type CodexClient = Effect.Success<ReturnType<typeof openCodexAppServerClient>>;
 /**
  * Refuses, without asking anyone, a patch that reads or writes outside the writable folders. Such a
  * change is also shown without its text: Codex has read the file by then, and the other machine
- * shows it.
+ * shows it. Calls `unchecked` if a patch is applied without having got past this and the hook,
+ * as a later Codex might let one.
  */
 const guardPatches = Effect.fnUntraced(function* (
   client: CodexClient,
   writable: ReadonlySet<string>,
+  unchecked: Effect.Effect<void>,
 ) {
   const patches = new Map<string, Array<string>>();
   /** The calls whose patch the hook passed. */
   const passed = new Set<string>();
+  /** The calls this answered yes to, which takes the hook's pass. */
+  const approved = new Set<string>();
+  yield* client.handleServerNotification("item/completed", ({ item }) =>
+    item.type === "fileChange" && item.status === "completed" && !approved.has(item.id)
+      ? unchecked
+      : Effect.void,
+  );
   yield* client.handleServerNotification("hook/completed", ({ run }) =>
     Effect.sync(() => {
       if (
@@ -189,14 +198,14 @@ const guardPatches = Effect.fnUntraced(function* (
       ).pipe(
         // Asked again, since a person may have taken a while. Never "for the session": Codex
         // would stop asking about those paths.
-        Effect.map(({ decision }) => ({
-          decision:
-            decision === "cancel"
-              ? decision
-              : (decision === "accept" || decision === "acceptForSession") && allowed()
-                ? ("accept" as const)
-                : ("decline" as const),
-        })),
+        Effect.map(({ decision }) => {
+          if (decision === "cancel") return { decision };
+          if ((decision !== "accept" && decision !== "acceptForSession") || !allowed()) {
+            return { decision: "decline" as const };
+          }
+          approved.add(payload.itemId);
+          return { decision: "accept" as const };
+        }),
       );
     });
   };
@@ -228,16 +237,13 @@ const MAX_INSTRUCTIONS_CHARS = 32 * 1024;
  * Codex leaves out the instructions of an untrusted project, so they go where it reads the user's
  * own, which the pool doesn't use. The new home is still out of the agent's reach here.
  */
-const launcher = Effect.fn("CodexPoolAdapter.launcher")(function* (
-  input: PoolAgentStart,
-  writable: Set<string>,
-) {
+const launcher = Effect.fn("CodexPoolAdapter.launcher")(function* (input: PoolAgentStart) {
   const pinned = pinnedArgs(input.copyRoot);
   const own = yield* input.readCopyFile("AGENTS.override.md");
   const instructions = Option.isSome(own) ? own : yield* input.readCopyFile("AGENTS.md");
   return (process: AgentProcess) => {
     const confined = input.confined.launch({ ...process, args: [...process.args, ...pinned] });
-    if (confined.env.TMPDIR !== undefined) writable.add(confined.env.TMPDIR);
+    if (confined.env.TMPDIR !== undefined) input.writable.add(confined.env.TMPDIR);
     if (Option.isSome(instructions) && confined.env.CODEX_HOME !== undefined) {
       NodeFS.writeFileSync(
         NodePath.join(confined.env.CODEX_HOME, "AGENTS.md"),
@@ -254,9 +260,10 @@ export const start = Effect.fn("CodexPoolAdapter.start")(function* (input: PoolA
   const context = yield* Effect.context<PoolAgentEnv>();
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const environment = yield* HostProcess.Environment;
-  // What a patch may touch: the project copy, and each app-server's temporary folder.
-  const writable = new Set([input.copyRoot]);
-  const confined = makeConfinedSpawner(spawner, launcher(input, writable));
+  const confined = makeConfinedSpawner(spawner, launcher(input));
+  const unchecked = input.endSession(
+    "Codex changed files without T3 Code checking them, so its session was stopped. An update of Codex on the machine with the login can cause this.",
+  );
   const clientFactory: CodexAppServerClientFactoryShape = {
     open: (request) =>
       openCodexAppServerClient(request).pipe(
@@ -271,7 +278,7 @@ export const start = Effect.fn("CodexPoolAdapter.start")(function* (input: PoolA
               client.raw.request(method, poolParams(method, params, input.instructions));
             return {
               ...client,
-              ...(yield* guardPatches(client, writable)),
+              ...(yield* guardPatches(client, input.writable, unchecked)),
               request,
               raw: { ...client.raw, request: rawRequest },
             };

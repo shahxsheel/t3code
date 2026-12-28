@@ -118,7 +118,7 @@ export const agent: PoolAgent = {
   probe,
   isSignedOut: ({ code, message }) => code === "unauthorized" || SIGNED_OUT.test(message),
   readsFiles: false,
-  tools: [patchCheckTool],
+  tools: (writable) => [patchCheckTool(writable)],
   start: (input) =>
     Effect.promise(() => import("./CodexPoolAdapter.ts")).pipe(
       Effect.flatMap(({ start }) => start(input)),

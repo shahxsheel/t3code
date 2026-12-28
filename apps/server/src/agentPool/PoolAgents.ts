@@ -93,6 +93,10 @@ export interface PoolAgentStart {
   readonly readCopyFile: (path: string) => Effect.Effect<Option.Option<string>>;
   /** The models of this machine's own instance. */
   readonly models: Effect.Effect<ReadonlyArray<ServerProviderModel>>;
+  /** What the agent's own file tools may write: the copy, and what its adapter adds. */
+  readonly writable: Set<string>;
+  /** Ends the session and tells the user why. */
+  readonly endSession: (detail: string) => Effect.Effect<void>;
   /** What the agent is told about working on another machine's project. */
   readonly instructions: string;
   readonly onUsageLimits: (
@@ -119,7 +123,7 @@ export interface PoolAgent {
   /** False gives it the pool's own tools for reading and searching the copy. */
   readonly readsFiles: boolean;
   /** Tools of this machine that it needs besides the project's. */
-  readonly tools?: ReadonlyArray<ProjectTool>;
+  readonly tools?: (writable: ReadonlySet<string>) => ReadonlyArray<ProjectTool>;
   readonly probe?: (
     executable: string,
     confined: ConfinedAgent,

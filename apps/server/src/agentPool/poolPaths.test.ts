@@ -110,16 +110,35 @@ it("refuses a path that reaches outside the writable folders", () => {
   }
 });
 
-// Codex would show this as one new file, and ask nothing about the move.
-it.effect("refuses a patch that spells a file as a folder to hide another change", () =>
+// The hook's check, which has to hold when Codex applies a patch without asking.
+it.effect("refuses a patch whose files it can't place inside the project", () =>
   Effect.gen(function* () {
-    const check = (patch: string) => patchCheckTool.call({ patch });
-    const hidden = [
-      "*** Update File: /copy/a",
-      "*** Move to: /login/auth.json",
-      "*** Add File: /copy/a/ ",
-    ];
-    assert.include(yield* check(hidden.join("\n")), "block");
-    assert.equal(yield* check("*** Add File: /copy/a\n+x/"), "{}");
+    const copy = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-pool-patch-"));
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => NodeFS.rmSync(copy, { recursive: true, force: true })),
+    );
+    const tool = patchCheckTool(new Set([copy]));
+    const check = (...lines: ReadonlyArray<string>) =>
+      tool.call({ patch: ["*** Begin Patch", ...lines, "*** End Patch"].join("\n"), cwd: copy });
+    // A header's own text inside an update is the file's.
+    for (const lines of [
+      ["*** Add File: a", "+x/"],
+      [`*** Update File: ${copy}/a`, "*** Move to: b", "@@", " *** Add File: /etc/x"],
+    ]) {
+      assert.equal(yield* check(...lines), "{}", lines.join());
+    }
+    for (const lines of [
+      ["*** Add File: ../x"],
+      ["\u0085*** Delete File: /etc/x "],
+      ["*** Update File: a", "*** Move to: /etc/x"],
+      // Codex would show this as one new file, and ask nothing about the move.
+      ["*** Update File: a", "*** Move to: b", `*** Add File: ${copy}/a/`],
+      ["*** Environment ID: other", "*** Add File: a"],
+      ["*** Rename File: a"],
+      [],
+    ]) {
+      assert.include(yield* check(...lines), "block", lines.join());
+    }
+    assert.include(yield* tool.call({ patch: "*** Add File: a" }), "block");
   }),
 );

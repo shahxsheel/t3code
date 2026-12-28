@@ -1019,7 +1019,7 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
       if (file?.type === "file") wanted.set(file.hash, file.size);
     }
     yield* io(async () => {
-      const retained = new Set<string>();
+      const retained = new Set<string>(snapshot.stored());
       for (const file of [...manifest.values(), ...baseline.values(), ...editBases.values()]) {
         if (file?.type === "file") retained.add(file.hash);
       }

@@ -428,6 +428,11 @@ export class PoolSnapshot {
     return lost;
   }
 
+  /** The content this holds for files it has read. A scan counts on finding it again. */
+  *stored() {
+    for (const { file } of this.#cache.values()) yield file.hash;
+  }
+
   /** Files to read again soon although nothing may report another change to them. */
   changing() {
     return [...this.#changing.keys()];

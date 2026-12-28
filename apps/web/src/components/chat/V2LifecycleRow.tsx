@@ -920,7 +920,8 @@ function HandoffEndpoint(props: {
       : model !== undefined && model.length > 0
         ? model
         : (entry?.displayName ?? props.instanceId);
-  const namedLabel = withMachineLabel(label, entry?.snapshot);
+  // Without a model the label is the agent's name, which already says where it is.
+  const namedLabel = model ? withMachineLabel(label, entry?.snapshot) : label;
   const labelColor = providerTextColor(
     entry?.brandDriverKind ?? entry?.driverKind ?? ProviderDriverKind.make(props.instanceId),
   );

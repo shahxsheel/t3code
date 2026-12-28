@@ -1,0 +1,42 @@
+import type { PoolMcpServer } from "@t3tools/contracts/agentPool";
+import { describe, expect, it } from "vite-plus/test";
+
+import { poolMcpDraft, poolMcpServer } from "./agentPoolMcpForm.ts";
+import { newVariableDraft } from "./mcpServerForm.ts";
+
+// Whatever a save lists in `safe` or writes as text is sent to every machine of the pool.
+describe("saving a shared MCP server", () => {
+  const saved: PoolMcpServer = {
+    enabled: true,
+    safe: ["--verbose"],
+    transport: {
+      type: "stdio",
+      command: "npx",
+      args: [["--verbose"], ["--token=", { secret: "TOKEN" }]],
+      env: [{ name: "API_KEY", secret: true }],
+    },
+  };
+
+  it("keeps each machine's secrets out of an edit that didn't touch them", () => {
+    const { server } = poolMcpServer(poolMcpDraft("docs", saved), {
+      saved,
+      shareArguments: false,
+    });
+
+    expect(server.transport).toEqual(saved.transport);
+    expect(server.safe).toEqual(["--verbose"]);
+  });
+
+  it("shares a new value only when the user says it isn't a secret", () => {
+    const draft = poolMcpDraft("docs", saved);
+    const { server } = poolMcpServer(
+      {
+        ...draft,
+        variables: [...draft.variables, { ...newVariableDraft(), name: "KEY", value: "sk-1" }],
+      },
+      { saved, shareArguments: false },
+    );
+
+    expect(server.safe).not.toContain("sk-1");
+  });
+});

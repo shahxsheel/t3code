@@ -115,6 +115,7 @@ import {
 import { Switch } from "../ui/switch";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { AddProviderInstanceDialog } from "./AddProviderInstanceDialog";
+import { PoolProvidersSection } from "./pool/PoolProvidersSection";
 import { useManagedPolicy } from "~/state/managedPolicy";
 import { ExpandableText } from "./ExpandableText";
 import { IntervalSecondsField } from "./IntervalSecondsField";
@@ -795,6 +796,8 @@ export function EnvironmentProviderSettings({
           </div>
         </SettingsGroup>
       </SettingsSection>
+
+      <PoolProvidersSection environmentId={environmentId} providers={serverProviders} />
 
       <UsageProviderSettings
         key={environmentId}

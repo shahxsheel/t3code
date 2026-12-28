@@ -3,6 +3,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import {
+  POOL_LARGE_IGNORED_FOLDER_BYTES,
   PoolRelativePath,
   type PoolIgnoredEntry,
   PoolIgnoredFilesChoice,
@@ -213,7 +214,6 @@ export class ProjectSync extends Context.Service<
 >()("t3/agentPool/ProjectSync") {}
 
 const leaseDuration = 7 * 24 * 60 * 60 * 1_000;
-const GiB = 1024 ** 3;
 // A change can include two 4096-character link targets plus a path, with JSON escaping.
 const fileBatchSize = 180;
 // Two blobs per change, and one large file with its base on top of a full batch.
@@ -1323,7 +1323,7 @@ const make = Effect.gen(function* () {
               path,
               kind: directory ? "directory" : "file",
               bytes,
-              preselected: answer(path) ?? (!directory || bytes <= GiB),
+              preselected: answer(path) ?? (!directory || bytes <= POOL_LARGE_IGNORED_FOLDER_BYTES),
             });
           }
           return entries;

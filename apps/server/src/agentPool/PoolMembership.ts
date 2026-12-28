@@ -205,6 +205,8 @@ export class PoolMembership extends Context.Service<
     ) => Effect.Effect<void, PoolJoinError | PoolStorageError | ManagedPolicyRefusedError>;
     /** Kept in memory only, so a restart withdraws it, as leaving the pool does. */
     readonly createInvite: Effect.Effect<PoolInvite, PoolNotJoinedError | PoolNoAddressError>;
+    /** Withdraws one unused invite. */
+    readonly cancelInvite: (code: string) => Effect.Effect<void>;
     /** Uses the code up even when a later step fails. */
     readonly acceptJoin: (
       request: PoolJoinRequest,
@@ -1002,6 +1004,10 @@ const make = Effect.gen(function* () {
           ],
     ),
     shareableAgents: current.shareable,
+    hasAddress: (activeMember(current.state, self)?.urls.length ?? 0) > 0,
+    setupRevision: (current.state?.setup ?? [])
+      .map(({ version }) => `${version.counter}.${version.environmentId}`)
+      .join(),
     missingSecrets: current.missingSecrets,
     unapprovedServers: current.unapproved,
   });
@@ -1091,6 +1097,9 @@ const make = Effect.gen(function* () {
     ),
     join,
     createInvite,
+    cancelInvite: Effect.fn("PoolMembership.cancelInvite")((code: string) =>
+      Effect.sync(() => void invites.delete(code)),
+    ),
     acceptJoin,
     leave,
     removeMember: Effect.fn("PoolMembership.removeMember")(function* (environmentId) {

@@ -95,6 +95,7 @@ import {
 import type { WorkflowPaneTab } from "./workflowPane.logic";
 import { WorkflowReferenceChip } from "./WorkflowReferences";
 import { useWorkflowThreadOpen } from "./useWorkflowThreadOpen";
+import { providerBrandDriver } from "@t3tools/client-runtime/state/provider-instance-display";
 
 /** An agent's thread, as a step names it: the linked environment it is in, or null for this one. */
 export interface WorkflowThreadTarget {
@@ -1409,7 +1410,7 @@ function WorkflowBeatRow({
       lead={
         beat.kind === "agent" && provider !== undefined ? (
           <ProviderInstanceIcon
-            driverKind={provider.driver}
+            driverKind={providerBrandDriver(provider)}
             displayName={provider.displayName ?? provider.instanceId}
             accentColor={provider.accentColor}
             size="compact"
@@ -1836,7 +1837,7 @@ function WorkflowAgentCard({
             />
           ) : (
             <ProviderInstanceIcon
-              driverKind={provider.driver}
+              driverKind={providerBrandDriver(provider)}
               displayName={provider.displayName ?? provider.instanceId}
               accentColor={provider.accentColor}
               size="compact"

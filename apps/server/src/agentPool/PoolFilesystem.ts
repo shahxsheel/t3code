@@ -40,6 +40,8 @@ function bindFilesystem() {
     unlink: libc.func("int unlinkat(int, const char *, int)"),
     readlink: libc.func("long readlinkat(int, const char *, _Out_ void *, size_t)"),
     symlink: libc.func("int symlinkat(const char *, int, const char *)"),
+    link: libc.func("int linkat(int, const char *, int, const char *, int)"),
+    rename: libc.func("int renameat(int, const char *, int, const char *)"),
     move: (dir: number, from: string, to: string, exchange: boolean) =>
       rename(dir, from, dir, to, exchange ? 2 : mac ? 4 : 1),
     opendir: libc.func(`fdopendir${inode64}`, "void *", ["int"]),
@@ -68,6 +70,28 @@ export function hasCode(error: unknown, ...codes: string[]) {
   return error instanceof Error && "code" in error && codes.some((code) => error.code === code);
 }
 
+/**
+ * Moves without replacing, or swaps two names. Returns like the system calls do.
+ *
+ * Windows drives in WSL have neither, but they have links. A swap made of those has a tiny gap: a
+ * file that replaces `to` just before the rename is lost.
+ */
+function move(dir: number, from: string, to: string, exchange: boolean): number {
+  const { link, move, rename, unlink } = native();
+  if (move(dir, from, to, exchange) === 0) return 0;
+  if (NodeUtil.getSystemErrorName(-koffi.errno()) !== "EINVAL") return -1;
+  if (!exchange) return link(dir, from, dir, to, 0) < 0 ? -1 : unlink(dir, from, 0);
+  const parked = ownStagingPrefix + NodeCrypto.randomUUID();
+  if (link(dir, to, dir, parked, 0) < 0) return -1;
+  if (rename(dir, from, dir, to) < 0) {
+    const reason = koffi.errno();
+    unlink(dir, parked, 0);
+    koffi.errno(reason);
+    return -1;
+  }
+  return rename(dir, parked, dir, from);
+}
+
 const isAscii = /^[\x20-\x7e]*$/;
 
 export function nameKey(name: string) {
@@ -81,6 +105,11 @@ export function isGitName(name: string) {
   return /^(?:\.git[. ]*(?::.*)?|git~\d+)$/s.test(
     isAscii.test(key) ? key : key.replace(/\p{Default_Ignorable_Code_Point}/gu, ""),
   );
+}
+
+/** Linux allows 255 bytes, macOS 255 UTF-16 units, so a name can be too long for the other side. */
+export function fitsEverywhere(name: string) {
+  return name.length <= 85 || Buffer.byteLength(name) <= 255;
 }
 
 export function isStagingName(name: string) {
@@ -631,7 +660,7 @@ export class PoolTree {
       if (expected === null) {
         if (file === null) return;
         try {
-          check(native().move(fd, stage, name, false));
+          check(move(fd, stage, name, false));
         } catch (error) {
           if (!hasCode(error, "EEXIST")) throw error;
           names.delete(parent);
@@ -644,11 +673,7 @@ export class PoolTree {
           names.delete(parent);
           throw new ChangedPoolPath();
         }
-        check(
-          file === null
-            ? native().move(fd, name, stage, false)
-            : native().move(fd, stage, name, true),
-        );
+        check(file === null ? native().rename(fd, name, fd, stage) : move(fd, stage, name, true));
         cleanup = false;
         const displaced = openEntry(fd, stage);
         closeEntry(displaced);
@@ -685,12 +710,12 @@ export class PoolTree {
     ours: NodeEntry | null,
   ) {
     if (ours === null) {
-      if (native().move(fd, stage, name, false) === 0) return;
+      if (move(fd, stage, name, false) === 0) return;
     } else {
       let staged = displaced;
       let expected: NodeEntry | null = ours;
       for (let attempt = 0; attempt < 4; attempt++) {
-        if (native().move(fd, stage, name, true) < 0) break;
+        if (move(fd, stage, name, true) < 0) break;
         const out = openEntry(fd, stage);
         closeEntry(out);
         if (isRegular(out) && isRegular(expected) && equalLeaf(out, expected, true)) {
@@ -703,7 +728,7 @@ export class PoolTree {
     }
     // Neither version may be dropped, so the one that lost its name gets a visible one.
     const kept = `${name.slice(0, 60)}.kept-${NodeCrypto.randomUUID().slice(0, 8)}`;
-    check(native().move(fd, stage, kept, false));
+    check(native().rename(fd, stage, fd, kept));
   }
 }
 

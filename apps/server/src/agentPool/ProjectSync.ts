@@ -893,6 +893,7 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
         .pipe(Effect.mapError((cause) => syncError(cause)));
       for (const path of listing.unsupported) leftOut.add(path, "unsupported_name");
       return yield* longIo(async (signal) => {
+        for (const path of listing.strays) tree.removeStray(path);
         const paths: PoolRelativePath[] = [];
         for (const { path, directory } of listing.paths) {
           if (!directory) paths.push(path);

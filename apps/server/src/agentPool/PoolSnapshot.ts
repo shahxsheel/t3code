@@ -19,6 +19,7 @@ import {
   CorruptPoolBlob,
   entryUnchanged,
   fdChunks,
+  fitsEverywhere,
   hasCode,
   nameKey,
   pacer,
@@ -308,9 +309,14 @@ export class PoolSnapshot {
       try {
         for (const path of children) {
           await pace();
-          const entry = folder.entry(path.slice(parent ? parent.length + 1 : 0));
+          const name = path.slice(parent ? parent.length + 1 : 0);
+          const entry = folder.entry(name);
           closeEntry(entry);
           if (entry === null || entry.kind === "directory") continue;
+          if (!fitsEverywhere(name)) {
+            keep(path, "unsupported_name");
+            continue;
+          }
           if (entry.kind === "special") {
             keep(path, entry.unreadable ? "unreadable" : "not_a_file");
             continue;

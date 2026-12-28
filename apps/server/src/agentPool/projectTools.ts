@@ -32,6 +32,7 @@ const DEFAULT_WAIT_SECONDS = 120;
 const MAX_WAIT_SECONDS = 600;
 /** Commands the agent left running. The oldest finished ones are forgotten first. */
 const MAX_COMMANDS = 32;
+const MAX_RUNNING_COMMANDS = 32;
 
 const waitSeconds = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: MAX_WAIT_SECONDS }));
 const decodeFolder = Schema.decodeOption(PoolRelativePath);
@@ -141,6 +142,12 @@ export const makeRunTools = Effect.fn("projectTools.makeRunTools")(function* (in
     cwd: PoolRelativePath | null,
     callId?: string,
   ) {
+    const running = [...commands.values()].filter(({ end }) => end === undefined).length;
+    if (running >= MAX_RUNNING_COMMANDS) {
+      return yield* new ProjectToolError({
+        detail: "32 commands are already running. Stop one or wait for one to finish.",
+      });
+    }
     const ended = yield* Deferred.make<void, PoolCommandError | PoolSessionEndedError>();
     const id = `cmd-${(started += 1)}`;
     const ready = yield* Deferred.make<Command>();
@@ -172,9 +179,13 @@ export const makeRunTools = Effect.fn("projectTools.makeRunTools")(function* (in
     );
     const entry: Command = { id, output: "", dropped: false, ended, fiber };
     commands.set(id, entry);
+    let finished = [...commands.values()].filter(({ end }) => end !== undefined).length;
     for (const [other, { end }] of commands) {
-      if (commands.size <= MAX_COMMANDS) break;
-      if (end !== undefined) commands.delete(other);
+      if (finished <= MAX_COMMANDS) break;
+      if (end !== undefined) {
+        commands.delete(other);
+        finished -= 1;
+      }
     }
     yield* Deferred.succeed(ready, entry);
     return entry;

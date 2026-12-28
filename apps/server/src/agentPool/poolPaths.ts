@@ -10,30 +10,134 @@ const mapStrings = (value: unknown, map: (text: string) => string): unknown => {
   );
 };
 
+/** What the other machine reads in place of a folder of the sharing machine. */
+const PRIVATE_FOLDER = "/agent-private";
+
+/** The sharing machine's folders that hold its user's name or the pool's sign-ins and files. */
+export interface PoolPrivateFolders {
+  /** T3's state folder, as configured and as its real path. */
+  readonly state: ReadonlyArray<string>;
+  readonly home: string;
+  /** The start of each sandbox's temporary folder, which ends in random characters. */
+  readonly temporary: string;
+}
+
+const withoutTrailingSlash = (folder: string) => folder.replace(/(?<=.)\/+$/u, "");
+
+/** A Mac's temporary folder has two names: `/var/…` is a link to `/private/var/…`. */
+const spellings = (folder: string) => {
+  const plain = withoutTrailingSlash(folder);
+  const link = /^(\/private)?(\/(?:var|tmp)\/.*)$/u.exec(plain);
+  return link === null ? [plain] : [link[2]!, `/private${link[2]}`];
+};
+
+/** Claude names a project's folder after its path, with everything else turned into dashes. */
+const dashed = (folder: string) => folder.replace(/[^a-zA-Z0-9]/gu, "-");
+
+const isInside = (path: string, folder: string) => path === folder || path.startsWith(`${folder}/`);
+
+/** A path inside a JSON string can have its slashes escaped, once or twice. */
+const pattern = (folder: string) =>
+  folder.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&").replace(/(?!^)\//gu, "\\\\{0,4}/");
+
+/** Longest first, so the most specific folder wins. */
+const either = (folders: ReadonlyArray<string>) =>
+  [...new Set(folders)]
+    .sort((left, right) => right.length - left.length)
+    .map(pattern)
+    .join("|");
+
 /**
- * Shows the agent its copy where the project's machine names the project, and the reverse. The
- * copy's folder is unique, so it is replaced wherever it appears. The project's folder is any
- * path, so `/work/app` must leave `/work/app-2` and `/work/app.old` alone.
+ * Shows the agent its copy where the project's machine names the project, and the reverse, and
+ * keeps the sharing machine's other folders from the project's machine. The copy's folder is
+ * unique, so it is replaced wherever it appears. The project's folder is any path, so `/work/app`
+ * must leave `/work/app-2` and `/work/app.old` alone.
  */
 export const makePoolPaths = (input: {
-  readonly copyRoot: string;
   readonly projectRoot: string;
+  /** Absent until the session has a copy. */
+  readonly copyRoot?: string | undefined;
+  readonly folders: PoolPrivateFolders;
 }) => {
+  const projectRoot = withoutTrailingSlash(input.projectRoot);
+  const state = input.folders.state.flatMap(spellings);
+  const home = spellings(input.folders.home);
+  // With one home folder on both machines the user's name is no secret, and a path under it may
+  // well be the project machine's own, which its commands and tools need unchanged.
+  const sameHome = home.some((folder) => isInside(projectRoot, folder));
+  const hidden = [
+    ...state.map((folder) => `${folder}/agent-pool`),
+    ...(sameHome ? [] : [...state, ...home.filter((folder) => folder.split("/").length > 2)]),
+  ].flatMap((folder) => [folder, encodeURI(folder)]);
+  const temporary = spellings(input.folders.temporary);
+  const temporaryNames = temporary.map(dashed);
+  const hiddenNames = hidden.map(dashed);
+  const hiddenPaths = new RegExp(
+    `(?:(?:${either(temporary)})[A-Za-z0-9]+|(?:${either(hidden)}))(?![\\w-]|\\.\\w)`,
+    "gu",
+  );
+  const hiddenDashed = new RegExp(
+    `(?:(?:${either(temporaryNames)})[A-Za-z0-9]+|(?:${either(hiddenNames)}))(?![A-Za-z0-9])`,
+    "gu",
+  );
+
   const { copyRoot } = input;
-  const projectRoot = input.projectRoot.replace(/(?<=.)\/+$/u, "");
+  // The agent sees the real path of its copy, which differs when the state folder is a link.
+  const copy =
+    copyRoot === undefined
+      ? []
+      : [
+          ...new Set(
+            [
+              copyRoot,
+              ...input.folders.state.flatMap((from) =>
+                isInside(copyRoot, from)
+                  ? input.folders.state.map((to) => to + copyRoot.slice(from.length))
+                  : [],
+              ),
+            ].flatMap(spellings),
+          ),
+        ];
+  const copyPaths = copy.length === 0 ? null : new RegExp(either(copy), "gu");
+
   const escaped = projectRoot.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
   const project = new RegExp(`(?<![\\w.~-])${escaped}(?![\\w-]|\\.\\w)`, "gu");
-  const outgoing = (text: string) => text.replaceAll(copyRoot, () => projectRoot);
+
+  /** What the other machine saw in place of a text it may send back. */
+  const shownAs = new Map<string, string>();
+  const outgoing = (text: string) =>
+    (copyPaths === null ? text : text.replace(copyPaths, () => projectRoot))
+      .replace(hiddenPaths, PRIVATE_FOLDER)
+      .replace(hiddenDashed, dashed(PRIVATE_FOLDER));
+  const incoming = (text: string) =>
+    shownAs.get(text) ?? (copyRoot === undefined ? text : text.replace(project, () => copyRoot));
+
+  const prefixes = [...copy, ...hidden, ...temporary, ...hiddenNames, ...temporaryNames];
+  const longest = Math.max(...prefixes.map((prefix) => prefix.length));
+
   return {
     toProject: <Value>(value: Value) => mapStrings(value, outgoing) as Value,
-    toCopy: <Value>(value: Value) =>
-      mapStrings(value, (text) => text.replace(project, () => copyRoot)) as Value,
-    /** Text still being written can end in the middle of the copy's path; that part waits. */
+    toCopy: <Value>(value: Value) => mapStrings(value, incoming) as Value,
+    /** Has `toCopy` give back the real text for what the other machine answers with. */
+    keep: (value: unknown) => {
+      mapStrings(value, (text) => {
+        const shown = outgoing(text);
+        if (shown !== text) shownAs.set(shown, text);
+        return text;
+      });
+    },
+    /** Text still being written can end in the middle of a folder's path; that part waits. */
     withoutPartialPath: (text: string) => {
-      for (let length = Math.min(copyRoot.length - 1, text.length); length > 1; length -= 1) {
-        if (copyRoot.startsWith(text.slice(-length))) return text.slice(0, -length);
+      const shown = outgoing(text);
+      // Only the end is looked at, however long the text. Escaped slashes make it longer.
+      for (let at = Math.max(0, shown.length - longest * 2); at < shown.length - 1; at += 1) {
+        if (shown[at] !== "/" && shown[at] !== "-") continue;
+        const end = shown.slice(at).replace(/\\+(?=\/|$)/gu, "");
+        if (end.length > 1 && prefixes.some((prefix) => prefix.startsWith(end) && prefix !== end)) {
+          return shown.slice(0, at);
+        }
       }
-      return text;
+      return shown;
     },
   };
 };

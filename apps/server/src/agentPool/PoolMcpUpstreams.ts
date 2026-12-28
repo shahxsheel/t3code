@@ -12,13 +12,19 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 const SESSION_HEADER = "mcp-session-id";
+const MAX_CLIENTS = 32;
 const decodeMessages = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Json));
+
+interface ClientState {
+  sessionId: string | undefined;
+  protocolVersion: string | undefined;
+  used: number;
+}
 
 interface Upstream {
   readonly url: string;
   readonly headers: Readonly<Record<string, string>>;
-  sessionId: string | undefined;
-  protocolVersion: string | undefined;
+  readonly clients: Map<string, ClientState>;
 }
 
 const requestId = (message: Schema.Json) =>
@@ -32,7 +38,7 @@ const requestId = (message: Schema.Json) =>
  */
 export const makePoolMcpUpstreams = Effect.fn("PoolMcpUpstreams.make")(function* (input: {
   readonly servers: ReadonlyArray<ResolvedMcpServer>;
-  readonly reply: (server: string, message: Schema.Json) => Effect.Effect<void>;
+  readonly reply: (server: string, client: string, message: Schema.Json) => Effect.Effect<void>;
 }) {
   // Fetch gives up on a tool that stays silent for five minutes.
   const http = Context.get(yield* Layer.build(NodeHttpClient.layerNodeHttp), HttpClient.HttpClient);
@@ -48,8 +54,7 @@ export const makePoolMcpUpstreams = Effect.fn("PoolMcpUpstreams.make")(function*
                 headers: Object.fromEntries(
                   transport.headers.map((header) => [header.name, header.value]),
                 ),
-                sessionId: undefined,
-                protocolVersion: undefined,
+                clients: new Map(),
               },
             ],
           ]
@@ -57,23 +62,55 @@ export const makePoolMcpUpstreams = Effect.fn("PoolMcpUpstreams.make")(function*
     ),
   );
 
+  const drop = (upstream: Upstream, client: string) => {
+    upstream.clients.delete(client);
+  };
+
+  let used = 0;
+  const stateOf = (upstream: Upstream, client: string) => {
+    const held = upstream.clients.get(client);
+    if (held !== undefined) {
+      held.used = ++used;
+      return held;
+    }
+    if (upstream.clients.size >= MAX_CLIENTS) {
+      let oldest: string | undefined;
+      let oldestUsed = Infinity;
+      for (const [id, state] of upstream.clients) {
+        if (state.used < oldestUsed) {
+          oldest = id;
+          oldestUsed = state.used;
+        }
+      }
+      if (oldest !== undefined) drop(upstream, oldest);
+    }
+    const created: ClientState = {
+      sessionId: undefined,
+      protocolVersion: undefined,
+      used: ++used,
+    };
+    upstream.clients.set(client, created);
+    return created;
+  };
+
   const post = Effect.fnUntraced(
-    function* (name: string, upstream: Upstream, message: Schema.Json) {
+    function* (name: string, client: string, upstream: Upstream, message: Schema.Json) {
+      const state = stateOf(upstream, client);
       const id = requestId(message);
       let answered = id === undefined;
       const response = yield* HttpClientRequest.post(upstream.url).pipe(
         HttpClientRequest.setHeaders({
           accept: "application/json, text/event-stream",
           ...upstream.headers,
-          ...(upstream.sessionId === undefined ? {} : { [SESSION_HEADER]: upstream.sessionId }),
-          ...(upstream.protocolVersion === undefined
+          ...(state.sessionId === undefined ? {} : { [SESSION_HEADER]: state.sessionId }),
+          ...(state.protocolVersion === undefined
             ? {}
-            : { "mcp-protocol-version": upstream.protocolVersion }),
+            : { "mcp-protocol-version": state.protocolVersion }),
         }),
         HttpClientRequest.bodyJson(message),
         Effect.flatMap(http.execute),
       );
-      upstream.sessionId = response.headers[SESSION_HEADER] ?? upstream.sessionId;
+      state.sessionId = response.headers[SESSION_HEADER] ?? state.sessionId;
       const deliver = Effect.fnUntraced(function* (text: string) {
         const decoded = yield* decodeMessages(text);
         for (const heard of Array.isArray(decoded) ? decoded : [decoded]) {
@@ -81,10 +118,10 @@ export const makePoolMcpUpstreams = Effect.fn("PoolMcpUpstreams.make")(function*
             answered = true;
             const result = heard.result as Schema.Json | undefined;
             if (Predicate.isObject(result) && typeof result.protocolVersion === "string") {
-              upstream.protocolVersion ??= result.protocolVersion;
+              state.protocolVersion ??= result.protocolVersion;
             }
           }
-          yield* input.reply(name, heard);
+          yield* input.reply(name, client, heard);
         }
       });
       const isStream = response.headers["content-type"]?.startsWith("text/event-stream") === true;
@@ -106,11 +143,11 @@ export const makePoolMcpUpstreams = Effect.fn("PoolMcpUpstreams.make")(function*
     Effect.provideService(HttpClient.TracerPropagationEnabled, false),
   );
 
-  const fail = (name: string, message: Schema.Json, detail: string) => {
+  const fail = (name: string, client: string, message: Schema.Json, detail: string) => {
     const id = requestId(message);
     return id === undefined
       ? Effect.void
-      : input.reply(name, {
+      : input.reply(name, client, {
           jsonrpc: "2.0",
           id,
           error: { code: -32000, message: `The MCP server ${name} did not answer. ${detail}` },
@@ -120,17 +157,21 @@ export const makePoolMcpUpstreams = Effect.fn("PoolMcpUpstreams.make")(function*
   return {
     names: [...upstreams.keys()],
     /** Returns at once; answers go to `reply`. */
-    send: (name: string, message: Schema.Json) => {
+    send: (name: string, client: string, message: Schema.Json) => {
       const upstream = upstreams.get(name);
       runFork(
         upstream === undefined
-          ? fail(name, message, "It is not available in this project.")
-          : post(name, upstream, message).pipe(
+          ? fail(name, client, message, "It is not available in this project.")
+          : post(name, client, upstream, message).pipe(
               Effect.catch((error) =>
-                fail(name, message, typeof error === "string" ? `(${error})` : ""),
+                fail(name, client, message, typeof error === "string" ? `(${error})` : ""),
               ),
             ),
       );
+    },
+    close: (name: string, client: string) => {
+      const upstream = upstreams.get(name);
+      if (upstream !== undefined) drop(upstream, client);
     },
   };
 });

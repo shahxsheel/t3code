@@ -25,6 +25,8 @@ export function buildMacSandboxProfile(input: {
   return [
     "(version 1)",
     "(deny default)",
+    // The default rule still lets a program load a library built inside the project.
+    "(deny file-map-executable)",
     "(allow process-fork)",
     "(allow signal (target self))",
     // The default rule still lets a process read another's environment by its ID.
@@ -62,7 +64,8 @@ export function buildMacSandboxProfile(input: {
       "/private/etc/ssl/cert.pem",
       ...input.programs,
     ]),
-    ...pathRule("allow file-read-metadata", "literal", input.metadata),
+    // Every name lookup reaches its service through the /var link.
+    ...pathRule("allow file-read-metadata", "literal", ["/var", ...input.metadata]),
     ...pathRule("allow file-write*", "subpath", input.trees),
     // Moving one away and leaving a link in its place would lead T3 itself somewhere else.
     ...pathRule("deny file-write-unlink", "literal", input.trees),

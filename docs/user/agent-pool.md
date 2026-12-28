@@ -46,7 +46,7 @@ To change your answer, use **Files Git ignores** on the Agent pool page. Ignored
 - The agent edits a temporary copy of your project on the machine with the login. Its edits appear in your project as it works, and your changes reach its copy.
 - Commands, tests, and dev servers run on your project's machine.
 - If you and the agent change the same lines, yours stay. The thread keeps the agent's version, and the agent is asked to redo its change.
-- Archiving or deleting the thread removes the copy.
+- Archiving or deleting the thread removes the copy. So do 7 days without use; the next message makes a new one.
 
 ## Shared instructions, skills, and MCP servers
 
@@ -56,7 +56,7 @@ MCP servers run on your project's machine. Secret values aren't shared: each mac
 
 ## If a machine drops out
 
-If the connection is lost, the thread waits up to 10 minutes for it to come back. The agent may finish the step it is on, but its commands wait. After 10 minutes the turn stops. Edits already synced stay in your project. When the machine is back online, send a message to continue.
+If the connection is lost, the thread waits up to 10 minutes for it to come back. The agent may finish the step it is on, but its commands wait. After 10 minutes the turn stops. Edits already synced stay in your project. When the machine is back online, choose **Continue** above the message box.
 
 ## Stop sharing or leave
 

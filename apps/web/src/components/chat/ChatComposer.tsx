@@ -1353,8 +1353,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   });
   const runProblem = pickProblems.at(-1) ?? null;
   const pickProblem = pickProblems.slice(0, -1).find((problem) => problem !== null) ?? null;
-  // A model about to go still takes guidance for the task it is running.
-  const pickSteersOnly = pickProblem?.kind === "ending" && turnRunning && canSteer;
+  // A model about to go still takes guidance for the task it is running. Steering any other
+  // task with it would start new work on it.
+  const pickSteersOnly =
+    pickProblem?.kind === "ending" &&
+    canSteer &&
+    runProblem?.instanceId === pickProblem.instanceId &&
+    runProblem.modelName === pickProblem.modelName;
   const blockingPickProblem = pickSteersOnly ? null : pickProblem;
   const noProviderAvailable =
     selectedProviderEntry === undefined && multipleModelSelections === null;
@@ -2597,7 +2602,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     (speechInput.preparing ? gt`Preparing voice input` : null);
   const primaryActionEnvironmentUnavailable =
     environmentUnavailable !== null ||
-    (!activePendingProgress && (noProviderAvailable || projectSelectionRequired));
+    // A gone pick has its own reason, which "disconnected" would hide.
+    (!activePendingProgress &&
+      ((noProviderAvailable && pickProblem === null) || projectSelectionRequired));
   const composerSuggestionsVisible =
     composerMenuOpen && !hiddenThread && !speechInput.freezesEditor;
   const composerSuggestionListVisible = composerSuggestionsVisible && composerMenuItems.length > 0;
@@ -3681,6 +3688,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const runningPickItem = useRunningPickBannerItem({
     run: multipleModelSelections === null ? runSelection : null,
     next: nextPicks[0] ?? null,
+    nextProblem: pickProblem,
     entries: providerInstanceEntries,
     resolve: m,
   });
@@ -4804,7 +4812,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       },
       openModelPicker: openModelPickerStable,
       stepReasoningEffort: (direction) => {
-        if (noProviderAvailable || pendingUserInputs.length > 0 || isEditingQueuedMessage) {
+        if (
+          noProviderAvailable ||
+          (pickProblem !== null && pickProblem.kind !== "ending") ||
+          pendingUserInputs.length > 0 ||
+          isEditingQueuedMessage
+        ) {
           return;
         }
         const change = getComposerReasoningStep(

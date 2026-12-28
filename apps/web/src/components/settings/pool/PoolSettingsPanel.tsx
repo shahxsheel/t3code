@@ -294,14 +294,13 @@ function PoolMachineSection({
     setToggling(true);
     if (enabled) {
       await setEnabled({ environmentId, input: { enabled } }, gt`Could not turn the agent pool on`);
-    } else if (
-      (await changes.run({ kind: "off" }, gt`Could not turn the agent pool off`)) === "done"
-    ) {
-      // Turning it off withdraws open invites.
-      setCreated(null);
+    } else {
+      await changes.run({ kind: "off" }, gt`Could not turn the agent pool off`);
     }
     setToggling(false);
   };
+  // Turning it off withdraws open invites, also when that happens later or from another client.
+  if (!pool.enabled && created !== null) setCreated(null);
   const joined = created === null ? null : machineJoinedSince(created.members, pool.members);
   const invite = joined === null ? (created?.invite ?? null) : null;
   return (
@@ -469,15 +468,21 @@ function PoolPendingRow({
     agentPoolEnvironment.cancelPendingChange.permissionAtom(environmentId),
   );
   const cancel = usePoolCommand(agentPoolEnvironment.cancelPendingChange);
+  const signingOut =
+    change.kind === "sign_out"
+      ? providers.find(
+          (provider) =>
+            provider.hostedOn === undefined && provider.instanceId === change.instanceId,
+        )
+      : undefined;
   const name =
     change.kind === "remove_member"
       ? (pool.members.find((member) => member.environmentId === change.environmentId)?.label ??
         change.environmentId)
       : change.kind === "sign_out"
-        ? (providers.find(
-            (provider) =>
-              provider.hostedOn === undefined && provider.instanceId === change.instanceId,
-          )?.displayName ?? change.instanceId)
+        ? signingOut
+          ? resolveProviderInstanceDisplayName(signingOut)
+          : change.instanceId
         : "";
   return (
     <SettingsRow

@@ -103,7 +103,7 @@ function Machine({
             .filter((word) => word !== null)
             .join(" · ")}
         </p>
-        {count === 0 ? (
+        {count === 0 && !member.off ? (
           <p className="text-2xs leading-4 text-muted-foreground">
             {member.self ? <T>No agents</T> : <T>Agents not known yet</T>}
           </p>

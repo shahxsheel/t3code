@@ -133,7 +133,8 @@ function MachineRow({ member, control }: { readonly member: Member; readonly con
           )
         }
         status={
-          expandable && open ? undefined : (
+          // A machine that is off announces nothing; its badge says why.
+          member.off || (expandable && open) ? undefined : (
             <div className="ps-6">
               {count === 0 ? (
                 <T>Shares nothing yet.</T>

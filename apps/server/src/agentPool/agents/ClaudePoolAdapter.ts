@@ -134,7 +134,12 @@ const poolOptions = (
     settingSources: ["user", "project"],
     strictMcpConfig: true,
     tools: TOOLS,
-    disallowedTools: [...(options.disallowedTools ?? []), ...SHELL_TOOLS],
+    disallowedTools: [
+      ...(options.disallowedTools ?? []),
+      ...SHELL_TOOLS,
+      // On Linux its own variables, the pool's token among them, can be read there.
+      "Read(//proc/**)",
+    ],
     allowedTools: [
       ...(options.allowedTools ?? []),
       // The project's machine asks before it runs a command, so asking here would ask twice.

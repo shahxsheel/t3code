@@ -197,6 +197,13 @@ describe("AgentSandbox", () => {
         tested: false,
         signedIn: false,
       });
+      // Antigravity's own updates would otherwise leave a machine sharing one that refuses every turn.
+      const updated = sandbox.check({
+        driver: ProviderDriverKind.make("antigravity"),
+        instanceId: ProviderInstanceId.make("antigravity"),
+        program,
+      });
+      expect((yield* Effect.flip(updated)).message).toContain("only runs Antigravity 1.6.4");
       const signedOut = sandbox.confine({ installation, copyRoot, loopbackPort: allowedPort });
       expect((yield* Effect.flip(signedOut)).reason).toBe("sign_in_needed");
       yield* secrets.set(

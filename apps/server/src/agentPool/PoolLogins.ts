@@ -316,7 +316,9 @@ const make = Effect.gen(function* () {
       const account = accountOf(instance.instanceId);
       const discover = Effect.gen(function* () {
         const confined = yield* sandbox.probe({ driver, instanceId: instance.instanceId, program });
-        return yield* inspect(program, confined, discoverModels);
+        const saved = yield* secrets.get(poolTokenSecret(driver, instance.instanceId));
+        const token = Option.map(saved, (bytes) => Redacted.make(new TextDecoder().decode(bytes)));
+        return yield* inspect(program, confined, discoverModels, { instance, token });
       });
       const found = yield* auth.withAccess?.(discover) ?? discover;
       yield* keepLimits(instance.instanceId, account, found.usageLimits);

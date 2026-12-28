@@ -23,6 +23,7 @@ import type * as Digest from "effect/crypto/Digest";
 import type * as SecureRandom from "effect/crypto/SecureRandom";
 import type * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
+import type * as HttpClient from "effect/http/HttpClient";
 import type * as Option from "effect/Option";
 import type * as Path from "effect/Path";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -57,6 +58,7 @@ export type PoolAgentEnv =
 export type PoolSignInEnv =
   | ChildProcessSpawner.ChildProcessSpawner
   | FileSystem.FileSystem
+  | HttpClient.HttpClient
   | Path.Path
   | PtyAdapter
   | SecureRandom.SecureRandom;
@@ -67,6 +69,13 @@ export interface PoolAgentInstance {
   readonly config: unknown;
   /** The settings' plain variables. Secret ones belong to the user's own login. */
   readonly environment: Readonly<Record<string, string>>;
+}
+
+/** The pool's sign-in, for an agent whose models T3 has to ask for itself. */
+export interface PoolAccount {
+  readonly instance: PoolAgentInstance;
+  /** None for an agent that keeps its login in its folder. */
+  readonly token: Option.Option<Redacted.Redacted<string>>;
 }
 
 export interface PoolSignInInput {
@@ -137,6 +146,7 @@ export interface PoolAgent {
     executable: string,
     confined: ConfinedAgent,
     discoverModels: boolean,
+    account: PoolAccount,
   ) => Effect.Effect<PoolAgentSnapshot, never, PoolSignInEnv | Scope.Scope>;
   /** Its adapter, in a separate module so that a server outside a pool never loads it. */
   readonly start: (

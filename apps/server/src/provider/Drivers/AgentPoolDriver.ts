@@ -78,7 +78,7 @@ export const AgentPoolDriver: ProviderDriver<AgentPoolInstanceConfig, AgentPoolD
           version: null,
           status: enabled ? "error" : "disabled",
           message:
-            "Its machine no longer shares this agent, or the agent needs a new sign-in there. Open the agent pool in that machine's settings.",
+            "Its machine isn't offering this agent. It stopped sharing it, or the agent there is signed out or can't start. Open the agent pool in that machine's settings.",
           models: [],
         } satisfies ServerProvider;
       }

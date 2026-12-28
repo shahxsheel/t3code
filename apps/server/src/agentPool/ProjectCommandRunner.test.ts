@@ -163,7 +163,7 @@ describe("ProjectCommandRunner", () => {
     }).pipe(Effect.provide(layer)),
   );
 
-  it.live("stops a descendant that ignores SIGTERM when the stream is interrupted", () =>
+  it.live("stops a descendant in its own process group that ignores SIGTERM on interruption", () =>
     Effect.gen(function* () {
       if ((yield* HostProcess.Platform) === "win32") return;
       const runner = yield* ProjectCommandRunner.ProjectCommandRunner;
@@ -173,6 +173,7 @@ describe("ProjectCommandRunner", () => {
       yield* seedThread();
       const started = yield* Deferred.make<number>();
       const command = [
+        "set -m",
         "trap 'exit 0' TERM",
         `/bin/sh -c 'trap "" TERM; printf "%s\\n" "$$"; exec /bin/sleep 60' &`,
         "wait",

@@ -62,8 +62,10 @@ export function buildMacSandboxProfile(input: {
       "/private/etc/ssl/cert.pem",
       ...input.programs,
     ]),
-    ...pathRule("allow file-read-metadata", "literal", ["/etc", "/private/etc", ...input.metadata]),
+    ...pathRule("allow file-read-metadata", "literal", input.metadata),
     ...pathRule("allow file-write*", "subpath", input.trees),
+    // Moving one away and leaving a link in its place would lead T3 itself somewhere else.
+    ...pathRule("deny file-write-unlink", "literal", input.trees),
     '(allow file-write-data (literal "/dev/null"))',
     ...pathRule("allow file-map-executable", "subpath", runtimeTrees),
     ...pathRule("allow file-map-executable", "literal", input.programs),

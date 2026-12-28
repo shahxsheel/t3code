@@ -9,6 +9,7 @@ import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import { readUserLoginShell } from "@t3tools/shared/shell";
+import * as Cause from "effect/Cause";
 import * as Channel from "effect/Channel";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -25,14 +26,16 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { AGENT_THREAD_ENV } from "../preview/PortScanner.ts";
 import { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { makeCommandProcesses } from "./CommandProcesses.ts";
 
 /** Runs on the project's machine, with the thread's own environment, as a local agent's would. */
 export class ProjectCommandRunner extends Context.Service<
   ProjectCommandRunner,
   {
     /**
-     * Interrupting the stream ends the command's whole process group before it completes, so
-     * nothing keeps changing files after a stop.
+     * Interrupting the stream ends everything the command started before it completes, so nothing
+     * keeps changing files after a stop. So does the command's own exit: a server stays up only as
+     * long as its command does. There is no time or output limit, and output waits for the reader.
      */
     readonly run: (input: {
       readonly threadId: ThreadId;
@@ -46,6 +49,7 @@ export class ProjectCommandRunner extends Context.Service<
 >()("t3/agentPool/ProjectCommandRunner") {}
 
 const isRelativePath = Schema.is(PoolRelativePath);
+const OUTPUT_GRACE = "1 second";
 const killOptions = { killSignal: "SIGTERM", forceKillAfter: "1 second" } as const;
 
 function* outputEvents(stream: "stdout" | "stderr", text: string) {
@@ -107,13 +111,14 @@ const make = Effect.gen(function* () {
     const instance = deriveProviderInstanceConfigMap(serverSettings)[thread.providerInstanceId];
     const environment = yield* mergeProviderInstanceEnvironment(instance?.environment, host);
     const shell = environment.SHELL?.trim() || readUserLoginShell() || "/bin/sh";
+    const processes = yield* makeCommandProcesses(spawner);
     const child = yield* spawner
       .spawn(
         ChildProcess.make(shell, ["-c", input.command], {
           ...killOptions,
           cwd,
           detached: true,
-          env: { ...environment, [AGENT_THREAD_ENV]: input.threadId },
+          env: { ...environment, [AGENT_THREAD_ENV]: input.threadId, ...processes.env },
           extendEnv: false,
           stdin: "ignore",
         }),
@@ -123,12 +128,20 @@ const make = Effect.gen(function* () {
         Effect.mapError(() => new PoolCommandError({ reason: "start_failed" })),
       );
 
-    // Descendants can hold output pipes open after the shell exits.
+    const stop = yield* Effect.cached(
+      processes.stop(Effect.ignore(child.kill(killOptions))).pipe(Effect.uninterruptible),
+    );
+    yield* Effect.addFinalizer(() => stop);
+    yield* Effect.forkScoped(processes.follow(child.pid));
     const exited = yield* child.exitStatus.pipe(
-      Effect.tap(() => Effect.ignore(child.kill(killOptions))),
+      Effect.tap(() => stop),
       Effect.forkScoped,
     );
-    return Stream.merge(
+    const outputEnded = Fiber.await(exited).pipe(
+      Effect.andThen(Effect.sleep(OUTPUT_GRACE)),
+      Effect.andThen(Cause.done()),
+    );
+    const output = Stream.merge(
       child.stdout.pipe(
         Stream.pipeThroughChannel(Channel.decodeText("utf-8", { ignoreBOM: true })),
         Stream.flatMap((text) => Stream.fromIterable(outputEvents("stdout", text))),
@@ -137,6 +150,11 @@ const make = Effect.gen(function* () {
         Stream.pipeThroughChannel(Channel.decodeText("utf-8", { ignoreBOM: true })),
         Stream.flatMap((text) => Stream.fromIterable(outputEvents("stderr", text))),
       ),
+    );
+    // Something that couldn't be stopped can still hold a pipe open. Only waiting for more output is
+    // cut short, so a slow reader gets all there is.
+    return Stream.transformPull(output, (pull) =>
+      Effect.succeed(Effect.raceFirst(pull, outputEnded)),
     ).pipe(
       Stream.concat(
         Stream.fromEffect(

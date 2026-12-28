@@ -94,6 +94,15 @@ export interface AgentProcess {
   readonly env: Readonly<Record<string, string>>;
 }
 
+class PoolFolderReplacedError extends Schema.TaggedError<PoolFolderReplacedError>()(
+  "PoolFolderReplacedError",
+  { folder: Schema.String },
+) {
+  override get message(): string {
+    return `${this.folder} is a link, so T3 Code won't use it.`;
+  }
+}
+
 const isUnavailable = Schema.is(AgentSandboxUnavailableError);
 
 const confined: unique symbol = Symbol("ConfinedProcess");
@@ -136,8 +145,9 @@ export class AgentSandbox extends Context.Service<
       readonly loopbackPort: number;
     }) => Effect.Effect<ConfinedAgent, AgentSandboxUnavailableError, Scope.Scope>;
     /**
-     * Runs the agent's own login or logout command, with no project in reach. Claude's
-     * `setup-token` prints its token: the caller stores it under `claudeTokenSecret`.
+     * Runs the agent's own login or logout command, with no project in reach. The result is saved
+     * when the scope closes. Claude's `setup-token` only prints its token: the caller stores it
+     * under `claudeTokenSecret`.
      */
     readonly login: (
       installation: AgentInstallation,
@@ -155,13 +165,17 @@ interface AgentProfile {
   readonly state: string;
   /** Kept per copy and linked into each home. */
   readonly sessions: ReadonlyArray<string>;
-  /**
-   * Kept for all copies. Codex replaces its refresh token on every refresh, so its files are linked
-   * and agents can write them. Google keeps the same one, so AGY only gets a copy to read.
-   */
-  readonly login: { readonly by: "link" | "copy"; readonly files: ReadonlyArray<string> };
+  readonly login: {
+    /** The login itself comes first. */
+    readonly files: ReadonlyArray<string>;
+    /**
+     * Codex replaces its refresh token on every refresh, so all its homes share one login and these
+     * locks through links. Google keeps the same one, so each AGY home gets a copy.
+     */
+    readonly locks?: ReadonlyArray<string>;
+  };
   readonly settings: Readonly<Record<string, string>>;
-  /** AGY's own parts talk over a localhost port that it opens. */
+  /** AGY won't open a session unless it can listen on a localhost port. */
   readonly listens: boolean;
 }
 
@@ -171,7 +185,7 @@ const profiles: Partial<Record<string, AgentProfile>> = {
     helpers: [],
     state: ".claude",
     sessions: ["projects"],
-    login: { by: "copy", files: [] },
+    login: { files: [] },
     settings: { "settings.json": '{"disableAllHooks":true,"autoMemoryEnabled":false}\n' },
     listens: false,
   },
@@ -180,10 +194,7 @@ const profiles: Partial<Record<string, AgentProfile>> = {
     helpers: ["codex-code-mode-host"],
     state: ".codex",
     sessions: ["sessions", "archived_sessions"],
-    login: {
-      by: "link",
-      files: ["auth.json", "auth.lock", "auth.json.lock", "installation_id"],
-    },
+    login: { files: ["auth.json", "installation_id"], locks: ["auth.lock", "auth.json.lock"] },
     settings: {
       "config.toml": [
         'cli_auth_credentials_store = "file"',
@@ -203,7 +214,7 @@ const profiles: Partial<Record<string, AgentProfile>> = {
     helpers: [],
     state: ".gemini/antigravity-cli",
     sessions: ["conversations", "brain"],
-    login: { by: "copy", files: ["antigravity-oauth-token", "installation_id"] },
+    login: { files: ["antigravity-oauth-token", "installation_id"] },
     settings: { "settings.json": '{"permissions":{"deny":["command(*)"]}}\n' },
     listens: true,
   },
@@ -282,8 +293,13 @@ const make = Effect.gen(function* () {
 
   const privateDirectory = Effect.fn("AgentSandbox.privateDirectory")(function* (folder: string) {
     yield* fileSystem.makeDirectory(folder, { recursive: true, mode: 0o700 });
-    yield* fileSystem.chmod(folder, 0o700);
-    return yield* fileSystem.realPath(folder);
+    const parent = yield* fileSystem.realPath(path.dirname(folder));
+    const canonical = path.join(parent, path.basename(folder));
+    if ((yield* fileSystem.realPath(folder)) !== canonical) {
+      return yield* new PoolFolderReplacedError({ folder });
+    }
+    yield* fileSystem.chmod(canonical, 0o700);
+    return canonical;
   });
 
   const resolveInstallation = Effect.fn("AgentSandbox.resolveInstallation")(function* (
@@ -411,6 +427,9 @@ const make = Effect.gen(function* () {
 
   type Purpose = "check" | "login" | "run";
 
+  const readIfPresent = (file: string) =>
+    NodeFS.existsSync(file) ? NodeFS.readFileSync(file, "utf8") : null;
+
   /** What one launch gets. `linked` is what it can write outside its own home. */
   const makeHome = (
     installation: Installation,
@@ -422,34 +441,38 @@ const make = Effect.gen(function* () {
     const home = NodeFS.mkdtempSync(path.join(base, "home-"));
     const state = path.join(home, profile.state);
     const temp = path.join(home, "tmp");
-    const linked = [];
+    const linked: Array<string> = [];
+    const copied = new Map<string, string>();
     NodeFS.mkdirSync(temp, { mode: 0o700 });
     NodeFS.mkdirSync(path.dirname(state), { recursive: true, mode: 0o700 });
-    if (purpose === "login" && profile.login.by === "copy" && profile.login.files.length > 0) {
-      NodeFS.symlinkSync(loginFolder, state);
+    NodeFS.mkdirSync(state, { mode: 0o700 });
+    for (const [name, content] of Object.entries(profile.settings)) {
+      NodeFS.writeFileSync(path.join(state, name), content, { mode: 0o600 });
+    }
+    if (purpose === "run" && profile.login.locks !== undefined) {
+      for (const name of [...profile.login.files, ...profile.login.locks]) {
+        NodeFS.symlinkSync(path.join(loginFolder, name), path.join(state, name));
+      }
       linked.push(loginFolder);
-    } else {
-      NodeFS.mkdirSync(state, { mode: 0o700 });
-      for (const [name, content] of Object.entries(profile.settings)) {
-        NodeFS.writeFileSync(path.join(state, name), content, { mode: 0o600 });
+    } else if (purpose !== "check") {
+      for (const name of profile.login.files) {
+        const saved = readIfPresent(path.join(loginFolder, name));
+        if (saved === null) continue;
+        NodeFS.writeFileSync(path.join(state, name), saved, { mode: 0o600 });
+        copied.set(name, saved);
       }
-      if (purpose !== "check") {
-        for (const name of profile.login.files) {
-          const saved = path.join(loginFolder, name);
-          if (profile.login.by === "link") NodeFS.symlinkSync(saved, path.join(state, name));
-          else if (NodeFS.existsSync(saved)) NodeFS.copyFileSync(saved, path.join(state, name));
-        }
-        if (profile.login.by === "link") linked.push(loginFolder);
-      }
-      if (sessions !== undefined) {
-        for (const name of profile.sessions) {
-          NodeFS.symlinkSync(path.join(sessions, name), path.join(state, name));
-        }
-        linked.push(sessions);
+    }
+    if (sessions !== undefined) {
+      for (const name of profile.sessions) {
+        const saved = path.join(sessions, name);
+        NodeFS.symlinkSync(saved, path.join(state, name));
+        linked.push(saved);
       }
     }
     return {
       home,
+      state,
+      copied,
       linked,
       env: (lang: string | undefined) => ({
         HOME: home,
@@ -469,6 +492,8 @@ const make = Effect.gen(function* () {
             }
           : {}),
         ...(driver === "codex" ? { CODEX_HOME: state, CODEX_SQLITE_HOME: temp } : {}),
+        // Google can switch on AGY's tool for Python scripts at any time, and no setting refuses it.
+        ...(driver === "antigravity" ? { ANTIGRAVITY_PYTHON: "/dev/null" } : {}),
         DISABLE_TELEMETRY: "1",
         DISABLE_AUTOUPDATER: "1",
       }),
@@ -476,6 +501,25 @@ const make = Effect.gen(function* () {
   };
 
   type Home = ReturnType<typeof makeHome>;
+
+  /**
+   * A login command works on copies, out of reach of running agents. What it changed is moved back
+   * at the end, so one that is given up leaves a login alone that an agent refreshed meanwhile.
+   */
+  const saveLogin = ({ loginFolder, profile }: Installation, { home, state, copied }: Home) => {
+    for (const name of profile.login.files) {
+      const after = readIfPresent(path.join(state, name));
+      if (after === (copied.get(name) ?? null)) continue;
+      const saved = path.join(loginFolder, name);
+      if (after === null) {
+        NodeFS.rmSync(saved, { force: true });
+        continue;
+      }
+      const staged = path.join(loginFolder, `.${path.basename(home)}-${name}`);
+      NodeFS.writeFileSync(staged, after, { mode: 0o600, flag: "wx" });
+      NodeFS.renameSync(staged, saved);
+    }
+  };
 
   const findLauncher = Effect.fn("AgentSandbox.findLauncher")(function* (
     driver: ProviderDriverKind,
@@ -595,7 +639,11 @@ const make = Effect.gen(function* () {
           buildMacSandboxProfile({
             trees,
             programs: allowed,
-            metadata: [...new Set([...trees, ...programs].flatMap(ancestors))],
+            // Codex and AGY resolve their own paths step by step, and read /etc/hosts through a link.
+            metadata:
+              driver === "claudeAgent"
+                ? []
+                : ["/etc", "/private/etc", ...new Set([...trees, ...programs].flatMap(ancestors))],
             preferences: driver === "codex",
             listens,
             loopbackPort: project?.loopbackPort,
@@ -697,19 +745,22 @@ const make = Effect.gen(function* () {
         setupStep: "Check that this agent is installed and starts on this machine.",
       });
     }
+    const homes: Array<Home> = [];
     const agent: ConfinedAgent = {
       launch: (process) => {
         if (process.command !== executable && process.command !== installation.given) {
           throw new AgentSandboxUnavailableError({ driver, reason: "failed" });
         }
         try {
-          return { ...wrap(newHome(purpose), process.args, process.env.LANG), [confined]: true };
+          const home = newHome(purpose);
+          homes.push(home);
+          return { ...wrap(home, process.args, process.env.LANG), [confined]: true };
         } catch (cause) {
           throw new AgentSandboxUnavailableError({ driver, reason: "failed", cause });
         }
       },
     };
-    return { agent, version };
+    return { agent, version, homes };
   });
 
   const open = Effect.fnUntraced(function* (
@@ -764,12 +815,18 @@ const make = Effect.gen(function* () {
     return (yield* open(input.installation, "run", input).pipe(withError(driver))).agent;
   });
 
-  const login = Effect.fn("AgentSandbox.login")((input: AgentInstallation) =>
-    open(input, "login").pipe(
-      Effect.map(({ agent }) => agent),
+  const login = Effect.fn("AgentSandbox.login")(function* (input: AgentInstallation) {
+    const { agent, homes, installation } = yield* open(input, "login").pipe(
       withError(input.driver),
-    ),
-  );
+    );
+    yield* Effect.addFinalizer(() =>
+      Effect.try({
+        try: () => homes.forEach((home) => saveLogin(installation, home)),
+        catch: (cause) => unavailable(input.driver, cause),
+      }).pipe(Effect.catch((cause) => Effect.logWarning("Could not save a pool login", { cause }))),
+    );
+    return agent;
+  });
 
   const forgetCopy = Effect.fn("AgentSandbox.forgetCopy")(
     function* (copyRoot: string) {

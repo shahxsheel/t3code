@@ -174,10 +174,13 @@ export function isMacApp(executable: string): boolean {
   return /\.app\/Contents\/MacOS\/[^/]+$/i.test(executable) && !/\.framework\//i.test(executable);
 }
 
-type MacProcessTable = ReadonlyMap<number, { readonly ppid: number; readonly startedAt: number }>;
+export type MacProcessTable = ReadonlyMap<
+  number,
+  { readonly ppid: number; readonly startedAt: number }
+>;
 
 /** Parses the C-locale, UTC output of `ps -o pid=,ppid=,lstart=`. */
-function parseMacProcessTable(table: string): MacProcessTable {
+export function parseMacProcessTable(table: string): MacProcessTable {
   const rows = new Map<number, { readonly ppid: number; readonly startedAt: number }>();
   for (const line of table.split("\n")) {
     const [pid, ppid, ...started] = line.trim().split(/\s+/);

@@ -69,6 +69,10 @@ export function buildMacSandboxProfile(input: {
     ...pathRule("allow file-write*", "subpath", input.trees),
     // Moving one away and leaving a link in its place would lead T3 itself somewhere else.
     ...pathRule("deny file-write-unlink", "literal", input.trees),
+    // T3 checks a saved session's path before it reads it, and a link made in between would lead it
+    // out. Accepted gap: a link the project already has can be moved in along with its folder.
+    "(deny file-write-create (vnode-type SYMLINK))",
+    "(deny file-link)",
     '(allow file-write-data (literal "/dev/null"))',
     ...pathRule("allow file-map-executable", "subpath", runtimeTrees),
     ...pathRule("allow file-map-executable", "literal", input.programs),

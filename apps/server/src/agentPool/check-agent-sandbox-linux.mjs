@@ -111,7 +111,7 @@ async function check(arch, binaries) {
       root,
     );
     console.log(
-      "PASS: static launch, dynamic self-exec, MCP port, and denied read, write, sockets, and unlisted execution.",
+      "PASS: static launch, dynamic self-exec, MCP port, and denied read, write, links, sockets, and unlisted execution.",
     );
   } finally {
     allowedServer.close();

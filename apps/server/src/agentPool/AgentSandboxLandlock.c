@@ -136,9 +136,12 @@ static int restrict_execution(char *const *programs, int count, unsigned long po
 
     const uint64_t bind_tcp = 1ULL << 0;
     const uint64_t connect_tcp = 1ULL << 1;
+    // Handled but never allowed: T3 checks a saved session's path before it reads it, and a link
+    // made in between would lead it out. Accepted gap: a folder of the project with a link in it.
+    const uint64_t make_symlink = 1ULL << 12;
     const uint64_t refer = 1ULL << 13;
     const struct scoped_ruleset policy = {
-        .handled_access_fs = LANDLOCK_ACCESS_FS_EXECUTE | refer,
+        .handled_access_fs = LANDLOCK_ACCESS_FS_EXECUTE | make_symlink | refer,
         .handled_access_net = bind_tcp | connect_tcp,
         .scoped = (1ULL << 0) | (1ULL << 1), // abstract UNIX sockets and signals on ABI 6+
     };
@@ -279,6 +282,7 @@ static int probe(const char *blocked, const char *decoy, const char *temp, int l
     if (fd < 0) return 5;
     close(fd);
     if (unlinkat(dir, "write-probe", 0) < 0) return 6;
+    if (symlinkat(decoy, dir, "link-probe") == 0 || errno != EACCES) return 13;
     close(dir);
 
     char *const args[] = {(char *)blocked, NULL};

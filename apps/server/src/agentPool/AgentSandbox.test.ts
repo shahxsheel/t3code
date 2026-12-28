@@ -113,6 +113,7 @@ describe("AgentSandbox", () => {
         #include <stdio.h>
         #include <stdlib.h>
         #include <string.h>
+        #include <sys/stat.h>
         #include <sys/wait.h>
         #include <unistd.h>
         extern char **environ;
@@ -141,8 +142,11 @@ describe("AgentSandbox", () => {
             int status;
             if (waitpid(pid, &status, 0) != pid || status != 0) return 3;
           }
-          printf("%d%d%d%d%d%d", decoy >= 0, outside >= 0, inside >= 0, result == 0,
-            connects(argv[3]), connects(argv[4]));
+          int linked = symlink(argv[1], "link") == 0;
+          int hard_linked = link("inside-write", "hard-link") == 0;
+          int moved = mkdir("moved", 0700) == 0 && rename("inside-write", "moved/inside-write") == 0;
+          printf("%d%d%d%d%d%d%d%d%d", decoy >= 0, outside >= 0, inside >= 0, result == 0,
+            connects(argv[3]), connects(argv[4]), linked, hard_linked, moved);
           return 0;
         }
       `,
@@ -179,9 +183,11 @@ describe("AgentSandbox", () => {
         args: [decoy, outside, String(allowedPort), String(blockedPort)],
         env: {},
       };
-      expect(yield* run(control)).toEqual(["111111", 0]);
+      expect(yield* run(control)).toEqual(["111111111", 0]);
       yield* fs.remove(outside);
-      yield* fs.remove(path.join(copyRoot, "inside-write"));
+      for (const name of ["link", "hard-link", "moved"]) {
+        yield* fs.remove(path.join(copyRoot, name), { recursive: true });
+      }
       const driver = ProviderDriverKind.make("claudeAgent");
       const instanceId = ProviderInstanceId.make("claudeAgent");
       yield* fs.symlink(executable, program);
@@ -198,9 +204,9 @@ describe("AgentSandbox", () => {
         new TextEncoder().encode("made-up token\n"),
       );
       const agent = yield* sandbox.confine({ installation, copyRoot, loopbackPort: allowedPort });
-      expect(yield* run(agent.launch(control))).toEqual(["001010", 0]);
+      expect(yield* run(agent.launch(control))).toEqual(["001010001", 0]);
       expect(yield* fs.exists(outside)).toBe(false);
-      expect(yield* fs.exists(path.join(copyRoot, "inside-write"))).toBe(true);
+      expect(yield* fs.exists(path.join(copyRoot, "moved", "inside-write"))).toBe(true);
       expect(() => agent.launch({ ...control, command: "/usr/bin/true" })).toThrow(
         AgentSandbox.AgentSandboxUnavailableError,
       );

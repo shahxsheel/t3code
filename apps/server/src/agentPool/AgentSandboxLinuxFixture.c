@@ -1,10 +1,13 @@
+#define _DEFAULT_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -45,6 +48,9 @@ int main(int argc, char **argv) {
     if (starts(direct) != 0) return 5;
     if (starts(loaded_copy) != 0) return 6;
     if (starts(loaded_system) != 0) return 7;
+    if (symlink("/etc/hosts", "made-link") == 0 || errno != EACCES) return 10;
+    if (mkdir("from", 0700) != 0 || mkdir("to", 0700) != 0 || mkdir("from/moved", 0700) != 0 ||
+        rename("from/moved", "to/moved") != 0) return 11;
     int fd = open(argv[3], O_RDONLY);
     if (fd < 0) return 8;
     void *mapping = mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0);

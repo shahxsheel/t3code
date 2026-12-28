@@ -1295,11 +1295,6 @@ export default function ChatView(props: ChatViewProps) {
     recovery: activeThreadShell?.limitRecovery,
     snoozedUntil: activeThreadShell?.snoozedUntil,
   });
-  const timelineThreadError =
-    limitRecoveryRun !== null && visibleThreadError === serverRuntime?.lastError
-      ? null
-      : visibleThreadError;
-
   const [timelineAnchor, setTimelineAnchor] = useState<{
     readonly threadKey: string | null;
     readonly messageId: MessageId | null;
@@ -2156,10 +2151,20 @@ export default function ChatView(props: ChatViewProps) {
     activeProviderStatus,
   );
   const providerStatusDismissed = useProviderStatusBannerDismissed(providerStatusDismissalKey);
-  // A running turn already says above the composer that it waits for the other machine.
-  const turnWaitsForMachine = isWorking && activeProviderStatus?.hostedOn?.online === false;
+  const machineOffline = activeProviderStatus?.hostedOn?.online === false;
+  // A message on its way is already newer than the stopped turn.
+  const poolContinue =
+    optimisticUserMessages.length > 0
+      ? null
+      : poolContinueOffer(activeThreadShell, serverProjection?.runs, providerStatuses);
+  // The recovery banners above the composer already explain these errors.
+  const timelineThreadError =
+    (limitRecoveryRun !== null || poolContinue !== null) &&
+    visibleThreadError === serverRuntime?.lastError
+      ? null
+      : visibleThreadError;
   const visibleProviderStatus =
-    !turnWaitsForMachine &&
+    !(machineOffline && (isWorking || poolContinue !== null)) &&
     shouldShowProviderStatusBanner(activeProviderStatus, providerStatusDismissed)
       ? activeProviderStatus
       : null;
@@ -3304,11 +3309,6 @@ export default function ChatView(props: ChatViewProps) {
     const extensionStatusItems = extensionStatusBanner === null ? [] : [extensionStatusBanner];
     const usageLimitsItems = usageLimitsBanner === null ? [] : [usageLimitsBanner];
     const poolFilesItems = poolFiles.bannerItem === null ? [] : [poolFiles.bannerItem];
-    // A message on its way is already newer than the stopped turn.
-    const poolContinue =
-      optimisticUserMessages.length > 0
-        ? null
-        : poolContinueOffer(activeThreadShell, serverProjection?.runs, providerStatuses);
     const poolContinueItems =
       poolContinue === null
         ? []

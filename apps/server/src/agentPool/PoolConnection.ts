@@ -414,7 +414,8 @@ interface Host extends Peer<ProjectCore> {
   readonly wake: Queue.Queue<void>;
   readonly progress: SubscriptionRef.SubscriptionRef<{
     readonly linked: boolean;
-    /** Tries that ended, and the host's version when the last one met another version. */
+    /** Tries begun and ended, and the host's version when the last one met another version. */
+    readonly started: number;
     readonly attempts: number;
     readonly peerVersion: number | null;
   }>;
@@ -480,6 +481,7 @@ const make = Effect.gen(function* () {
       wake: yield* Queue.sliding<void>(1),
       progress: yield* SubscriptionRef.make({
         linked: false,
+        started: 0,
         attempts: 0,
         peerVersion: null as number | null,
       }),
@@ -745,7 +747,11 @@ const make = Effect.gen(function* () {
       const member = yield* memberNow(environmentId);
       if (member === undefined) return;
       yield* Queue.clear(host.wake);
-      yield* SubscriptionRef.update(host.progress, (held) => ({ ...held, peerVersion: null }));
+      yield* SubscriptionRef.update(host.progress, (held) => ({
+        ...held,
+        started: held.started + 1,
+        peerVersion: null,
+      }));
       for (const address of (yield* poolOrigins(member.urls)).origins) {
         const linked = yield* dial(host, environmentId, address).pipe(
           Effect.catch((cause) =>
@@ -913,10 +919,11 @@ const make = Effect.gen(function* () {
 
   const linkTo = Effect.fnUntraced(function* (environmentId: EnvironmentId) {
     const host = yield* hostOf(environmentId);
-    const { attempts } = yield* SubscriptionRef.get(host.progress);
+    // A try already under way says nothing about now: the network may only just be back.
+    const { started } = yield* SubscriptionRef.get(host.progress);
     wake(environmentId);
     const outcome = yield* SubscriptionRef.changes(host.progress).pipe(
-      Stream.filter((progress) => progress.linked || progress.attempts > attempts),
+      Stream.filter((progress) => progress.linked || progress.attempts > started),
       Stream.runHead,
       Effect.timeoutOption(OPEN_TIMEOUT),
       Effect.map(Option.flatten),

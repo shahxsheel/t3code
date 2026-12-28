@@ -538,7 +538,20 @@ const make = Effect.gen(function* () {
             ...(resumeFromSession === undefined ? {} : { resumeFromSession }),
             ...(initialNativeThreadId === undefined ? {} : { initialNativeThreadId }),
           })
-          .pipe(Effect.mapError(callError), Scope.provide(scope));
+          .pipe(
+            Effect.catch((error) =>
+              error._tag === "ProviderAdapterOpenSessionError" && error.requiresSignIn === true
+                ? logins
+                    .reportExpired(instanceId)
+                    .pipe(
+                      Effect.andThen(
+                        new PoolCallError({ detail: signedOut(agent.name, member.label) }),
+                      ),
+                    )
+                : Effect.fail(callError(error)),
+            ),
+            Scope.provide(scope),
+          );
         live = runtime;
         yield* pump(runtime);
         return paths.toProject({

@@ -55,7 +55,7 @@ export function SidebarSpaceSwitch(props: {
       </ToggleGroup>
       {props.openThreadSpace === null ? null : (
         <div role="status" className="flex items-center gap-1 text-xs text-muted-foreground">
-          <span className="min-w-0 flex-1 truncate">
+          <span className="min-w-0 flex-1">
             {gt`Open thread is in ${{ space: labels[props.openThreadSpace].name }}`}
           </span>
           <Button

@@ -45,6 +45,12 @@ The first time a project uses a machine, T3 Code asks which files Git ignores sh
 
 To change your answer, use **Files Git ignores** on the Agent pool page. Ignored files update between turns, not while the agent is working.
 
+## Look at one side at a time
+
+While you're in a pool, the top of the sidebar on web and desktop has **Both**, **Local**, and **Pool**. **Local** lists the threads that use a machine's own agents, **Pool** the threads that use another machine's agents, and the model picker and new threads follow the same choice. Projects show in all three. The command palette has the same three choices.
+
+This only changes what you see. It doesn't stop anything, or stop a project from being copied to another machine.
+
 ## Where the work happens
 
 - The agent edits a temporary copy of your project on the machine with the login. Its edits appear in your project as it works, and your changes reach its copy.

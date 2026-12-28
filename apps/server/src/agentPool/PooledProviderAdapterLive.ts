@@ -130,6 +130,12 @@ const pooledCapabilities = (
 ): OrchestrationV2ProviderCapabilities => ({
   ...capabilities,
   sessions: { ...capabilities.sessions, supportsMultipleProviderThreadsPerSession: false },
+  threads: {
+    ...capabilities.threads,
+    canForkThread: false,
+    canForkFromTurn: false,
+    canForkFromSubagentThread: false,
+  },
   tools: { ...capabilities.tools, supportsBackgroundWait: false },
 });
 

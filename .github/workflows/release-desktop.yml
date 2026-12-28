@@ -629,6 +629,11 @@ jobs:
         shell: bash
         run: node scripts/smoke-cli-archive.ts --archive release-cli/* --expect-version "${{ inputs.version }}"
 
+      - name: Verify the Linux CLI includes its agent pool sandbox
+        if: inputs.cli_archive && inputs.platform == 'linux'
+        shell: bash
+        run: tar -tzf release-cli/* | grep '/agent-pool/t3-pool-landlock$'
+
       # macOS uploads its archive after "Await CLI notarization" instead.
       - name: Upload CLI archive
         if: inputs.cli_archive && inputs.platform != 'mac'

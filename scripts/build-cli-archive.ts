@@ -737,6 +737,16 @@ const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
 
   const executablePath = path.join(contentDir, executableName);
   if (input.platform === "linux") {
+    yield* runCommand(
+      ChildProcess.make("node", [
+        path.join(serverDir, "src/agentPool/build-agent-pool-sandbox.mjs"),
+        "--arch",
+        input.arch,
+        "--output",
+        path.join(contentDir, "agent-pool", "t3-pool-landlock"),
+      ]),
+      "build Linux agent pool sandbox",
+    );
     yield* bundleLinuxLibatomic({ repoRoot, contentDir, executablePath });
   }
   if (input.platform === "linux" && input.arch === "arm64") {

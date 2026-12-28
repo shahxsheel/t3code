@@ -469,15 +469,21 @@ function PoolPendingRow({
     agentPoolEnvironment.cancelPendingChange.permissionAtom(environmentId),
   );
   const cancel = usePoolCommand(agentPoolEnvironment.cancelPendingChange);
+  const signingOut =
+    change.kind === "sign_out"
+      ? providers.find(
+          (provider) =>
+            provider.hostedOn === undefined && provider.instanceId === change.instanceId,
+        )
+      : undefined;
   const name =
     change.kind === "remove_member"
       ? (pool.members.find((member) => member.environmentId === change.environmentId)?.label ??
         change.environmentId)
       : change.kind === "sign_out"
-        ? (providers.find(
-            (provider) =>
-              provider.hostedOn === undefined && provider.instanceId === change.instanceId,
-          )?.displayName ?? change.instanceId)
+        ? signingOut
+          ? resolveProviderInstanceDisplayName(signingOut)
+          : change.instanceId
         : "";
   return (
     <SettingsRow

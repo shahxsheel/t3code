@@ -139,6 +139,8 @@ export async function* walk(
     readonly signal?: AbortSignal;
     readonly pace?: () => Promise<void>;
     readonly leaveOut?: (path: PoolRelativePath, reason: LeftOutReason) => void;
+    /** True for a folder the caller takes over, so it isn't walked here. */
+    readonly defer?: (path: PoolRelativePath, name: string) => boolean;
   } = {},
 ): AsyncGenerator<PoolRelativePath> {
   const pace = options.pace ?? pacer(options.signal);
@@ -159,8 +161,9 @@ export async function* walk(
     const child = poolPath(path ? `${path}/${name}` : name);
     const node = tree.entry(child);
     closeEntry(node);
-    if (node?.kind === "directory") yield* walk(tree, child, { ...options, pace });
-    else if (node?.kind === "special")
+    if (node?.kind === "directory") {
+      if (!options.defer?.(child, name)) yield* walk(tree, child, { ...options, pace });
+    } else if (node?.kind === "special")
       options.leaveOut?.(child, node.unreadable ? "unreadable" : "not_a_file");
     else if (node) yield child;
   }

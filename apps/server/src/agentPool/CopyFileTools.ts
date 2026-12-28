@@ -127,6 +127,27 @@ const MAX_SEARCH_LINE_CHARS = 32 * 1024;
 const MAX_SEARCH_BYTES = 128 * 1024 * 1024;
 const MAX_SEARCH_FILES = 50_000;
 
+/** Installed and built files, which can be most of a copy and would use up a search's limits. */
+const SEARCHED_LAST = new Set([
+  "node_modules",
+  "vendor",
+  ".venv",
+  "venv",
+  "target",
+  "dist",
+  "build",
+  ".next",
+  "__pycache__",
+]);
+
+async function* ownFilesFirst(tree: PoolTree, folder: PoolRelativePath | undefined) {
+  const later: PoolRelativePath[] = [];
+  yield* walk(tree, folder, {
+    defer: (path, name) => SEARCHED_LAST.has(name) && later.push(path) > 0,
+  });
+  for (const path of later) yield* walk(tree, path);
+}
+
 function toolError(reason: CopyFileToolError["reason"]) {
   return new CopyFileToolError({ reason });
 }
@@ -337,7 +358,7 @@ const search = Effect.fn("CopyFileTools.search")(function* (root: string, input:
     const target = input.path ? resolveCopyPath(tree, input.path) : undefined;
     const node = target ? tree.entry(target) : null;
     closeEntry(node);
-    const paths = target && node?.kind === "file" ? [target] : walk(tree, target);
+    const paths = target && node?.kind === "file" ? [target] : ownFilesFirst(tree, target);
     const worker = new NodeWorkerThreads.Worker(regexWorkerSource, {
       eval: true,
       workerData: { pattern: input.pattern, glob: input.glob },

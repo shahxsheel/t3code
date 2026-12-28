@@ -442,6 +442,15 @@ it.live(
             (yield* tools.search(session.copy.root, { pattern: "^needle$" })).matches,
             [{ path: poolPath("notes"), line: 2, text: "needle" }],
           );
+          // Installed packages come after the project's own files, or they use up the limit.
+          yield* disk(() => NodeFSP.mkdir(NodePath.join(session.copy.root, "node_modules")));
+          yield* write(session.copy.root, "node_modules/many", "noisy\n".repeat(300));
+          yield* disk(() => NodeFSP.mkdir(NodePath.join(session.copy.root, "src")));
+          yield* write(session.copy.root, "src/own", "noisy\n");
+          assert.equal(
+            (yield* tools.search(session.copy.root, { pattern: "noisy" })).matches[0]?.path,
+            "src/own",
+          );
           const inaccessible = yield* tools
             .read(session.copy.root, { path: poolPath("outside/target") })
             .pipe(Effect.flip);

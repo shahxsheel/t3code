@@ -191,6 +191,12 @@ function curatedCauseMessages(cause: unknown): {
         case "ProviderAdapterThreadInUseError":
         case "ProviderCompactionUnsupportedError":
           return { known: stringField(cause, "message"), category: categoryMessage() };
+        // Only an agent of another machine that is gone has a detail: why it can't be used.
+        case "ProviderAdapterRegistryLookupError": {
+          const detail = stringField(cause, "detail");
+          if (detail === undefined) break;
+          return { known: detail, category: categoryMessage() };
+        }
         case "PoolSessionEndedError": {
           const code = stringField(cause, "code");
           return {
@@ -345,7 +351,7 @@ export function knownProviderFailureMessage(cause: unknown): string | undefined 
 
 function stringField(
   value: unknown,
-  key: "message" | "errorMessage" | "code" | "details",
+  key: "message" | "errorMessage" | "code" | "detail" | "details",
 ): string | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   try {

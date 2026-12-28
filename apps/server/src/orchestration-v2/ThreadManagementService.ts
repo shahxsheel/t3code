@@ -85,6 +85,8 @@ import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { providerTurnCapabilities } from "./CommandPolicy.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as PoolMembership from "../agentPool/PoolMembership.ts";
+import { formerAgentMessage } from "./ProviderAdapterRegistry.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as HistoryReads from "../diagnostics/HistoryReads.ts";
 import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
@@ -438,9 +440,12 @@ export class ThreadManagementProviderInstanceDisabledError extends Schema.Tagged
     instanceId: ProviderInstanceId,
     /** An agent of another machine that is gone from the pool. */
     unshared: Schema.optionalKey(Schema.Boolean),
+    /** Why it is gone, when this machine knows. */
+    detail: Schema.optionalKey(Schema.String),
   },
 ) {
   override get message(): string {
+    if (this.detail !== undefined) return this.detail;
     if (this.unshared) {
       return "The machine this agent runs on no longer shares it. Turn it on again in the agent pool settings of that machine, or pick another agent.";
     }
@@ -802,6 +807,17 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const worktreeRestore = yield* ThreadWorktreeRestore;
+  const pool = yield* Effect.serviceOption(PoolMembership.PoolMembership);
+
+  const unsharedError = Effect.fnUntraced(function* (instanceId: ProviderInstanceId) {
+    const former = Option.isSome(pool)
+      ? (yield* pool.value.status).formerAgents.find((agent) => agent.instanceId === instanceId)
+      : undefined;
+    return {
+      unshared: true as const,
+      ...(former === undefined ? {} : { detail: formerAgentMessage(former) }),
+    };
+  });
 
   const assertProviderInstanceEnabled: ThreadManagementServiceShape["assertProviderInstanceEnabled"] =
     (input) =>
@@ -815,14 +831,20 @@ const make = Effect.gen(function* () {
                 Effect.flatMap((current) =>
                   resolveProjectProviderInstanceEnabled(current, input.projectId, input.instanceId)
                     ? Effect.void
-                    : new ThreadManagementProviderInstanceDisabledError({
-                        projectId: input.projectId,
-                        instanceId: input.instanceId,
-                        ...(isPooledInstanceId(input.instanceId) &&
-                        current.providerInstances[input.instanceId] === undefined
-                          ? { unshared: true }
-                          : {}),
-                      }),
+                    : (isPooledInstanceId(input.instanceId) &&
+                      current.providerInstances[input.instanceId] === undefined
+                        ? unsharedError(input.instanceId)
+                        : Effect.succeed({})
+                      ).pipe(
+                        Effect.flatMap(
+                          (gone) =>
+                            new ThreadManagementProviderInstanceDisabledError({
+                              projectId: input.projectId,
+                              instanceId: input.instanceId,
+                              ...gone,
+                            }),
+                        ),
+                      ),
                 ),
               ),
         ),

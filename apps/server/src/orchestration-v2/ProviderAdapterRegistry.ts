@@ -19,7 +19,8 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 
 const isProviderSetupError = Schema.is(ProviderSetupError);
 
-const formerAgentMessage = ({ name, machineLabel, reason }: PoolFormerAgent) => {
+/** Why an agent of another machine can no longer be used, as its user reads it. */
+export const formerAgentMessage = ({ name, machineLabel, reason }: PoolFormerAgent) => {
   const why = {
     not_shared: `${machineLabel} no longer shares ${name}.`,
     off: `${machineLabel} turned the agent pool off, so ${name} can't be used.`,

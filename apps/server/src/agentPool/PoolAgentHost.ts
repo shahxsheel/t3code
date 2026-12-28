@@ -210,6 +210,12 @@ const make = Effect.gen(function* () {
   >();
   const modelsFor = (instanceId: ProviderInstanceId, own: ReadonlyArray<ServerProviderModel>) =>
     own.length > 0 ? own : (catalogs.get(instanceId)?.models ?? own);
+  /** What this machine offers on one of its agents now. */
+  const offeredModels = (instanceId: ProviderInstanceId) =>
+    instances.getInstance(instanceId).pipe(
+      Effect.flatMap((local) => local?.snapshot.getSnapshot ?? Effect.undefined),
+      Effect.map((provider) => modelsFor(instanceId, provider?.models ?? [])),
+    );
 
   // ── Sessions ─────────────────────────────────────────────────────
 
@@ -494,8 +500,15 @@ const make = Effect.gen(function* () {
           Effect.map(paths.toProject),
         );
 
-      const noLongerShares = (model: string) =>
-        `${member.label} no longer shares ${model} with the pool.`;
+      /** By the name the user knows, not the slug. */
+      const modelName = (slug: string) =>
+        offeredModels(instanceId).pipe(
+          Effect.map((models) => models.find((model) => model.slug === slug)?.name ?? slug),
+        );
+      const noLongerShares = (slug: string) =>
+        modelName(slug).pipe(
+          Effect.map((model) => `${member.label} no longer shares ${model} with the pool.`),
+        );
       const stopMessages = {
         not_shared: `${member.label} stopped sharing ${agent.name}, so this task stopped.`,
         stopped_by_host: `This task was stopped on ${member.label}.`,
@@ -512,7 +525,7 @@ const make = Effect.gen(function* () {
       );
       const selection = Effect.fnUntraced(function* (requested: ModelSelection) {
         if (!(yield* sharesModel({ instanceId, model: requested.model }))) {
-          return yield* new PoolCallError({ detail: noLongerShares(requested.model) });
+          return yield* new PoolCallError({ detail: yield* noLongerShares(requested.model) });
         }
         yield* SubscriptionRef.set(using, requested.model);
         return { ...requested, instanceId };
@@ -625,10 +638,7 @@ const make = Effect.gen(function* () {
                 Effect.map(({ text }) => text),
                 Effect.option,
               ),
-            models: instances.getInstance(instanceId).pipe(
-              Effect.flatMap((local) => local?.snapshot.getSnapshot ?? Effect.undefined),
-              Effect.map((provider) => modelsFor(instanceId, provider?.models ?? [])),
-            ),
+            models: offeredModels(instanceId),
             instructions: projectInstructions({
               ...input.project,
               readsFiles: agent.readsFiles,
@@ -715,15 +725,16 @@ const make = Effect.gen(function* () {
             stop: (reason) => session.end(ended(reason, stopMessages[reason])),
           })
           .pipe(
-            Effect.mapError(
-              ({ reason }) =>
-                new PoolCallError({
-                  detail:
-                    reason === "ending"
-                      ? `${member.label} is about to stop sharing ${model} with the pool.`
-                      : noLongerShares(model),
-                }),
-            ),
+            Effect.catchTags({
+              PoolTaskRefusedError: ({ reason }) =>
+                (reason === "ending"
+                  ? Effect.map(
+                      modelName(model),
+                      (name) => `${member.label} is about to stop sharing ${name} with the pool.`,
+                    )
+                  : noLongerShares(model)
+                ).pipe(Effect.flatMap((detail) => new PoolCallError({ detail }))),
+            }),
             Scope.provide(scope),
           );
         running = { runOrdinal, task };

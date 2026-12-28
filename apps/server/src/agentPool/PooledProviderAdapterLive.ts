@@ -246,7 +246,8 @@ const make = Effect.gen(function* () {
 
       const notShared = () => {
         const { model } = turn?.input.modelSelection ?? input.modelSelection;
-        return `${peer} no longer shares ${model} with the pool.`;
+        const name = shown?.provider.models.find(({ slug }) => slug === model)?.name ?? model;
+        return `${peer} no longer shares ${name} with the pool.`;
       };
       const stoppedSharing = `${peer} stopped sharing ${agentName}, so this task stopped.`;
       /** Why the pool as this machine knows it takes the agent away, if it does. */

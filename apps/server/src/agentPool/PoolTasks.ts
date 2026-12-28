@@ -368,6 +368,18 @@ const make = Effect.gen(function* () {
     }).pipe(Effect.uninterruptible, lock.withPermits(1));
   });
 
+  /** The part of a change that waits which takes nothing away: added models and the limits. */
+  const shareNow = Effect.fnUntraced(function* (
+    next: Extract<PoolPendingChange, { readonly kind: "sharing" }>,
+  ) {
+    const shared = (yield* self)?.sharedModels ?? [];
+    const added = next.models.filter(
+      ({ instanceId, model }) =>
+        !shared.some((kept) => kept.instanceId === instanceId && kept.model === model),
+    );
+    yield* membership.setSharedModels([...shared, ...added], next.taskLimits);
+  });
+
   const change: PoolTasks["Service"]["change"] = Effect.fn("PoolTasks.change")(
     function* (requested, whenBusy = "stop") {
       const next: PoolPendingChange =
@@ -376,8 +388,18 @@ const make = Effect.gen(function* () {
           : requested;
       const affected = [...entries].filter(([, { task }]) => takesAway(next, task));
       const tasks = listed().filter((task) => takesAway(next, task));
-      if (tasks.length > 0 && whenBusy === "ask") return { outcome: "busy" as const, tasks };
-      if (affected.length > 0 && whenBusy === "wait") {
+      const held = pending;
+      // Saving again while a removal waits for these tasks doesn't ask about them a second time.
+      const answered =
+        held?.kind === "sharing" &&
+        next.kind === "sharing" &&
+        tasks.every((task) => takesAway(held, task));
+      if (tasks.length > 0 && whenBusy === "ask" && !answered) {
+        return { outcome: "busy" as const, tasks };
+      }
+      // With nothing to ask about, what is affected may still be sending a turn's last messages.
+      if (affected.length > 0 && whenBusy !== "stop") {
+        if (next.kind === "sharing") yield* shareNow(next);
         yield* setPending(next);
         yield* refresh;
         return { outcome: "waiting" as const, tasks };

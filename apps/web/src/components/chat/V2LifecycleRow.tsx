@@ -70,6 +70,7 @@ import {
   brandProviderInstanceEntries,
   deriveProviderInstanceEntries,
   hasInstanceBadge,
+  resolveProviderInstanceInitials,
   shouldShowInstanceBadge,
   type ProviderInstanceEntry,
 } from "../../providerInstances";
@@ -939,6 +940,9 @@ function HandoffEndpoint(props: {
             acpRegistryAgentId={entry?.acpRegistryAgentId}
             acpRegistryIconUrl={entry?.acpRegistryIconUrl}
             showBadge={showBadge}
+            badgeText={
+              entry && showBadge ? resolveProviderInstanceInitials(entry, props.entries) : undefined
+            }
             size="compact"
             indicatorBackground="var(--background)"
           />

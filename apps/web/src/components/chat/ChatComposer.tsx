@@ -1353,8 +1353,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   });
   const runProblem = pickProblems.at(-1) ?? null;
   const pickProblem = pickProblems.slice(0, -1).find((problem) => problem !== null) ?? null;
-  // A model about to go still takes guidance for the task it is running.
-  const pickSteersOnly = pickProblem?.kind === "ending" && turnRunning && canSteer;
+  // A model about to go still takes guidance for the task it is running. Steering any other
+  // task with it would start new work on it.
+  const pickSteersOnly =
+    pickProblem?.kind === "ending" &&
+    canSteer &&
+    runProblem?.instanceId === pickProblem.instanceId &&
+    runProblem.modelName === pickProblem.modelName;
   const blockingPickProblem = pickSteersOnly ? null : pickProblem;
   const noProviderAvailable =
     selectedProviderEntry === undefined && multipleModelSelections === null;

@@ -34,12 +34,14 @@ import * as Option from "effect/Option";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
+import { ServerConfig } from "../config.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AgentSandbox from "./AgentSandbox.ts";
 import * as CopyFileTools from "./CopyFileTools.ts";
 import type { PoolAgentEnv } from "./PoolAgents.ts";
+import { makeAttachmentStore } from "./poolAttachments.ts";
 import * as PoolConnection from "./PoolConnection.ts";
 import {
   type PoolHostHandlers,
@@ -117,6 +119,8 @@ const withoutPartialPaths = (event: ProviderAdapterEvent, paths: PoolPaths) => {
 };
 
 const make = Effect.gen(function* () {
+  const config = yield* ServerConfig;
+  const store = makeAttachmentStore(config.stateDir);
   const connection = yield* PoolConnection.PoolConnection;
   const membership = yield* PoolMembership.PoolMembership;
   const logins = yield* PoolLogins.PoolLogins;
@@ -221,9 +225,10 @@ const make = Effect.gen(function* () {
         ),
       );
       const setup = yield* membership.setup.pipe(Effect.orElseSucceed(() => []));
+      const attachments = yield* store.open().pipe(Effect.mapError(failed));
       const fileTools = agent.readsFiles
         ? []
-        : yield* makeFileTools(copy.root, setup).pipe(
+        : yield* makeFileTools(copy.root, setup, attachments.dir).pipe(
             Effect.provideService(CopyFileTools.CopyFileTools, files),
           );
       const server = yield* makePoolToolServer({
@@ -239,6 +244,7 @@ const make = Effect.gen(function* () {
           installation: installationOf(resolved.value, executable.value),
           copyRoot: copy.root,
           loopbackPort: server.port,
+          attachmentsDir: attachments.dir,
         })
         .pipe(
           Effect.mapError((error) =>
@@ -505,6 +511,7 @@ const make = Effect.gen(function* () {
             onContinuation,
           })
           .pipe(
+            Effect.provideService(ServerConfig, { ...config, attachmentsDir: attachments.dir }),
             Effect.provideContext(agentContext),
             Effect.provideService(McpProviderSessions.McpProviderSessions, mcpSessions),
             Scope.provide(scope),
@@ -540,11 +547,20 @@ const make = Effect.gen(function* () {
         });
       });
 
-      const turnMessage = (message: TurnMessage) => withoutUndefined(message);
+      const turnMessage = Effect.fnUntraced(function* ({
+        attachments: incoming,
+        ...message
+      }: TurnMessage) {
+        return {
+          ...withoutUndefined(paths.toCopy(message)),
+          attachments: yield* attachments.resolve(incoming),
+        };
+      });
 
       const startTurn: Calls["startTurn"] = Effect.fnUntraced(function* (input) {
         const runtime = yield* current;
-        const { kind, awaitsPromptOffer, bareCommand, policy, ...turn } = paths.toCopy(input);
+        const { message, ...rest } = input;
+        const { kind, awaitsPromptOffer, bareCommand, policy, ...turn } = paths.toCopy(rest);
         const modelSelection = yield* selection(turn.modelSelection);
         const policyHere = yield* runtimePolicy(policy);
         yield* copy.beforeTurn.pipe(Effect.mapError(callFailed));
@@ -554,7 +570,7 @@ const make = Effect.gen(function* () {
           threadId,
           modelSelection,
           runtimePolicy: policyHere,
-          message: turnMessage(turn.message),
+          message: yield* turnMessage(message),
           ...(awaitsPromptOffer
             ? {
                 onPromptOffer: session.call.offerPrompt({ runId }).pipe(
@@ -623,14 +639,16 @@ const make = Effect.gen(function* () {
           );
         }),
         steerTurn: Effect.fnUntraced(function* (input) {
-          const { modelSelection: _selection, message, ...turn } = paths.toCopy(input);
-          const allowed = yield* checked({ modelSelection: input.modelSelection });
+          const { modelSelection, message: original, ...rest } = input;
+          const turn = paths.toCopy(rest);
+          const message = yield* turnMessage(original);
+          const allowed = yield* checked({ modelSelection });
           yield* answer((runtime) =>
             runtime.steerTurn({
               ...withoutUndefined(turn),
               ...allowed,
               threadId,
-              message: turnMessage(message),
+              message,
             } as Parameters<typeof runtime.steerTurn>[0]),
           );
         }),
@@ -663,7 +681,8 @@ const make = Effect.gen(function* () {
       return {
         calls,
         receive: (message) => {
-          if (message.type === "attachment") return Effect.void;
+          if (message.type === "attachment")
+            return attachments.receive(message).pipe(Effect.mapError(failed));
           if (message.type !== "mcp") {
             return copy
               .receive(message)
@@ -836,6 +855,7 @@ const make = Effect.gen(function* () {
   return PoolAgentHost.of({
     open,
     run: Effect.gen(function* () {
+      yield* store.sweep.pipe(Effect.catch(Effect.logWarning));
       yield* discardLeftCopies.pipe(Effect.forkScoped);
       yield* membership.stateChanges.pipe(
         Stream.map(Option.isSome),

@@ -6,6 +6,7 @@
  * except `PoolHello` and `PoolRefused`, which are how two versions find out.
  */
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 
@@ -25,7 +26,7 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
-import { ChatAttachment } from "./chatAttachment.ts";
+import { AgentChatFileAttachment, ChatImageAttachment } from "./chatAttachment.ts";
 import { ModelSelection } from "./modelSelection.ts";
 import {
   OrchestrationV2AppThread,
@@ -150,11 +151,18 @@ const PoolBlobChunk = Schema.Struct({
   bytes: Schema.Uint8ArrayFromBase64.check(Schema.isMaxLength(MAX_POOL_BLOB_CHUNK_BYTES)),
 });
 
-/** The bytes of a chat attachment, for the machine that doesn't store it yet. */
+export const PoolAttachmentInfo = Schema.Union([
+  ChatImageAttachment.mapFields(Struct.omit(["source"])),
+  AgentChatFileAttachment.mapFields(Struct.omit(["source"])),
+]);
+
+/** One upload at a time. Metadata starts it, and the last chunk carries the digest. */
 const PoolAttachment = Schema.Struct({
   type: Schema.Literal("attachment"),
-  attachment: ChatAttachment,
-  hash: PoolContentHash,
+  attachment: Schema.optionalKey(PoolAttachmentInfo),
+  offset: NonNegativeInt,
+  bytes: Schema.Uint8ArrayFromBase64.check(Schema.isMaxLength(MAX_POOL_BLOB_CHUNK_BYTES)),
+  hash: Schema.optionalKey(PoolContentHash),
 });
 
 // ── Relays ───────────────────────────────────────────────────────────

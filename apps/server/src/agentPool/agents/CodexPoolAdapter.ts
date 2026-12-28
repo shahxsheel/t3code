@@ -261,8 +261,12 @@ export const start = Effect.fn("CodexPoolAdapter.start")(function* (input: PoolA
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const environment = yield* HostProcess.Environment;
   const confined = makeConfinedSpawner(spawner, launcher(input));
-  const unchecked = input.endSession(
-    "Codex changed files without T3 Code checking them, so its session was stopped. An update of Codex on the machine with the login can cause this.",
+  const unchecked = Effect.logError("A pooled Codex applied a patch that wasn't checked").pipe(
+    Effect.andThen(
+      input.endSession(
+        "Codex changed files without T3 Code checking them, so its session was stopped. An update of Codex on the machine with the login can cause this.",
+      ),
+    ),
   );
   const clientFactory: CodexAppServerClientFactoryShape = {
     open: (request) =>

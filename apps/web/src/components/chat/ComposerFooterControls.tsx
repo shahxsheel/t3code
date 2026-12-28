@@ -338,6 +338,7 @@ export function ComposerModelPicker({
   return (
     <ProviderModelPicker
       {...pickerProps}
+      followsAgentSpace
       {...(multipleModelsEnabled
         ? {
             ...(multipleModelSelections !== null

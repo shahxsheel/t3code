@@ -24,6 +24,9 @@ import { useSettingsScope } from "./SettingsScopeContext";
 import { useThreadActions } from "../../hooks/useThreadActions";
 import { readLocalApi } from "../../localApi";
 import { useArchivedThreadSnapshots } from "../../lib/archivedThreadsState";
+import { filterThreadsByAgentSpace } from "@t3tools/client-runtime/state/agent-space";
+import { setAgentSpace, useAgentSpace } from "../../state/agentSpace";
+import { useAgentSpaceLabels } from "../sidebar/SidebarSpaceSwitch";
 import { RelativeTime } from "../RelativeTime";
 import { Button } from "../ui/button";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
@@ -107,6 +110,8 @@ export function ArchivedThreadsPanel() {
   const { unarchiveThread, confirmAndDeleteThread } = useThreadActions();
   const pendingActionsRef = useRef(new Set<string>());
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const { space } = useAgentSpace();
+  const spaceLabels = useAgentSpaceLabels();
   const [searchQuery, setSearchQuery] = useState("");
   const [pendingKeys, setPendingKeys] = useState<ReadonlySet<string>>(() => new Set());
   const {
@@ -148,7 +153,7 @@ export function ArchivedThreadsPanel() {
         return [environment.environmentId, secondary ? `${primary} (${secondary})` : primary];
       }),
     );
-    const threads = archivedSnapshots.flatMap(({ environmentId, snapshot }) =>
+    const archivedShells = archivedSnapshots.flatMap(({ environmentId, snapshot }) =>
       snapshot.threads.flatMap((thread) => {
         const project = projectsByEnvironmentAndId.get(`${environmentId}:${thread.projectId}`);
         if (!project) return [];
@@ -161,6 +166,7 @@ export function ArchivedThreadsPanel() {
         ];
       }),
     );
+    const threads = filterThreadsByAgentSpace(archivedShells, space);
     const hasMultipleEnvironments = new Set(threads.map((thread) => thread.environmentId)).size > 1;
     const logicalGroupsByProjectKey = new Map(
       projectGroups.flatMap((group) =>
@@ -389,6 +395,16 @@ export function ArchivedThreadsPanel() {
   const empty = archivedGroups.length === 0 && !isLoadingArchive && !archiveError;
   return (
     <SettingsPageContainer className={empty ? "min-h-full" : ""}>
+      {space === "both" ? null : (
+        <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground">
+          <span className="min-w-0 flex-1">
+            {gt`Only ${{ space: spaceLabels[space].name }} threads are listed`}
+          </span>
+          <Button size="xs" variant="outline" onClick={() => setAgentSpace("both")}>
+            <T>Show both</T>
+          </Button>
+        </div>
+      )}
       {empty ? (
         <SettingsSection
           id={searchableSetting("archive").id}

@@ -1,12 +1,14 @@
 // oxlint-disable effecttsgo/node-builtin-import -- fixtures use the native filesystem to model independent editors
+import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { PoolSessionId } from "@t3tools/contracts/agentPoolWire";
+import { PoolContentHash, PoolSessionId } from "@t3tools/contracts/agentPoolWire";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
@@ -80,6 +82,7 @@ const channel = <Message>() =>
         Effect.suspend(() => (tail ? Deferred.await(tail) : Effect.void)),
         Deferred.await(failed),
       ),
+      failed: Deferred.await(failed),
       sent: () => sent,
       blobs: () => blobs,
     };
@@ -484,6 +487,185 @@ it.live("refuses colliding manifest names before applying either path", () =>
         if (result._tag === "ProjectSyncError") assert.equal(result.reason, "name_collision");
         const tools = yield* CopyFileTools.CopyFileTools;
         assert.deepEqual((yield* tools.list(copy.root, {})).entries, []);
+      }),
+    ),
+  ),
+);
+
+const contentOf = (content: string) => ({
+  type: "file" as const,
+  hash: PoolContentHash.make(NodeCrypto.createHash("sha256").update(content).digest("hex")),
+  size: Buffer.byteLength(content),
+  executable: false,
+});
+const names = (folder: string) => disk(async () => (await NodeFSP.readdir(folder)).sort());
+
+it.live("refuses a copy that lost its files before deleting any, and starts it over", () =>
+  live(
+    fixture((root) =>
+      Effect.gen(function* () {
+        const source = NodePath.join(root, "src");
+        yield* disk(() => NodeFSP.mkdir(source));
+        for (let index = 0; index < 400; index++) yield* write(source, `${index}`, `${index}`);
+        const all = yield* names(source);
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const session = yield* pair(root);
+            yield* disk(() =>
+              NodeFSP.rm(NodePath.join(session.copy.root, "src"), { recursive: true }),
+            );
+            // The copy waits for an answer that never comes.
+            const refusal = yield* Effect.raceFirst(
+              session.copy.flush,
+              session.toProject.failed,
+            ).pipe(Effect.exit);
+            assert.isTrue(Exit.isFailure(refusal));
+            const later = yield* session.project
+              .receive({
+                type: "files",
+                changes: [{ path: poolPath("src/0"), base: contentOf("0"), file: null }],
+                losses: 1,
+              })
+              .pipe(Effect.flip);
+            assert.equal(later._tag === "ProjectSyncError" && later.reason, "mass_deletion");
+            assert.deepEqual(yield* names(source), all);
+          }),
+        );
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const session = yield* pair(root);
+            yield* session.settle;
+            assert.deepEqual(yield* names(NodePath.join(session.copy.root, "src")), all);
+          }),
+        );
+        assert.deepEqual(yield* names(source), all);
+      }),
+    ),
+  ),
+);
+
+it.live("restores what a resumed copy is missing instead of deleting it from the project", () =>
+  live(
+    fixture((root) =>
+      Effect.gen(function* () {
+        for (const name of ["one", "two", "three"]) yield* write(root, name, name);
+        const visit = Effect.scoped(
+          Effect.gen(function* () {
+            const session = yield* pair(root);
+            yield* session.settle;
+            for (const folder of [root, session.copy.root])
+              for (const name of ["one", "two", "three"])
+                assert.equal(yield* read(folder, name), name);
+            return session.copy.root;
+          }),
+        );
+        const copy = yield* visit;
+        yield* disk(() => NodeFSP.rm(NodePath.join(copy, "one")));
+        yield* write(copy, "two", "");
+        yield* visit;
+        yield* disk(() => NodeFSP.rm(copy, { recursive: true }));
+        yield* visit;
+      }),
+    ),
+  ),
+);
+
+it.live("doesn't bring back a file the user deleted after the first copy was cut short", () =>
+  live(
+    fixture((root) =>
+      Effect.gen(function* () {
+        const service = yield* ProjectSync.ProjectSync;
+        const stale = contentOf("stale");
+        const copyRoot = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const copy = yield* service.attachCopy({
+              sessionId,
+              threadId,
+              peer: projectPeer,
+              connected: Stream.succeed(true),
+              ended: Effect.never,
+              call: {} as PoolHostSession["call"],
+              send: () => Effect.void,
+              settled: Effect.void,
+            });
+            // The second name is too long for the disk, so only the first file is written.
+            yield* copy.receive({
+              type: "manifest",
+              files: ["deleted", "x".repeat(300)].map((name) => ({
+                path: poolPath(name),
+                file: stale,
+              })),
+              complete: true,
+            });
+            yield* copy
+              .receive({
+                type: "blob_chunk",
+                hash: stale.hash,
+                size: stale.size,
+                offset: 0,
+                bytes: Buffer.from("stale"),
+              })
+              .pipe(Effect.flip);
+            return copy.root;
+          }),
+        );
+        assert.equal(yield* read(copyRoot, "deleted"), "stale");
+        yield* write(root, "kept", "kept");
+        const session = yield* pair(root);
+        yield* session.settle;
+        assert.deepEqual(yield* names(root), [".git", "kept"]);
+        assert.deepEqual(yield* names(copyRoot), [".git", "kept"]);
+      }),
+    ),
+  ),
+);
+
+it.live("keeps an ignored secret from an agent that edits the ignore file, until asked", () =>
+  live(
+    fixture((root) =>
+      Effect.gen(function* () {
+        yield* write(root, ".gitignore", ".env\nlater\n");
+        yield* write(root, ".env", "secret");
+        const visit = (exposeSecrets = false) =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              const session = yield* pair(root);
+              if (exposeSecrets) {
+                yield* write(session.copy.root, ".gitignore", "# nothing\n");
+                yield* session.settle;
+                yield* write(root, "later", "secret");
+              }
+              yield* session.settle;
+              yield* session.project.beforeTurn;
+              yield* session.toHost.settled;
+              return {
+                copy: yield* names(session.copy.root),
+                leftOut: (yield* session.project.leftOut).map(({ path }) => path).sort(),
+              };
+            }),
+          );
+        const hidden = [".git", ".gitignore"];
+        const exposed = yield* visit(true);
+        assert.equal(yield* read(root, ".gitignore"), "# nothing\n");
+        assert.deepEqual(exposed, { copy: hidden, leftOut: [".env", "later"] });
+        yield* disk(() => NodeFSP.rm(NodePath.join(root, "later")));
+        assert.deepEqual((yield* visit()).copy, hidden);
+        const service = yield* ProjectSync.ProjectSync;
+        const { entries } = yield* service.ignoredFiles({
+          projectId,
+          projectRoot: root,
+          host: hostPeer,
+        });
+        assert.deepEqual(
+          entries.map(({ path }) => path),
+          [poolPath(".env")],
+        );
+        yield* service.saveIgnoredFilesChoice({
+          projectId,
+          environmentId: hostPeer,
+          entries: [{ path: poolPath(".env"), send: true }],
+        });
+        assert.include((yield* visit()).copy, ".env");
       }),
     ),
   ),

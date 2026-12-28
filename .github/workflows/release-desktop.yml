@@ -204,7 +204,7 @@ jobs:
         if: inputs.platform == 'linux'
         shell: bash
         run: |
-          packages=(libsecret-1-dev pkg-config libgtk-3-0t64 libnss3 libasound2t64 libgbm1 imagemagick ${{ inputs.launch_check && 'xvfb' || '' }})
+          packages=(bubblewrap libsecret-1-dev pkg-config libgtk-3-0t64 libnss3 libasound2t64 libgbm1 imagemagick ${{ inputs.launch_check && 'xvfb' || '' }})
           if ! command -v patchelf; then
             packages+=(patchelf)
             echo "installs_patchelf=true" >> "$GITHUB_OUTPUT"
@@ -629,6 +629,11 @@ jobs:
         shell: bash
         run: node scripts/smoke-cli-archive.ts --archive release-cli/* --expect-version "${{ inputs.version }}"
 
+      - name: Verify the Linux CLI includes its agent pool sandbox
+        if: inputs.cli_archive && inputs.platform == 'linux'
+        shell: bash
+        run: tar -tzf release-cli/* | grep '/agent-pool/t3-pool-landlock$'
+
       # macOS uploads its archive after "Await CLI notarization" instead.
       - name: Upload CLI archive
         if: inputs.cli_archive && inputs.platform != 'mac'
@@ -645,6 +650,28 @@ jobs:
         timeout-minutes: 5
         shell: bash
         run: *wait_for_apt
+
+      - name: Check the Linux agent pool sandbox
+        if: inputs.cli_archive && inputs.platform == 'linux'
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Not every runner kernel has Landlock's network rules, which came with Linux 6.7.
+          if ! grep -q landlock /sys/kernel/security/lsm ||
+            [[ "$(printf '6.7\n%s\n' "$(uname -r)" | sort -V | head -n1)" != 6.7 ]]; then
+            echo "::warning::This runner's kernel ($(uname -r)) can't run the agent pool sandbox, so it wasn't checked."
+            exit 0
+          fi
+          # Ubuntu 24.04 stops programs from creating user namespaces.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          fixtures="$(mktemp -d)"
+          source=apps/server/src/agentPool/AgentSandboxLinuxFixture.c
+          cc -static "$source" -o "$fixtures/agent-fixture-static-${{ inputs.arch }}"
+          cc "$source" -o "$fixtures/agent-fixture-dynamic-${{ inputs.arch }}"
+          launcher="$(tar -tzf release-cli/* | grep '/agent-pool/t3-pool-landlock$')"
+          tar -xzOf release-cli/* "$launcher" > "$fixtures/t3-pool-landlock-${{ inputs.arch }}"
+          node apps/server/src/agentPool/check-agent-sandbox-linux.mjs "$fixtures"
 
       # The WSL backend runs the Linux CLI archive inside the distro, so the
       # Windows desktop embeds the same-arch archive the release attaches.

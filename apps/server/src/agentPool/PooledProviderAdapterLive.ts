@@ -1,7 +1,9 @@
 import {
   PoolCallError,
   type PoolHostRpcs,
+  type PoolMessageToProject,
   type PoolRunPolicy,
+  type PoolSessionEndReason,
 } from "@t3tools/contracts/agentPoolWire";
 import type { PoolRelativePath } from "@t3tools/contracts/agentPool";
 import {
@@ -22,6 +24,7 @@ import {
   type ProviderInstanceHostedOn,
   type ProviderInstanceId,
 } from "@t3tools/contracts/providerInstance";
+import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
 import { AcpProviderCapabilities } from "@t3tools/provider-acp/server/capabilities";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -83,12 +86,14 @@ const driver = AGENT_POOL_DRIVER;
 /** How long the host may take to stop a turn before the whole session is ended instead. */
 const STOP_TIMEOUT = "10 seconds";
 const PROBE_TIMEOUT = "5 seconds";
-const OFFLINE_STATUS = "agent-pool";
+/** Key of the line above the composer for what the pool is waiting for. */
+const POOL_STATUS = "agent-pool";
 
 type CallPayload<Tag extends RpcGroup.Rpcs<typeof PoolHostRpcs>["_tag"]> = Parameters<
   PoolProjectSession["call"][Tag]
 >[0];
 type StartKind = CallPayload<"startTurn">["kind"];
+type TaskState = Extract<PoolMessageToProject, { readonly type: "task_state" }>;
 
 interface Turn {
   readonly input: ProviderAdapterTurnInput;
@@ -100,6 +105,10 @@ interface Turn {
   ordinal: number;
   /** Why the prompt's own check on this machine refused it. */
   refusal: ProviderAdapterError | undefined;
+  /** Set while the host has no free place for it. */
+  waiting: TaskState["waiting"];
+  /** The host stops sharing the model once it ends. */
+  ending: boolean;
 }
 
 interface Names {
@@ -151,6 +160,16 @@ const LEFT_OUT_LABELS: Partial<Record<ProjectSync.ProjectSyncLeftOut["reason"], 
   nested_repository: "repository Git can't list",
 };
 const LEFT_OUT_LINES = 5;
+
+/** What went wrong on its own, whoever shares what by now. */
+const OWN_REASONS: ReadonlySet<PoolSessionEndReason> = new Set([
+  "agent_not_supported",
+  "signed_out",
+  "sandbox_unavailable",
+  "sandbox_breached",
+  "policy",
+  "failed",
+]);
 
 const refuse = (detail: string) => new PoolCallError({ detail });
 
@@ -209,6 +228,9 @@ const make = Effect.gen(function* () {
         return yield* refuse("Agents on other machines can't work on a Windows project yet.");
       }
       const peer = yield* label;
+      const shown = Option.getOrUndefined(yield* membership.peerAgent(hostedOn))?.agent;
+      const agentName =
+        shown?.provider.displayName ?? PROVIDER_DISPLAY_NAMES[hostedOn.driver] ?? hostedOn.driver;
       const { projectId } = yield* projections.getThread(threadId);
       const events = yield* Queue.unbounded<
         ProviderAdapterEvent,
@@ -226,27 +248,51 @@ const make = Effect.gen(function* () {
         const { model } = turn?.input.modelSelection ?? input.modelSelection;
         return `${peer} no longer shares ${model} with the pool.`;
       };
+      const stoppedSharing = `${peer} stopped sharing ${agentName}, so this task stopped.`;
+      /** Why the pool as this machine knows it takes the agent away, if it does. */
+      const takenAway = Effect.gen(function* () {
+        const state = Option.getOrNull(yield* membership.state);
+        const own = PoolMembership.activeMember(state, membership.self);
+        if (own === undefined)
+          return "This machine is no longer in the pool, so this task stopped.";
+        if (own.off === true) {
+          return "The pool was turned off on this machine, so this task stopped.";
+        }
+        const host = PoolMembership.activeMember(state, hostedOn.environmentId);
+        const shares =
+          host !== undefined &&
+          host.off !== true &&
+          host.sharedModels.some(({ instanceId }) => instanceId === hostedOn.instanceId);
+        return shares ? undefined : stoppedSharing;
+      });
       // Dropping the instance closes this session before the host's own reason gets through.
       const retirementError = Effect.gen(function* () {
-        const state = yield* membership.state;
-        // Not when this machine is the one that left.
-        if (turn?.active !== true || Option.isNone(state)) return Option.none();
-        const stillShares = PoolMembership.activeMember(
-          state.value,
-          hostedOn.environmentId,
-        )?.sharedModels.some(({ instanceId }) => instanceId === hostedOn.instanceId);
-        if (stillShares === true) return Option.none();
+        if (turn?.active !== true) return Option.none();
+        const detail = yield* takenAway;
+        if (detail === undefined) return Option.none();
         return Option.some(
           new ProviderAdapterEventStreamError({
             driver,
             providerSessionId,
-            cause: new PoolSessionEndedError({ reason: "not_shared", detail: notShared() }),
+            cause: new PoolSessionEndedError({ reason: "not_shared", detail }),
           }),
         );
       });
 
       const explain = Effect.fnUntraced(function* (error: PoolSessionEndedError) {
         const { reason } = error;
+        if (reason === "stopped_by_host") {
+          return new PoolSessionEndedError({
+            reason,
+            detail: `This task was stopped on ${peer}.`,
+          });
+        }
+        if (turn?.active === true && !OWN_REASONS.has(reason)) {
+          const detail =
+            (yield* takenAway) ??
+            (reason === "not_shared" || reason === "member_removed" ? stoppedSharing : undefined);
+          if (detail !== undefined) return new PoolSessionEndedError({ reason, detail });
+        }
         // The host has the turn, so the agent can be asked to continue it.
         const midTurn = turn?.active === true && turn.providerTurnId !== undefined;
         // A host that quits says only that the session ended.
@@ -263,6 +309,87 @@ const make = Effect.gen(function* () {
         // Not when this machine is the one that left.
         if (reason !== "member_removed" || Option.isNone(yield* membership.state)) return error;
         return new PoolSessionEndedError({ reason, detail: notShared() });
+      });
+
+      // ── Status and notices ─────────────────────────────────────────
+
+      let over = false;
+      let shownStatus = "";
+      const poolStatus = () => {
+        if (over) return "";
+        const waiting = turn?.active === true ? turn.waiting : null;
+        return [
+          ...(connected ? [] : [`${peer} is offline. Waiting for it.`]),
+          ...(waiting === null
+            ? []
+            : [
+                `Waiting for ${agentName} on ${peer}, ${waiting.running} of ${waiting.limit} in use`,
+              ]),
+        ].join(" · ");
+      };
+      const withPoolStatus = (
+        session: OrchestrationV2ProviderSession,
+      ): OrchestrationV2ProviderSession => {
+        shownStatus = poolStatus();
+        const others = (session.extensionStatuses ?? []).filter(({ key }) => key !== POOL_STATUS);
+        return {
+          ...session,
+          extensionStatuses:
+            shownStatus === "" ? others : [...others, { key: POOL_STATUS, text: shownStatus }],
+        };
+      };
+      const publishStatus = Effect.gen(function* () {
+        if (providerSession === undefined || poolStatus() === shownStatus) return;
+        providerSession = { ...withPoolStatus(providerSession), updatedAt: yield* DateTime.now };
+        emit({ type: "provider_session.updated", driver, providerSession });
+      });
+
+      /** A row of the pool's own in the thread, under the running turn or the last one. */
+      const notice = Effect.fnUntraced(function* (level: "warning" | "error", message: string) {
+        if (turn === undefined) return;
+        const { threadId, runId, rootNodeId: nodeId, providerThread } = turn.input;
+        const now = yield* DateTime.now;
+        const id = yield* random.uuidV4().pipe(Effect.orDie);
+        emit({
+          type: "turn_item.updated",
+          driver,
+          ...(turn.active ? {} : { sessionScoped: true }),
+          turnItem: {
+            type: "system_notice",
+            id: TurnItemId.make(`turn-item:pool-notice:${id}`),
+            threadId,
+            runId,
+            nodeId,
+            providerThreadId: providerThread.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: turn.ordinal,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            level,
+            message,
+          },
+        });
+      });
+
+      const onTaskState = Effect.fnUntraced(function* ({ waiting, ending }: TaskState) {
+        // One that crossed a Stop on the way speaks of a turn that is over.
+        if (turn?.active !== true) return;
+        turn.waiting = waiting;
+        if (turn.ending !== ending) {
+          turn.ending = ending;
+          yield* notice(
+            "warning",
+            ending
+              ? `${peer} will stop sharing ${agentName} when this task finishes.`
+              : `${peer} is still sharing ${agentName}.`,
+          );
+        }
+        yield* publishStatus;
       });
 
       // ── Commands, conflicts and MCP servers ────────────────────────
@@ -319,10 +446,10 @@ const make = Effect.gen(function* () {
         const event = yield* decodeProviderEvent(fromHost(wire));
         switch (event.type) {
           case "provider_session.updated":
-            providerSession = {
+            providerSession = withPoolStatus({
               ...event.providerSession,
               capabilities: pooledCapabilities(event.providerSession.capabilities),
-            };
+            });
             return emit({ ...event, providerSession });
           case "provider_turn.updated":
             if (turn !== undefined && event.providerTurn.runAttemptId === turn.input.attemptId) {
@@ -342,6 +469,7 @@ const make = Effect.gen(function* () {
             turn.active = false;
             turn.completed = event.status === "completed";
             commands.turnEnded();
+            yield* publishStatus;
             return yield* conflicts.turnEnded(turn.completed);
           }
           default:
@@ -373,8 +501,9 @@ const make = Effect.gen(function* () {
                   : upstreams.send(message.server, message.client, message.message),
               );
             case "attachment":
-            case "task_state":
               return Effect.void;
+            case "task_state":
+              return onTaskState(message);
             default:
               return Deferred.await(project).pipe(
                 Effect.flatMap((side) => side.receive(message)),
@@ -599,38 +728,6 @@ const make = Effect.gen(function* () {
         capabilities: pooledCapabilities(opened.providerSession.capabilities),
       };
 
-      /** A row of the pool's own in the thread, under the running turn or the last one. */
-      const notice = Effect.fnUntraced(function* (level: "warning" | "error", message: string) {
-        if (turn === undefined) return;
-        const { threadId, runId, rootNodeId: nodeId, providerThread } = turn.input;
-        const now = yield* DateTime.now;
-        const id = yield* random.uuidV4().pipe(Effect.orDie);
-        emit({
-          type: "turn_item.updated",
-          driver,
-          ...(turn.active ? {} : { sessionScoped: true }),
-          turnItem: {
-            type: "system_notice",
-            id: TurnItemId.make(`turn-item:pool-notice:${id}`),
-            threadId,
-            runId,
-            nodeId,
-            providerThreadId: providerThread.id,
-            providerTurnId: null,
-            nativeItemRef: null,
-            parentItemId: null,
-            ordinal: turn.ordinal,
-            status: "completed",
-            title: null,
-            startedAt: now,
-            completedAt: now,
-            updatedAt: now,
-            level,
-            message,
-          },
-        });
-      });
-
       /** Names the files the agent doesn't get, each once per thread. */
       const reportLeftOut = Effect.fnUntraced(function* (side: ProjectSync.ProjectSide) {
         const reported = reportedLeftOut.get(threadId) ?? new Set<string>();
@@ -656,7 +753,9 @@ const make = Effect.gen(function* () {
       /** Ends the events, which makes the orchestrator end the run and close the session. */
       const lose = Effect.fnUntraced(function* (error: PoolSessionEndedError) {
         if (closing) return;
+        over = true;
         if (turn?.active === true || providerSession === undefined) {
+          yield* publishStatus;
           return void Queue.failCauseUnsafe(
             events,
             Cause.fail(
@@ -682,20 +781,9 @@ const make = Effect.gen(function* () {
       yield* session.connected.pipe(
         Stream.changes,
         Stream.runForEach((now) =>
-          Effect.gen(function* () {
-            const changed = connected !== now;
+          Effect.suspend(() => {
             connected = now;
-            if (!changed || providerSession === undefined) return;
-            const { extensionStatuses = [] } = providerSession;
-            const others = extensionStatuses.filter(({ key }) => key !== OFFLINE_STATUS);
-            providerSession = {
-              ...providerSession,
-              extensionStatuses: now
-                ? others
-                : [...others, { key: OFFLINE_STATUS, text: `${peer} is offline. Waiting for it.` }],
-              updatedAt: yield* DateTime.now,
-            };
-            emit({ type: "provider_session.updated", driver, providerSession });
+            return publishStatus;
           }),
         ),
         Effect.forkScoped,
@@ -722,6 +810,8 @@ const make = Effect.gen(function* () {
             providerTurnId: undefined,
             ordinal: 0,
             refusal: undefined,
+            waiting: null,
+            ending: false,
           };
           turn = started;
           offers.set(runId, start);
@@ -759,7 +849,13 @@ const make = Effect.gen(function* () {
               ),
             ),
             Effect.mapError((error) => started.refusal ?? error),
-            Effect.onError(() => Effect.sync(() => (started.active = false))),
+            // Stop, while it waits for a place, interrupts the call, which tells the host.
+            Effect.onError(() =>
+              Effect.suspend(() => {
+                started.active = false;
+                return publishStatus;
+              }),
+            ),
             Effect.ensuring(Effect.sync(() => offers.delete(runId))),
           );
         });

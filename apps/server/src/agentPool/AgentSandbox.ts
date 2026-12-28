@@ -22,6 +22,7 @@ import * as ServerConfig from "../config.ts";
 import { isLauncherExecutable } from "../provider/localBinaryProbe.ts";
 import { buildLinuxSandboxArgs } from "./AgentSandboxLinux.ts";
 import { buildMacSandboxProfile } from "./AgentSandboxMac.ts";
+import { grokPreload, grokRuntime } from "./agents/grokRuntime.ts";
 import type { PoolPrivateFolders } from "./poolPaths.ts";
 
 /** No turn may run after this error: some agents have no protection but the sandbox. */
@@ -133,9 +134,11 @@ export interface ConfinedProjectAgent extends ConfinedAgent {
 
 type ConfinedProject = Omit<Parameters<AgentSandbox["Service"]["confine"]>[0], "installation">;
 
-/** Where the output of `claude setup-token` is kept. The other agents keep their login on disk. */
-export const claudeTokenSecret = (instanceId: ProviderInstanceId) =>
-  `agent-pool-claude-token-${instanceId}`;
+/** Where a sign-in that is one string is kept. The other agents keep their login on disk. */
+export const poolTokenSecret = (driver: ProviderDriverKind, instanceId: ProviderInstanceId) =>
+  driver === "claudeAgent"
+    ? `agent-pool-claude-token-${instanceId}`
+    : `agent-pool-${driver}-token-${instanceId}`;
 
 /**
  * The limits hold for every process the agent starts, on resume and in subagents too. On WSL they
@@ -164,7 +167,7 @@ export class AgentSandbox extends Context.Service<
     /**
      * Runs the agent's own login or logout command, with no project in reach. The result is saved
      * when the scope closes. Claude's `setup-token` only prints its token: the caller stores it
-     * under `claudeTokenSecret`.
+     * under `poolTokenSecret`.
      */
     readonly login: (
       installation: AgentInstallation,
@@ -196,6 +199,8 @@ interface AgentProfile {
   readonly settings: Readonly<Record<string, string>>;
   /** AGY won't open a session unless it can listen on a localhost port. */
   readonly listens: boolean;
+  /** The login is one string in the secret store, not a file. */
+  readonly token?: boolean;
 }
 
 const profiles: Partial<Record<string, AgentProfile>> = {
@@ -208,6 +213,18 @@ const profiles: Partial<Record<string, AgentProfile>> = {
     login: { files: [] },
     settings: { "settings.json": '{"disableAllHooks":true,"autoMemoryEnabled":false}\n' },
     listens: false,
+    token: true,
+  },
+  // Grok Build. Its program is this server's own Node, see `grokRuntime`.
+  cursor: {
+    testedVersions: ["1.7.0"],
+    helpers: [],
+    state: ".cursor",
+    sessions: ["projects"],
+    login: { files: [] },
+    settings: { "t3-pool-preload.cjs": grokPreload },
+    listens: false,
+    token: true,
   },
   codex: {
     testedVersions: ["0.180.0"],
@@ -271,8 +288,11 @@ const make = Effect.gen(function* () {
   const secrets = yield* ServerSecretStore.ServerSecretStore;
   const { stateDir } = yield* ServerConfig.ServerConfig;
   const platform = yield* HostProcess.Platform;
+  const arch = yield* HostProcess.Architecture;
   const executablePath = yield* HostProcess.ExecutablePath;
   const userHome = yield* HostProcess.HomeDirectory;
+  const standalone = yield* HostProcess.IsExecutable;
+  const electron = process.versions.electron !== undefined;
   const kernel = yield* HostProcess.KernelRelease;
   const agentsFolder = path.join(stateDir, "agent-pool", "agents");
 
@@ -392,10 +412,24 @@ const make = Effect.gen(function* () {
 
     const folder = yield* privateDirectory(path.join(agentsFolder, instanceId));
     const loginFolder = yield* privateDirectory(path.join(folder, "login"));
+    // Only Node from a plain install: the desktop app and the standalone server aren't supported.
+    let runtime: ReturnType<typeof grokRuntime> | undefined;
+    if (driver === "cursor") {
+      if (platform !== "darwin" || electron || standalone || executable !== executablePath) {
+        return yield* new AgentSandboxUnavailableError({
+          driver,
+          reason: "agent_not_supported",
+        });
+      }
+      runtime = yield* Effect.try({
+        try: () => grokRuntime(executable, platform, arch),
+        catch: (cause) => unavailable(driver, cause),
+      });
+    }
     const token =
-      driver === "claudeAgent"
+      profile.token === true
         ? yield* secrets
-            .get(claudeTokenSecret(instanceId))
+            .get(poolTokenSecret(driver, instanceId))
             .pipe(
               Effect.map(Option.map((bytes) => new TextDecoder().decode(bytes).trim())),
               Effect.map(Option.getOrElse(() => "")),
@@ -416,6 +450,7 @@ const make = Effect.gen(function* () {
       loginFolder,
       token,
       signedIn,
+      runtime,
     };
   });
 
@@ -519,6 +554,12 @@ const make = Effect.gen(function* () {
         // Codex otherwise checks certificates through the keychain service, which stays closed.
         ...(driver === "codex" && platform === "darwin"
           ? { SSL_CERT_FILE: "/private/etc/ssl/cert.pem" }
+          : {}),
+        ...(driver === "cursor"
+          ? {
+              NODE_OPTIONS: `--require ${JSON.stringify(path.join(state, "t3-pool-preload.cjs"))}`,
+              ...(purpose === "run" && token !== undefined ? { CURSOR_API_KEY: token } : {}),
+            }
           : {}),
         // Google can switch on AGY's tool for Python scripts at any time, and no setting refuses it.
         ...(driver === "antigravity" ? { ANTIGRAVITY_PYTHON: "/dev/null" } : {}),
@@ -651,7 +692,11 @@ const make = Effect.gen(function* () {
     ) {
       return yield* unavailable(driver);
     }
-    const readOnly = attachments === undefined ? [] : [attachments];
+    const { runtime } = installation;
+    const readOnly = [
+      ...(attachments === undefined ? [] : [attachments]),
+      ...(runtime?.readOnlyTrees ?? []),
+    ];
     let sessions: string | undefined;
     if (project !== undefined) {
       sessions = yield* privateDirectory(
@@ -690,8 +735,13 @@ const make = Effect.gen(function* () {
                     "/etc",
                     "/private/etc",
                     ...new Set([...trees, ...readOnly, ...programs].flatMap(ancestors)),
+                    // Grok Build refuses every file it can't check against these.
+                    ...(driver === "cursor"
+                      ? ["/tmp", "/private/etc/ssl", "/private/etc/ssl/certs"]
+                      : []),
                   ],
             preferences: driver === "codex",
+            libraries: runtime?.libraries ?? [],
             listens,
             loopbackPort: project?.loopbackPort,
           }),
@@ -793,7 +843,15 @@ const make = Effect.gen(function* () {
       return yield* unavailable(driver);
     }
 
-    const started = yield* runProbe(wrap(versionHome, ["--version"]));
+    const started = yield* runProbe(
+      wrap(
+        versionHome,
+        // Node's own version says nothing about the agent, and the SDK's also shows it can be read.
+        runtime === undefined
+          ? ["--version"]
+          : ["--print", "require(process.argv[1]).version", runtime.version],
+      ),
+    );
     const version = /(?:^|\s)(\d+\.\d+\.\d+[^\s]*)(?=\s|$)/.exec(started.output)?.[1];
     if (!started.success || version === undefined) {
       return yield* new AgentSandboxUnavailableError({

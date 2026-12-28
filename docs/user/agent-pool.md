@@ -7,7 +7,7 @@ Put your own computers in a pool, and a thread on one can use a coding agent sig
 - Two or more computers running macOS or Linux (WSL counts as Linux), each running an up-to-date T3 Code.
 - Machines that can reach each other over your local network, Tailscale, or [T3 Connect](./remote-access.md).
 - A project that is a Git repository.
-- The agent installed on the machine that shares it. **Claude Code**, **Codex**, and **Grok Build** can be shared. Grok Build only from a Mac whose server runs on Node.js, such as one started with `npx t3@latest`, not from the desktop app or the installed `t3` program.
+- The agent installed on the machine that shares it. **Claude Code**, **Codex**, and **Grok Build** can be shared. Grok Build only from a Mac, with the T3 Code desktop app or a server started with Node.js, such as `npx t3@latest`. The installed `t3` program can't share it.
 
 ## Set up a pool
 

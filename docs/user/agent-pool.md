@@ -27,8 +27,8 @@ On the machine that has the account you want to use, find **Shared from this mac
 
 1. Open the agent and sign in under **Pool sign-in**. This is a second sign-in, kept apart from your own, so work for other machines can't touch it.
 2. Tick the agent, or only the models you want to share.
-3. To cap how many tasks other machines run on it at once, set **Pool tasks at a time**. More tasks wait their turn. Your own don't count.
-4. Choose **Save changes**.
+3. To cap how many tasks other machines run on it at once, set **Pool tasks at a time**.
+4. Choose **Save changes**. Ticks and limits don't apply until you do.
 
 If an agent shows a setup step instead, such as installing Bubblewrap on Linux, follow it first. T3 Code doesn't run a shared agent it can't isolate.
 
@@ -38,11 +38,17 @@ For Antigravity, sign in with your Google account. If the last page doesn't load
 
 For Grok Build, sign in with your browser or paste an API key.
 
+## Tasks and limits
+
+Each turn another machine runs on your agent is a task, and its subagents are part of it. Open the agent under **Shared from this machine** to see each task and who it's for, and choose **Stop** to end one. You don't see the other machine's project or messages.
+
+When an agent is at its limit, new tasks wait and start by themselves in the order they arrived. The waiting thread says so, for example **Waiting for Codex on mac-mini, 2 of 2 in use**, and its stop button cancels the wait. Your own tasks don't count, and lowering the limit stops nothing.
+
 ## Use a shared agent
 
 On the other machine, open a thread in your project and pick a model in the model picker. A shared agent is named after its machine, such as **Claude · mac-mini**. Its usage counts against the account on that machine.
 
-The machine's name also stays on the model button under the message box and on the agent's models. If the machine stops sharing what you picked, T3 Code keeps it picked, says why, and waits for you to choose another. It never switches for you. While a task runs, you see what it runs on and what your next message will use.
+The machine's name also stays on the model button under the message box and on the agent's models. If what you picked stops being available, because the machine stopped sharing it, turned the pool off, or left, T3 Code tells you, keeps it picked and says why. It never switches for you: choose another to send your next message. If you pick something else while a task runs, you see both what it runs on and what your next message will use.
 
 The first time a project uses a machine, T3 Code asks which files Git ignores should go along. Choose **Choose files**, review the ticks, and save.
 
@@ -53,7 +59,9 @@ To change your answer, use **Files Git ignores** on the Agent pool page. Ignored
 
 ## Look at one side at a time
 
-While you're in a pool, the top of the sidebar on web and desktop has **Both**, **Local**, and **Pool**. **Local** lists the threads that use a machine's own agents, **Pool** the threads that use another machine's agents, and the model picker and new threads follow the same choice. Projects show in all three. The command palette has the same three choices.
+While the pool is on, the top of the sidebar on web and desktop has **Both**, **Local**, and **Pool**. The command palette has the same choices. **Local** shows the threads that use a machine's own agents, **Pool** the threads that use another machine's. Archived threads, the model picker and new threads follow the choice, and each device remembers its own. Projects show in all three.
+
+A thread belongs to the agent it uses now, so switching its agent can move it to the other side. In **Pool**, you may need to pick a model before you can start a thread.
 
 This only changes what you see. It doesn't stop anything, or stop a project from being copied to another machine.
 
@@ -75,17 +83,17 @@ MCP servers run on your project's machine. Secret values aren't shared: each mac
 
 If the connection is lost, the thread waits up to 10 minutes for it to come back. The agent may finish the step it is on, but its commands wait. After 10 minutes the turn stops. Edits already synced stay in your project. When the machine is back online, choose **Continue** above the message box.
 
-## Stop sharing or leave
+## Stop sharing, turn off, or leave
 
 On the Agent pool page:
 
 - **Stop sharing:** untick the models and choose **Save changes**.
-- **Stop a task:** open the agent and choose **Stop** next to the task.
-- **Pause:** turn off **Use the agent pool**. The machine stays in the pool and keeps its sign-ins and ticks, so turning it on again needs no invite.
+- **Sign out of the pool:** open the agent and choose **Sign out**. Your own sign-in stays.
+- **Turn off:** turn off **Use the agent pool**. Nothing is shared, and threads here stop using other machines' agents. The other machines show this one as **Off**. It stays in the pool and keeps its sign-ins, ticks and limits, so turning it on again needs no invite.
 - **Remove a machine:** choose **Remove** next to it under **Machines**. It needs a new invite to return.
 - **Leave:** choose **Leave pool** at the bottom. This removes that machine's pool sign-ins and the project copies it holds.
 
-If a change would stop a task that another machine is running, T3 Code asks first. You can make the change when the task finishes, or stop the task now.
+If one of these would stop another machine's task, T3 Code asks whether to do it when the task finishes or stop the task now. While it waits, the other machine is warned and can't start new work on what you're taking away. Choose **Stop now** or **Cancel** to end the wait. Making a different change also replaces the waiting one. A stopped task's thread says why it stopped, and edits already made stay.
 
 ## Limits
 
@@ -93,6 +101,7 @@ If a change would stop a task that another machine is running, T3 Code asks firs
 - A shared Antigravity has no subagents, image generation, `/goal`, or `/schedule`.
 - A shared Grok Build asks before commands in Supervised, but not before edits.
 - You can't fork a thread that uses a shared agent.
+- Shared agents don't write thread titles, branch names or commit messages. For those, the project's machine needs an agent of its own.
 - Files that are over 2 GB, can't be read or can't be synced aren't sent to the agent. The thread names them.
 - A shared agent can't use folders outside the project.
 - A project with two names that differ only in capitals, such as `Readme` and `README`, can't use shared agents.

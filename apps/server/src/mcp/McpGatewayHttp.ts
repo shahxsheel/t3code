@@ -15,6 +15,7 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
+import * as PoolMembership from "../agentPool/PoolMembership.ts";
 import { parseBearerToken } from "../auth/EnvironmentAuth.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
@@ -93,7 +94,11 @@ const makeHandler = Effect.gen(function* () {
   const gateway = yield* McpGateway.McpGateway;
   const oauth = yield* McpClientOAuth.McpClientOAuth;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const membership = yield* Effect.serviceOption(PoolMembership.PoolMembership);
   const client = yield* HttpClient.HttpClient;
+  const poolServers = Option.isNone(membership)
+    ? Effect.succeed([] as const)
+    : membership.value.mcpServers.pipe(Effect.orElseSucceed(() => []));
 
   /**
    * Whether current settings still give the thread this server at the routed address. Routes are
@@ -105,6 +110,7 @@ const makeHandler = Effect.gen(function* () {
         yield* settings.getSettings,
         yield* projections.getThreadShell(threadId),
         upstream,
+        yield* poolServers,
       );
     },
     (effect) => effect.pipe(Effect.orElseSucceed(() => false)),
@@ -338,7 +344,14 @@ const layerPolicyWatch = Layer.effectDiscard(
   Effect.gen(function* () {
     const settings = yield* ServerSettings.ServerSettingsService;
     const gateway = yield* McpGateway.McpGateway;
+    const membership = yield* Effect.serviceOption(PoolMembership.PoolMembership);
     yield* settings.streamChanges.pipe(Stream.runForEach(gateway.policyChanged), Effect.forkScoped);
+    if (Option.isSome(membership)) {
+      yield* membership.value.statusChanges.pipe(
+        Stream.runForEach(() => settings.getSettings.pipe(Effect.flatMap(gateway.policyChanged))),
+        Effect.forkScoped,
+      );
+    }
   }),
 );
 

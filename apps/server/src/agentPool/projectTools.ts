@@ -1,4 +1,4 @@
-import { PoolRelativePath } from "@t3tools/contracts/agentPool";
+import { PoolRelativePath, type PoolSetupEntry } from "@t3tools/contracts/agentPool";
 import {
   MAX_POOL_COMMAND_CHARS,
   type PoolCommandError,
@@ -237,9 +237,59 @@ export const makeRunTools = Effect.fn("projectTools.makeRunTools")(function* (in
   return tools;
 });
 
+const SkillInput = Schema.Struct({
+  skill: Schema.String,
+  file: Schema.optionalKey(
+    Schema.String.annotate({ description: "A file of the skill. Defaults to its SKILL.md." }),
+  ),
+});
+
+/** Such an agent can't open the folder where the others find the pool's shared skills. */
+const makeSkillTools = (setup: ReadonlyArray<PoolSetupEntry>): ReadonlyArray<ProjectTool> => {
+  const skills = new Map(
+    setup.flatMap((entry) =>
+      entry.kind === "skill" && entry.files !== null ? [[entry.name, entry.files] as const] : [],
+    ),
+  );
+  if (skills.size === 0) return [];
+  const read = (skill: string, file: string) => {
+    const found = skills.get(skill)?.find(({ path }) => path === file);
+    return found === undefined ? undefined : new TextDecoder().decode(found.content);
+  };
+  const listed = [...skills.keys()].map((name) => {
+    const about = /^description:[ \t]*(.+)$/mu.exec(read(name, "SKILL.md") ?? "")?.[1]?.trim();
+    return about === undefined ? `- ${name}` : `- ${name}: ${about.slice(0, 500)}`;
+  });
+  return [
+    defineTool(
+      "read_skill",
+      `Reads one of the user's shared skills. Read a skill before you do work it covers.\n${listed.join("\n")}`,
+      SkillInput,
+      ({ skill, file }) => {
+        const text = read(skill, file ?? "SKILL.md");
+        return text === undefined
+          ? Effect.fail(new ProjectToolError({ detail: "There is no such skill or file." }))
+          : Effect.succeed(text);
+      },
+    ),
+  ];
+};
+
 /** For an agent whose own file tools are part of the shell it doesn't get. */
-export const makeFileTools = Effect.fn("projectTools.makeFileTools")(function* (copyRoot: string) {
+export const makeFileTools = Effect.fn("projectTools.makeFileTools")(function* (
+  copyRoot: string,
+  setup: ReadonlyArray<PoolSetupEntry>,
+) {
   const files = yield* CopyFileTools;
+  /** Agents name files by the copy's full path too, as they find them in their instructions. */
+  const withoutRoot = (given: unknown) => {
+    if (typeof given !== "object" || given === null || !("path" in given)) return given;
+    const { path, ...rest } = given;
+    if (path === copyRoot || path === "." || path === "") return rest;
+    return typeof path === "string" && path.startsWith(`${copyRoot}/`)
+      ? { ...rest, path: path.slice(copyRoot.length + 1) }
+      : given;
+  };
   const tools: ReadonlyArray<ProjectTool> = [
     defineTool(
       "read_file",
@@ -289,7 +339,10 @@ export const makeFileTools = Effect.fn("projectTools.makeFileTools")(function* (
           ),
     ),
   ];
-  return tools;
+  return [
+    ...tools.map((tool) => ({ ...tool, call: (given: unknown) => tool.call(withoutRoot(given)) })),
+    ...makeSkillTools(setup),
+  ];
 });
 
 /** Added to the agent's instructions. The shared setup's own come after it. */

@@ -186,7 +186,7 @@ export const agent: PoolAgent = {
       onSome: ({ binaryPath }) => binaryPath || "claude",
     }),
   signIn,
-  isSignedOut: (message) => message.startsWith("Claude could not authenticate."),
+  isSignedOut: ({ message }) => message.startsWith("Claude could not authenticate."),
   readsFiles: true,
   start: (input) =>
     Effect.promise(() => import("./ClaudePoolAdapter.ts")).pipe(

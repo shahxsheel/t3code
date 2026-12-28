@@ -57,11 +57,19 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
   const secret = `Bearer ${Hex.encode(yield* random.randomBytes(32).pipe(Effect.orDie))}`;
   const runFork = yield* FiberSet.makeRuntime<never>();
   const tools = new Map(input.tools.map((tool) => [tool.name, tool]));
-  const calls = new Map<unknown, Fiber.Fiber<void>>();
+  const calls = new Map<string, Fiber.Fiber<void>>();
+  /** By the ID a request got here: every client of an agent counts its own from zero. */
   const forwarded = new Map<
     string,
-    { readonly answers: Map<unknown, Answer>; notices: Answer | undefined }
+    {
+      readonly answers: Map<unknown, { readonly id: Schema.Json; readonly answer: Answer }>;
+      /** A client's own ID for a request to the one it got here. */
+      readonly ids: Map<string, number>;
+      notices: Answer | undefined;
+    }
   >();
+  let requests = 0;
+  const callKey = (client: string, id: unknown) => `${client}/${encodeJson(id)}`;
 
   const expected = Buffer.from(secret);
   const isAllowed = (header: string | undefined) => {
@@ -85,7 +93,7 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
     };
   };
 
-  const callTool = (message: JsonRpc, answer: Answer) => {
+  const callTool = (key: string, message: JsonRpc, answer: Answer) => {
     const params = isMessage(message.params) ? message.params : {};
     const tool = typeof params.name === "string" ? tools.get(params.name) : undefined;
     const reply = (text: string, isError: boolean) =>
@@ -116,15 +124,15 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
         ),
       ),
     );
-    calls.set(message.id, fiber);
-    fiber.addObserver(() => calls.delete(message.id));
+    calls.set(key, fiber);
+    fiber.addObserver(() => calls.delete(key));
     return fiber;
   };
 
-  const own = (message: JsonRpc, response: NodeHttp.ServerResponse) => {
+  const own = (client: string, message: JsonRpc, response: NodeHttp.ServerResponse) => {
     if (message.id === undefined || typeof message.method !== "string") {
       if (message.method === "notifications/cancelled" && isMessage(message.params)) {
-        calls.get(message.params.requestId)?.interruptUnsafe();
+        calls.get(callKey(client, message.params.requestId))?.interruptUnsafe();
       }
       return response.writeHead(202).end();
     }
@@ -152,7 +160,7 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
           })),
         });
       case "tools/call": {
-        const fiber = callTool(message, answer);
+        const fiber = callTool(callKey(client, message.id), message, answer);
         // The client went away without cancelling: nobody is left to read the answer.
         response.once("close", () => {
           if (!response.writableEnded) fiber?.interruptUnsafe();
@@ -168,21 +176,48 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
     }
   };
 
-  const relay = (name: string, message: JsonRpc, response: NodeHttp.ServerResponse) => {
+  const relay = (
+    client: string,
+    name: string,
+    message: JsonRpc,
+    response: NodeHttp.ServerResponse,
+  ) => {
     const server = forwarded.get(name);
     if (server === undefined) return response.writeHead(404).end();
+    let sent = message;
     if (message.id !== undefined && typeof message.method === "string") {
-      const { id } = message;
+      const key = callKey(client, message.id);
+      const id = (requests += 1);
       const answer = openStream(response);
-      server.answers.set(id, answer);
+      server.answers.set(id, { id: message.id, answer });
+      server.ids.set(key, id);
+      sent = { ...message, id };
       response.once("close", () => {
-        if (server.answers.get(id) === answer) server.answers.delete(id);
+        server.answers.delete(id);
+        if (server.ids.get(key) === id) server.ids.delete(key);
       });
-    } else response.writeHead(202).end();
-    runFork(input.forward(name, message).pipe(Effect.ignore));
+    } else {
+      response.writeHead(202).end();
+      if (message.method === "notifications/cancelled" && isMessage(message.params)) {
+        const requestId = server.ids.get(callKey(client, message.params.requestId));
+        if (requestId === undefined) return;
+        sent = { ...message, params: { ...message.params, requestId } };
+      }
+    }
+    runFork(input.forward(name, sent).pipe(Effect.ignore));
   };
 
-  const listener = NodeHttp.createServer((request, response) => {
+  /** The agent sends these, and what Node's own callbacks throw would stop the whole server. */
+  const guarded = (response: NodeHttp.ServerResponse, handle: () => void) => {
+    try {
+      handle();
+    } catch {
+      if (response.headersSent) response.destroy();
+      else response.writeHead(400).end();
+    }
+  };
+
+  const receive = (request: NodeHttp.IncomingMessage, response: NodeHttp.ServerResponse) => {
     const name = /^\/mcp\/([^/?]+)$/u.exec(request.url ?? "")?.[1];
     if (name === undefined || !isAllowed(request.headers.authorization)) {
       return void response.writeHead(name === undefined ? 404 : 401).end();
@@ -204,13 +239,28 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
       if (size > MAX_BODY_BYTES) request.destroy();
       else chunks.push(chunk);
     });
-    request.on("end", () => {
-      const message = decodeJson(Buffer.concat(chunks).toString("utf8"));
-      if (Exit.isFailure(message) || !isMessage(message.value)) {
-        response.writeHead(400).end();
-      } else if (server === PROJECT_SERVER) own(message.value, response);
-      else relay(server, message.value, response);
-    });
+    request.on("end", () =>
+      guarded(response, () => {
+        const message = decodeJson(Buffer.concat(chunks).toString("utf8"));
+        if (Exit.isFailure(message) || !isMessage(message.value)) {
+          response.writeHead(400).end();
+          return;
+        }
+        // An agent, and each of its subagents, can be a client of its own.
+        const session = request.headers["mcp-session-id"];
+        const client = typeof session === "string" ? session : NodeCrypto.randomUUID();
+        if (message.value.method === "initialize") response.setHeader("mcp-session-id", client);
+        if (server === PROJECT_SERVER) own(client, message.value, response);
+        else relay(client, server, message.value, response);
+      }),
+    );
+  };
+
+  const listener = NodeHttp.createServer((request, response) => {
+    // A connection that breaks, or an answer after the end of one.
+    request.on("error", () => {});
+    response.on("error", () => {});
+    guarded(response, () => receive(request, response));
   });
   // A call may wait for a person or a long command, and the listener is only reachable from here.
   listener.requestTimeout = 0;
@@ -251,7 +301,9 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
       names
         .filter((name) => name !== PROJECT_SERVER)
         .map((name) => {
-          if (!forwarded.has(name)) forwarded.set(name, { answers: new Map(), notices: undefined });
+          if (!forwarded.has(name)) {
+            forwarded.set(name, { answers: new Map(), ids: new Map(), notices: undefined });
+          }
           return describe(name);
         }),
     /** What a server on the project's machine said. Never waits. */
@@ -259,10 +311,12 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
       const server = forwarded.get(name);
       if (server === undefined) return;
       if (typeof message.method !== "string") {
-        server.answers.get(message.id)?.end(message);
+        const asked = server.answers.get(message.id);
+        server.answers.delete(message.id);
+        asked?.answer.end({ ...message, id: asked.id });
         return;
       }
-      const open = server.notices ?? [...server.answers.values()].at(-1);
+      const open = server.notices ?? [...server.answers.values()].at(-1)?.answer;
       open?.write(message);
     },
   };

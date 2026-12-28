@@ -44,7 +44,7 @@ import {
   OrchestrationV2StopWorkflowError,
   OrchestrationV2ForceStopThreadError,
 } from "@t3tools/contracts/orchestrationV2";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { isPooledInstanceId, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { resolveProjectProviderInstanceEnabled } from "@t3tools/contracts/settings";
 import type {
   ActiveThreadListEntry,
@@ -436,9 +436,14 @@ export class ThreadManagementProviderInstanceDisabledError extends Schema.Tagged
   {
     projectId: ProjectId,
     instanceId: ProviderInstanceId,
+    /** An agent of another machine that is gone from the pool. */
+    unshared: Schema.optionalKey(Schema.Boolean),
   },
 ) {
   override get message(): string {
+    if (this.unshared) {
+      return "The machine this agent runs on no longer shares it. Turn it on again in the agent pool settings of that machine, or pick another agent.";
+    }
     return `Provider instance "${this.instanceId}" is disabled for project ${this.projectId}.`;
   }
 }
@@ -813,6 +818,10 @@ const make = Effect.gen(function* () {
                     : new ThreadManagementProviderInstanceDisabledError({
                         projectId: input.projectId,
                         instanceId: input.instanceId,
+                        ...(isPooledInstanceId(input.instanceId) &&
+                        current.providerInstances[input.instanceId] === undefined
+                          ? { unshared: true }
+                          : {}),
                       }),
                 ),
               ),

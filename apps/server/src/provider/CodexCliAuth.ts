@@ -42,7 +42,9 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
     readonly launchArgs?: string | undefined;
     readonly environment?: NodeJS.ProcessEnv | undefined;
   };
-  /** Runs after Codex confirms a sign-in or sign-out, to refresh the provider snapshot. */
+  /** Leaves out the browser sign-in, which needs a fixed port here, and API keys. */
+  readonly deviceCodeOnly?: boolean;
+  /** Runs after Codex confirms a sign-in or sign-out and has stopped. */
   readonly onChanged: Effect.Effect<void>;
 }) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
@@ -91,7 +93,6 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
       );
     if (!read.account)
       return yield* failure("verify", "Codex did not report a signed-in account. Start again.");
-    yield* options.onChanged;
   });
 
   const signInWithChatGpt = Effect.fnUntraced(function* (
@@ -107,7 +108,9 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
     const started = yield* client
       .request(
         "account/login/start",
-        context.callbackMode === "server" ? { type: "chatgpt" } : { type: "chatgptDeviceCode" },
+        context.callbackMode === "server" && options.deviceCodeOnly !== true
+          ? { type: "chatgpt" }
+          : { type: "chatgptDeviceCode" },
       )
       .pipe(
         Effect.mapError((cause) =>
@@ -184,14 +187,19 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
     yield* confirm(client, context);
   });
 
-  const authenticate = Effect.fn("CodexCliAuth.authenticate")(function* (
-    methodId: string,
-    context: ProviderAuthFlow.ProviderAuthFlowContext,
-  ) {
-    const client = yield* openClient("start");
-    if (methodId === "apiKey") return yield* signInWithApiKey(client, context);
-    return yield* signInWithChatGpt(client, context);
-  });
+  const methods = options.deviceCodeOnly ? METHODS.filter(({ id }) => id === "chatgpt") : METHODS;
+  const authenticate = Effect.fn("CodexCliAuth.authenticate")(
+    function* (methodId: string, context: ProviderAuthFlow.ProviderAuthFlowContext) {
+      if (!methods.some(({ id }) => id === methodId)) {
+        return yield* failure("start", "Codex can't sign in that way here.");
+      }
+      const client = yield* openClient("start");
+      if (methodId === "apiKey") return yield* signInWithApiKey(client, context);
+      return yield* signInWithChatGpt(client, context);
+    },
+    Effect.scoped,
+    Effect.tap(options.onChanged),
+  );
 
   const logout = Effect.scoped(
     Effect.gen(function* () {
@@ -216,7 +224,7 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
   return yield* ProviderAuthFlow.make({
     instanceId: options.instanceId,
     credentialBinding: { owner: "provider", key: options.credentialKey },
-    methods: Effect.succeed(METHODS),
+    methods: Effect.succeed(methods),
     defaultMethodId: "chatgpt",
     authenticate,
     logout,

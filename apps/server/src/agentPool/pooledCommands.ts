@@ -18,7 +18,7 @@ import * as Exit from "effect/Exit";
 import * as Predicate from "effect/Predicate";
 import * as Stream from "effect/Stream";
 
-import { PROJECT_SERVER, RUN_TOOL } from "./projectTools.ts";
+import { PROJECT_SERVER, RUN_TOOL, tailOf } from "./projectTools.ts";
 
 /** What a row keeps of a command's output. */
 const MAX_ROW_OUTPUT_CHARS = 64 * 1024;
@@ -184,7 +184,7 @@ export const makePooledCommands = Effect.fn("pooledCommands.make")(function* (in
   };
 
   const append = (call: Call, text: string) => {
-    call.output = (call.output + text).slice(-MAX_ROW_OUTPUT_CHARS);
+    call.output = tailOf(call.output + text, MAX_ROW_OUTPUT_CHARS);
     const row = [...rows.values()].find((candidate) => candidate.call === call);
     if (row === undefined) return;
     emit({

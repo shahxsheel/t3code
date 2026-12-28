@@ -31,6 +31,10 @@ type ApprovalItem = Extract<OrchestrationV2TurnItem, { readonly type: "approval_
 
 interface Call {
   readonly command: string;
+  readonly cwd: string | null;
+  readonly id: string | undefined;
+  readonly runId: string | undefined;
+  readonly halt: Deferred.Deferred<void>;
   readonly row: Deferred.Deferred<Row>;
   output: string;
   end?: Pick<CommandItem, "status" | "exitCode" | "completedAt">;
@@ -51,6 +55,35 @@ const commandOf = ({ input }: ToolItem) =>
     ? input.command
     : undefined;
 
+const folderOf = (cwd: unknown, projectRoot: string): string | null => {
+  if (typeof cwd !== "string") return null;
+  const root = projectRoot.replace(/\/+$/u, "");
+  const relative =
+    cwd === root ? "" : cwd.startsWith(`${root}/`) ? cwd.slice(root.length + 1) : cwd;
+  const parts = relative.split("/").filter((part) => part !== "" && part !== ".");
+  return parts.length === 0 ? null : parts.join("/");
+};
+
+const idOf = (value: unknown): string | undefined =>
+  typeof value === "string" && value !== "" ? value : undefined;
+
+const idOfRow = (item: ToolItem) => idOf(item.nativeItemRef?.nativeId);
+
+const shown = (command: string, cwd: string | null) =>
+  cwd === null ? command : `${cwd} $ ${command}`;
+
+const matches = (row: Row, call: Call, projectRoot: string) => {
+  const folder = folderOf(
+    Predicate.isObject(row.item.input) && "cwd" in row.item.input ? row.item.input.cwd : undefined,
+    projectRoot,
+  );
+  if (commandOf(row.item) !== call.command || folder !== call.cwd) return false;
+  const rowId = idOfRow(row.item);
+  return rowId === undefined || call.id === undefined || rowId === call.id;
+};
+
+const approvalKey = (command: string, cwd: string | null) => `${command}\0${cwd ?? ""}`;
+
 /** The text of a tool result, in any of the shapes agents report one. */
 const textOf = (output: unknown): string => {
   if (typeof output === "string") return output;
@@ -70,6 +103,9 @@ export const makePooledCommands = Effect.fn("pooledCommands.make")(function* (in
   readonly emit: (event: ProviderAdapterEvent) => void;
   /** Whether the turn a row belongs to still runs. A later update has to be stored without one. */
   readonly isActive: (item: OrchestrationV2TurnItem) => boolean;
+  readonly turnActive: () => boolean;
+  readonly currentRun: () => string | undefined;
+  readonly projectRoot: string;
   readonly asksFirst: () => boolean;
   /** The user answered a command with "cancel", which stops the turn too. */
   readonly stopTurn: Effect.Effect<void>;
@@ -87,7 +123,10 @@ export const makePooledCommands = Effect.fn("pooledCommands.make")(function* (in
   const unmatchedRows = new Set<Row>();
   const unmatchedCalls = new Set<Call>();
   const approved = new Set<string>();
-  const pending = new Map<RuntimeRequestId, Deferred.Deferred<ProviderApprovalDecision>>();
+  const pending = new Map<
+    RuntimeRequestId,
+    { readonly answer: Deferred.Deferred<ProviderApprovalDecision>; readonly call: Call }
+  >();
 
   const render = ({ item, call }: Row): CommandItem => {
     const {
@@ -104,7 +143,17 @@ export const makePooledCommands = Effect.fn("pooledCommands.make")(function* (in
       toolSource: _source,
       ...base
     } = item;
-    const command = { ...base, type: "command_execution" as const, input: commandOf(item) ?? "" };
+    const command = {
+      ...base,
+      type: "command_execution" as const,
+      input: shown(
+        commandOf(item) ?? "",
+        folderOf(
+          Predicate.isObject(item.input) && "cwd" in item.input ? item.input.cwd : undefined,
+          input.projectRoot,
+        ),
+      ),
+    };
     if (call === undefined) {
       const text = textOf(output);
       return text === "" ? command : { ...command, output: text };
@@ -175,7 +224,12 @@ export const makePooledCommands = Effect.fn("pooledCommands.make")(function* (in
   });
 
   /** The card in the thread, and its answer. Closed again if the agent gives up first. */
-  const ask = Effect.fnUntraced(function* (row: Row, command: string) {
+  const ask = Effect.fnUntraced(function* (
+    row: Row,
+    call: Call,
+    command: string,
+    cwd: string | null,
+  ) {
     const { item } = row;
     const createdAt = yield* DateTime.now;
     const nativeId = yield* random.uuidV4().pipe(Effect.orDie);
@@ -230,7 +284,7 @@ export const makePooledCommands = Effect.fn("pooledCommands.make")(function* (in
       type: "approval_request",
       requestId: id,
       requestKind: "command",
-      prompt: command,
+      prompt: shown(command, cwd),
     };
     const show = (
       status: "waiting" | "completed" | "cancelled",
@@ -260,7 +314,7 @@ export const makePooledCommands = Effect.fn("pooledCommands.make")(function* (in
       });
     };
     const answer = yield* Deferred.make<ProviderApprovalDecision>();
-    pending.set(id, answer);
+    pending.set(id, { answer, call });
     show("waiting", createdAt);
     return yield* Deferred.await(answer).pipe(
       Effect.onExit((exit) =>
@@ -274,12 +328,18 @@ export const makePooledCommands = Effect.fn("pooledCommands.make")(function* (in
   });
 
   const approve = Effect.fnUntraced(function* (call: Call) {
-    if (!input.asksFirst() || approved.has(call.command)) return true;
+    if (!input.turnActive()) return false;
+    if (!input.asksFirst() || approved.has(approvalKey(call.command, call.cwd))) {
+      return input.turnActive();
+    }
     const row = yield* Deferred.await(call.row).pipe(Effect.timeoutOption(ROW_TIMEOUT));
     // Without its row there is no place in the thread to ask.
     if (row._tag === "None") return false;
-    const decision = yield* ask(row.value, call.command);
-    if (decision === "acceptForSession" || decision === "acceptAlways") approved.add(call.command);
+    const decision = yield* ask(row.value, call, call.command, call.cwd);
+    if (!input.turnActive()) return false;
+    if (decision === "acceptForSession" || decision === "acceptAlways") {
+      approved.add(approvalKey(call.command, call.cwd));
+    }
     if (decision === "cancel") yield* input.stopTurn;
     return decision !== "decline" && decision !== "cancel";
   });
@@ -297,23 +357,42 @@ export const makePooledCommands = Effect.fn("pooledCommands.make")(function* (in
       }
       row.item = turnItem;
       if (row.call === undefined) {
-        const command = commandOf(turnItem);
-        const call = [...unmatchedCalls].find((candidate) => candidate.command === command);
+        const call = [...unmatchedCalls].find((candidate) =>
+          matches(row, candidate, input.projectRoot),
+        );
         if (call !== undefined) match(row, call);
       }
       return { ...event, turnItem: render(row) };
     },
-    run: (request: { readonly command: string; readonly cwd: string | null }) =>
+    run: (request: {
+      readonly command: string;
+      readonly cwd: string | null;
+      readonly id?: string;
+    }) =>
       Stream.unwrap(
         Effect.gen(function* () {
+          if (!input.turnActive()) {
+            return Stream.fail(new PoolCommandError({ reason: "no_turn" }));
+          }
           const { command } = request;
-          const call: Call = { command, row: yield* Deferred.make<Row>(), output: "" };
+          const call: Call = {
+            command,
+            cwd: folderOf(request.cwd, input.projectRoot),
+            id: request.id,
+            runId: input.currentRun(),
+            halt: yield* Deferred.make<void>(),
+            row: yield* Deferred.make<Row>(),
+            output: "",
+          };
           calls.add(call);
-          const row = [...unmatchedRows].find((candidate) => commandOf(candidate.item) === command);
+          const row = [...unmatchedRows].find((candidate) =>
+            matches(candidate, call, input.projectRoot),
+          );
           if (row === undefined) unmatchedCalls.add(call);
           else match(row, call);
           let exitCode: number | null | undefined;
           return input.execute({ ...request, approve: approve(call) }).pipe(
+            Stream.interruptWhen(Deferred.await(call.halt)),
             Stream.tap((event) =>
               Effect.sync(() => {
                 if (event.type === "output") append(call, event.text);
@@ -329,8 +408,18 @@ export const makePooledCommands = Effect.fn("pooledCommands.make")(function* (in
     answer: (requestId: RuntimeRequestId, decision: ProviderApprovalDecision) => {
       const waiting = pending.get(requestId);
       if (waiting === undefined) return false;
-      Deferred.doneUnsafe(waiting, Exit.succeed(decision));
+      Deferred.doneUnsafe(waiting.answer, Exit.succeed(decision));
       return true;
+    },
+    stopTurn: (runId: string | undefined) => {
+      for (const call of calls) {
+        if (runId !== undefined && call.runId !== runId) continue;
+        Deferred.doneUnsafe(call.halt, Exit.void);
+      }
+      for (const waiting of pending.values()) {
+        if (runId !== undefined && waiting.call.runId !== runId) continue;
+        Deferred.doneUnsafe(waiting.answer, Exit.succeed("decline"));
+      }
     },
     /** A finished turn's rows get no more updates from the agent. */
     turnEnded: () => {

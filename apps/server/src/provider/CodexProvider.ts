@@ -645,7 +645,7 @@ const withCodexDiscoveryDeadline = Effect.fnUntraced(function* <A, E, R>(
  * Ultrafast. App-server refreshes the catalog online at startup, so wait until
  * a write newer than this process's spawn lands, then list again.
  */
-const requestCodexChatGptModels = Effect.fn("requestCodexChatGptModels")(function* (input: {
+export const requestCodexChatGptModels = Effect.fn("requestCodexChatGptModels")(function* (input: {
   readonly client: CodexClient.CodexAppServerClient["Service"];
   readonly codexHome: string;
   readonly spawnedAtMs: number;
@@ -793,7 +793,7 @@ const stopCodexAfterStartupWork = (pid: number, processScope: Scope.Closeable) =
 
 // Usage is an enrichment: a failure or a slow answer degrades to "no usage this
 // probe" rather than costing the account and models.
-const readCodexRateLimits = (
+export const readCodexRateLimits = (
   client: CodexClient.CodexAppServerClient["Service"],
   deadlineMs: number,
 ) =>

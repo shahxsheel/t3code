@@ -2148,12 +2148,13 @@ export default function ChatView(props: ChatViewProps) {
     activeProviderStatus,
   );
   const providerStatusDismissed = useProviderStatusBannerDismissed(providerStatusDismissalKey);
-  const visibleProviderStatus = shouldShowProviderStatusBanner(
-    activeProviderStatus,
-    providerStatusDismissed,
-  )
-    ? activeProviderStatus
-    : null;
+  // A running turn already says above the composer that it waits for the other machine.
+  const turnWaitsForMachine = isWorking && activeProviderStatus?.hostedOn?.online === false;
+  const visibleProviderStatus =
+    !turnWaitsForMachine &&
+    shouldShowProviderStatusBanner(activeProviderStatus, providerStatusDismissed)
+      ? activeProviderStatus
+      : null;
   const hasTimelineTopBanner = Boolean(timelineThreadError) || visibleProviderStatus !== null;
   const activeProjectCwd = activeProject?.workspaceRoot ?? null;
   const activeThreadWorktreePath = activeThread?.worktreePath ?? null;

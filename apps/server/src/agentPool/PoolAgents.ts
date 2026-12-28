@@ -2,6 +2,10 @@ import type { PoolSetupEntry } from "@t3tools/contracts/agentPool";
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProviderModel } from "@t3tools/contracts/server";
+import type {
+  ProviderUsageLimitsUpdate,
+  ServerProviderUsageLimits,
+} from "@t3tools/contracts/providerUsageLimits";
 import type { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import type { ProviderAuthController } from "@t3tools/provider-core/server/auth";
 import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -24,7 +28,7 @@ import type * as Scope from "effect/Scope";
 import type * as ServerConfig from "../config.ts";
 import type * as PortScanner from "../preview/PortScanner.ts";
 import type * as ServerSettings from "../serverSettings.ts";
-import type { ConfinedProcess, ConfinedProjectAgent } from "./AgentSandbox.ts";
+import type { ConfinedAgent, ConfinedProcess, ConfinedProjectAgent } from "./AgentSandbox.ts";
 import * as ClaudePoolAgent from "./agents/ClaudePoolAgent.ts";
 import * as CodexPoolAgent from "./agents/CodexPoolAgent.ts";
 
@@ -90,7 +94,15 @@ export interface PoolAgentStart {
   readonly models: Effect.Effect<ReadonlyArray<ServerProviderModel>>;
   /** What the agent is told about working on another machine's project. */
   readonly instructions: string;
+  readonly onUsageLimits: (
+    update: ProviderUsageLimitsUpdate & { checkedAt: string },
+  ) => Effect.Effect<void>;
   readonly onContinuation: (request: ProviderContinuationRequest) => Effect.Effect<void>;
+}
+
+export interface PoolAgentSnapshot {
+  readonly models?: ReadonlyArray<ServerProviderModel>;
+  readonly usageLimits?: ServerProviderUsageLimits;
 }
 
 /** Everything the pool has to know about one kind of agent. */
@@ -105,6 +117,11 @@ export interface PoolAgent {
   readonly isSignedOut: (failure: OrchestrationV2ProviderFailure) => boolean;
   /** False gives it the pool's own tools for reading and searching the copy. */
   readonly readsFiles: boolean;
+  readonly probe?: (
+    executable: string,
+    confined: ConfinedAgent,
+    discoverModels: boolean,
+  ) => Effect.Effect<PoolAgentSnapshot, never, PoolSignInEnv | Scope.Scope>;
   /** Its adapter, in a separate module so that a server outside a pool never loads it. */
   readonly start: (
     input: PoolAgentStart,

@@ -15,6 +15,7 @@ import {
   IsoDateTime,
 } from "./baseSchemas.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
+import { ServerProviderModel } from "./server.ts";
 
 export const AgentPoolId = TrimmedNonEmptyString.check(Schema.isMaxLength(64)).pipe(
   Schema.brand("AgentPoolId"),
@@ -241,6 +242,7 @@ export const PoolStatus = Schema.Struct({
   shareableAgents: Schema.Array(
     Schema.Struct({
       instanceId: ProviderInstanceId,
+      models: Schema.optionalKey(Schema.Array(ServerProviderModel)),
       blockedBy: Schema.NullOr(
         Schema.Struct({
           reason: Schema.Literals([

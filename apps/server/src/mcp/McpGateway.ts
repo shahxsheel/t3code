@@ -10,8 +10,10 @@ import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 
+import * as PoolMembership from "../agentPool/PoolMembership.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as McpClientOAuth from "./McpClientOAuth.ts";
 import { gatewayStillAllows } from "./mcpGatewayPolicy.ts";
@@ -128,6 +130,10 @@ const withoutConfiguredSecret = (server: ResolvedMcpServer): ResolvedMcpServer =
 
 const make = Effect.gen(function* () {
   const oauth = yield* McpClientOAuth.McpClientOAuth;
+  const membership = yield* Effect.serviceOption(PoolMembership.PoolMembership);
+  const poolServers = Option.isNone(membership)
+    ? Effect.succeed([] as const)
+    : membership.value.mcpServers.pipe(Effect.orElseSucceed(() => []));
   const bindings = yield* Ref.make(new Map<ThreadId, ThreadBinding>());
   const policyEpoch = yield* Ref.make(yield* Deferred.make<void>());
   const serverEpochs = yield* Ref.make(new Map<string, Deferred.Deferred<void>>());
@@ -284,7 +290,9 @@ const make = Effect.gen(function* () {
         for (const route of stdio.values()) yield* route.reset;
         continue;
       }
-      const refused = (command: StdioServer) => !gatewayStillAllows(settings, thread, command);
+      const allowed = yield* poolServers;
+      const refused = (command: StdioServer) =>
+        !gatewayStillAllows(settings, thread, command, allowed);
       stdio.closeWhere((route) => !route.shared && refused(route));
       // Claude restarts without a route it lost. Other agents keep theirs, so only the process
       // stops: requests are refused until the server is switched on again.

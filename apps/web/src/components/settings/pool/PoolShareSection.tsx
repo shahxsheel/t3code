@@ -67,7 +67,7 @@ export function PoolShareSection({
       {pool.shareableAgents.length === 0 ? (
         <SettingsRow
           title={gt`Nothing to share yet`}
-          description={gt`Install and turn on Claude Code in Providers to share it.`}
+          description={gt`No agent on this machine can be shared. Turn one on in Providers, such as Claude Code or Codex.`}
         />
       ) : (
         pool.shareableAgents.map((agent) => {

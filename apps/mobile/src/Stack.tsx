@@ -118,6 +118,18 @@ import { SettingsProviderModelsRouteScreen } from "./features/settings/SettingsP
 import { SettingsProviderRouteScreen } from "./features/settings/SettingsProviderRouteScreen";
 import { SettingsProviderSessionsRouteScreen } from "./features/settings/SettingsProviderSessionsRouteScreen";
 import { AccountRouteScreen, AccountSheetHost } from "./features/layout/account-presentation";
+import {
+  SettingsAgentPoolJoinRouteScreen,
+  SettingsAgentPoolRouteScreen,
+} from "./features/settings/pool/SettingsAgentPoolRouteScreen";
+import { SettingsAgentPoolShareRouteScreen } from "./features/settings/pool/SettingsAgentPoolShareRouteScreen";
+import { SettingsAgentPoolMcpRouteScreen } from "./features/settings/pool/SettingsAgentPoolMcpRouteScreen";
+import {
+  SettingsAgentPoolInstructionsRouteScreen,
+  SettingsAgentPoolSetupRouteScreen,
+  SettingsAgentPoolSkillRouteScreen,
+} from "./features/settings/pool/SettingsAgentPoolSetupRouteScreen";
+import { SettingsAgentPoolFilesRouteScreen } from "./features/settings/pool/SettingsAgentPoolFilesRouteScreen";
 import { SettingsAccessClientRouteScreen } from "./features/settings/access/SettingsAccessClientRouteScreen";
 import {
   SettingsAccessPermissionsRouteScreen,
@@ -212,6 +224,14 @@ const ROUTE_TITLES: Readonly<Record<string, string | Msg>> = {
   SettingsWorktrees: msg("Worktrees"),
   SettingsLabs: msg("Labs"),
   SettingsProviderAccounts: msg("Providers"),
+  SettingsAgentPool: msg("Agent pool"),
+  SettingsAgentPoolJoin: msg("Join an agent pool"),
+  SettingsAgentPoolShare: msg("Shared from this machine"),
+  SettingsAgentPoolSetup: msg("Shared setup"),
+  SettingsAgentPoolInstructions: msg("Instructions"),
+  SettingsAgentPoolSkill: msg("Add skill"),
+  SettingsAgentPoolMcpServer: msg("MCP server"),
+  SettingsAgentPoolFiles: msg("Files Git ignores"),
   SettingsProviderEnvironments: msg("Account"),
   SettingsUsageSource: msg("Usage source"),
   SettingsTextGenerator: msg("Text generator"),
@@ -313,6 +333,39 @@ const SETTINGS_SCREENS = {
   }),
   SettingsPairingLink: createNativeStackScreen({
     screen: SettingsPairingLinkRouteScreen,
+    options: settingsPage(),
+  }),
+  SettingsAgentPool: createNativeStackScreen({
+    screen: SettingsAgentPoolRouteScreen,
+    linking: "settings/agent-pool",
+    options: settingsPage(),
+  }),
+  SettingsAgentPoolJoin: createNativeStackScreen({
+    screen: SettingsAgentPoolJoinRouteScreen,
+    options: settingsPage(),
+  }),
+  SettingsAgentPoolShare: createNativeStackScreen({
+    screen: SettingsAgentPoolShareRouteScreen,
+    options: settingsPage(),
+  }),
+  SettingsAgentPoolSetup: createNativeStackScreen({
+    screen: SettingsAgentPoolSetupRouteScreen,
+    options: settingsPage(),
+  }),
+  SettingsAgentPoolInstructions: createNativeStackScreen({
+    screen: SettingsAgentPoolInstructionsRouteScreen,
+    options: settingsPage(),
+  }),
+  SettingsAgentPoolSkill: createNativeStackScreen({
+    screen: SettingsAgentPoolSkillRouteScreen,
+    options: settingsPage(),
+  }),
+  SettingsAgentPoolMcpServer: createNativeStackScreen({
+    screen: SettingsAgentPoolMcpRouteScreen,
+    options: settingsPage(),
+  }),
+  SettingsAgentPoolFiles: createNativeStackScreen({
+    screen: SettingsAgentPoolFilesRouteScreen,
     options: settingsPage(),
   }),
   // Old links to New threads and Agent behavior open Threads, which absorbed them.

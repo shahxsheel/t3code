@@ -91,6 +91,7 @@ type StartKind = CallPayload<"startTurn">["kind"];
 interface Turn {
   readonly input: ProviderAdapterTurnInput;
   active: boolean;
+  stopping: boolean;
   completed: boolean;
   providerTurnId: ProviderTurnId | undefined;
   /** Of the newest row, so what the pool adds lands after it. */
@@ -148,7 +149,7 @@ const runPolicy = (policy: ProviderAdapterRuntimePolicy) =>
         interactionMode: policy.interactionMode,
       })
     : Effect.fail(
-        refuse("Agents on other machines run with Full access or Ask first. Pick one of the two."),
+        refuse("Agents on other machines run with Full access or Supervised. Pick one of the two."),
       );
 
 const make = Effect.gen(function* () {
@@ -247,6 +248,9 @@ const make = Effect.gen(function* () {
         providerSessionId,
         emit,
         isActive,
+        turnActive: () => turn?.active === true && turn.stopping !== true,
+        currentRun: () => turn?.input.runId,
+        projectRoot: cwd,
         asksFirst: () =>
           policyNow.runtimeMode !== "full-access" || policyNow.interactionMode === "plan",
         stopTurn,
@@ -323,7 +327,11 @@ const make = Effect.gen(function* () {
                 ),
               );
             case "mcp":
-              return Effect.sync(() => upstreams.send(message.server, message.message));
+              return Effect.sync(() =>
+                message.closed === true
+                  ? upstreams.close(message.server, message.client)
+                  : upstreams.send(message.server, message.client, message.message),
+              );
             case "attachment":
               return Effect.void;
             default:
@@ -397,7 +405,8 @@ const make = Effect.gen(function* () {
           }),
           answerApprovalRequests: ({ message, approved }) =>
             mcpSessions.answerApprovalRequests(threadId, message, approved),
-          runCommand: ({ command, cwd: folder }) => commands.run({ command, cwd: folder }),
+          runCommand: ({ command, cwd: folder, id }) =>
+            commands.run({ command, cwd: folder, ...(id === undefined ? {} : { id }) }),
         },
       });
 
@@ -507,8 +516,8 @@ const make = Effect.gen(function* () {
                 },
                 ...(relayed?.tools?.servers ?? []).filter(({ name }) => name !== "t3-code"),
               ],
-        reply: (server, message) =>
-          session.send({ type: "mcp", server, message }).pipe(Effect.ignore),
+        reply: (server, client, message) =>
+          session.send({ type: "mcp", server, client, message }).pipe(Effect.ignore),
       });
 
       const side = yield* sync
@@ -645,6 +654,7 @@ const make = Effect.gen(function* () {
           const started: Turn = {
             input: start,
             active: true,
+            stopping: false,
             completed: false,
             providerTurnId: undefined,
             ordinal: 0,
@@ -693,6 +703,11 @@ const make = Effect.gen(function* () {
       const interruptTurn: ProviderAdapterSessionRuntime["interruptTurn"] = Effect.fnUntraced(
         function* (interrupt) {
           const stopping = turn;
+          const wasActive = stopping?.active === true;
+          if (wasActive && stopping !== undefined) {
+            stopping.stopping = true;
+            commands.stopTurn(stopping.input.runId);
+          }
           const stopped = connected
             ? yield* call(
                 session.call.interruptTurn(toHost(interrupt)),
@@ -705,7 +720,7 @@ const make = Effect.gen(function* () {
                   }),
               ).pipe(Effect.timeoutOption(STOP_TIMEOUT))
             : Option.none();
-          if (Option.isSome(stopped) || stopping?.active !== true) return;
+          if (Option.isSome(stopped) || stopping === undefined || !wasActive) return;
           // The host can't be asked. Ending the session stops the agent as soon as it can hear it.
           stopping.active = false;
           emit({

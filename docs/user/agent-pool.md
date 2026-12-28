@@ -7,7 +7,7 @@ Put your own computers in a pool, and a thread on one can use a coding agent sig
 - Two or more computers running macOS or Linux (WSL counts as Linux), each running an up-to-date T3 Code.
 - Machines that can reach each other over your local network, Tailscale, or [T3 Connect](./remote-access.md).
 - A project that is a Git repository.
-- The agent installed on the machine that shares it. **Claude Code** and **Codex** can be shared.
+- The agent installed on the machine that shares it. **Claude Code**, **Codex**, and **Grok Build** can be shared. Grok Build only from a Mac whose server runs on Node.js, such as one started with `npx t3@latest`, not from the desktop app or the installed `t3` program.
 
 ## Set up a pool
 
@@ -29,6 +29,8 @@ On the machine that has the account you want to use, find **Shared from this mac
 If an agent shows a setup step instead, such as installing Bubblewrap on Linux, follow it first. T3 Code doesn't run a shared agent it can't isolate.
 
 For Codex, use a personal ChatGPT account and sign in with a device code. Turn on device code sign-in in your ChatGPT security settings first. API keys don't work here.
+
+For Grok Build, sign in with your browser or paste an API key.
 
 ## Use a shared agent
 
@@ -69,6 +71,7 @@ On the Agent pool page:
 ## Limits
 
 - Shared agents run in **Full access** or **Supervised** [permission mode](./permission-modes.md) only.
+- A shared Grok Build asks before commands in Supervised, but not before edits.
 - You can't fork a thread that uses a shared agent.
 - Files that are over 2 GB, can't be read or can't be synced aren't sent to the agent. The thread names them.
 - A shared agent can't use folders outside the project.

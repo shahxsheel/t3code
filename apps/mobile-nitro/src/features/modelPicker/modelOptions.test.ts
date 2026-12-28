@@ -91,4 +91,57 @@ describe("buildModelOptions", () => {
       ["codex", null],
     ]);
   });
+
+  it("lists this machine's models before another machine's", () => {
+    const config = {
+      providers: [
+        {
+          instanceId: "pool-aaaaaaaaaaaaaaaaaaaa",
+          driver: "agentPool",
+          displayName: "Claude",
+          enabled: true,
+          installed: true,
+          auth: { status: "authenticated" },
+          hostedOn: {
+            environmentId: "other",
+            instanceId: "claudeAgent",
+            driver: "claudeAgent",
+            label: "mac-mini",
+            online: true,
+          },
+          models: [{ slug: "opus", name: "Opus", isCustom: false, isDefault: true }],
+        },
+        {
+          instanceId: "codex",
+          driver: "codex",
+          displayName: "Codex",
+          enabled: true,
+          installed: true,
+          auth: { status: "authenticated" },
+          models: [{ slug: "gpt", name: "GPT", isCustom: false, isDefault: true }],
+        },
+      ],
+      settings: {
+        providerInstances: {
+          "pool-aaaaaaaaaaaaaaaaaaaa": {
+            enabled: true,
+            driver: "agentPool",
+            config: {
+              hostedOn: {
+                environmentId: "other",
+                instanceId: "claudeAgent",
+                driver: "claudeAgent",
+              },
+            },
+          },
+        },
+        projectSettingsOverrides: {},
+        providerModelPreferences: {},
+      },
+    } as unknown as ServerConfig;
+    expect(buildModelOptions(config, null, null).map((option) => option.key)).toEqual([
+      "codex:gpt",
+      "pool-aaaaaaaaaaaaaaaaaaaa:opus",
+    ]);
+  });
 });

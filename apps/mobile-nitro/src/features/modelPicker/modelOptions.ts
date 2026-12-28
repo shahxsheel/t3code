@@ -1,5 +1,9 @@
+import { isOnThisMachine } from "@t3tools/client-runtime/agent-pool";
 import { resolveModelShortName } from "@t3tools/client-runtime/provider-clients";
-import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
+import {
+  providerBrandDriver,
+  resolveProviderInstanceDisplayName,
+} from "@t3tools/client-runtime/state/provider-instance-display";
 import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import { isManagedDriverAllowed } from "@t3tools/contracts/managedPolicy";
 import type { ModelCapabilities, ProviderOptionSelection } from "@t3tools/contracts/model";
@@ -18,6 +22,8 @@ export type ModelOption = {
   readonly providerLabel: string;
   readonly providerIconUrl: string | null;
   readonly driver: string;
+  readonly onThisMachine: boolean;
+  readonly machineLabel: string | null;
   readonly isDefault: boolean;
   readonly isLegacy: boolean;
   readonly notice?: string;
@@ -119,8 +125,8 @@ function computeModelOptions(
 ): ReadonlyArray<ModelOption> {
   const options = new Map<string, ModelOption>();
   const usable = (provider: Provider) =>
-    (!isProviderDriverKind(provider.driver) ||
-      isManagedDriverAllowed(config?.managedPolicy, provider.driver)) &&
+    (!isProviderDriverKind(providerBrandDriver(provider)) ||
+      isManagedDriverAllowed(config?.managedPolicy, providerBrandDriver(provider))) &&
     (config?.settings
       ? resolveReportedProviderEnabled(config.settings, projectId, provider)
       : provider.enabled) &&
@@ -156,15 +162,23 @@ function computeModelOptions(
         shortName:
           resolveModelShortName(
             model,
-            isProviderDriverKind(provider.driver) ? provider.driver : null,
+            isProviderDriverKind(providerBrandDriver(provider))
+              ? providerBrandDriver(provider)
+              : null,
           ) ?? model.name,
         providerKey: provider.instanceId,
         providerLabel,
         providerIconUrl: provider.iconUrl ?? null,
-        driver: provider.driver,
+        driver: providerBrandDriver(provider),
+        onThisMachine: isOnThisMachine(provider),
+        machineLabel: provider.hostedOn?.label ?? null,
         isDefault: model.isDefault === true,
+        ...(provider.hostedOn?.online === false && provider.message
+          ? { notice: provider.message }
+          : model.notice
+            ? { notice: model.notice }
+            : {}),
         isLegacy: model.isLegacy === true,
-        ...(model.notice ? { notice: model.notice } : {}),
         supportsAudioInput: model.supportsAudioInput === true,
         capabilities: model.capabilities,
         supportedRuntimeModes: provider.supportedRuntimeModes,
@@ -172,7 +186,10 @@ function computeModelOptions(
       });
     }
   }
-  return [...options.values()];
+  return [
+    ...[...options.values()].filter((option) => option.onThisMachine),
+    ...[...options.values()].filter((option) => !option.onThisMachine),
+  ];
 }
 
 export function groupByProvider(options: ReadonlyArray<ModelOption>): ReadonlyArray<ProviderGroup> {

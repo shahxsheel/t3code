@@ -158,7 +158,14 @@ import {
   useQueuedRunEditSaving,
 } from "../../state/threadRun.ts";
 import { pendingReviewCommentsAtom, takeReviewComments } from "../../state/reviewComments.ts";
-import { environmentThreadDetails, sendMessage } from "../../state/threads.ts";
+import {
+  environmentThreadDetails,
+  environmentThreadShells,
+  sendMessage,
+} from "../../state/threads.ts";
+import { extensionStatusLine } from "@t3tools/client-runtime/agent-pool";
+import { deriveProviderExtensionStatuses } from "@t3tools/client-runtime/state/thread-execution";
+import { usePoolIgnoredFilesGate } from "../settings/AgentPoolIgnoredFilesScreen.tsx";
 import {
   ComposerEditor,
   type ComposerEditorHandle,
@@ -217,6 +224,7 @@ import { PendingUserInputCard, StopOverlay } from "./RequestCards.tsx";
 import { useBarLineBeside } from "../../ui/bottomInsets.ts";
 
 // apps/mobile's composer: a 44 pt row in a pill (48 pt on phone, 62 pt / r31 on iPad split).
+const NO_POOL_SHELL = Atom.make(null);
 const BUTTON = 44;
 // About six lines before the draft scrolls inside the composer.
 const MAX_INPUT_HEIGHT = 140;
@@ -714,6 +722,40 @@ export const Composer = memo(function Composer(props: {
   // Resolved once and shared, so the command menu and its hooks don't each subscribe again.
   const picks = useThreadPicks(props.threadRef);
   const local = useComposerLocalCommands(props.threadRef, props.run !== undefined, picks);
+  const poolProviders =
+    useAtomValue(serverEnvironment.providersValueAtom(props.threadRef.environmentId)) ?? [];
+  const poolShell = useAtomValue(
+    props.run === undefined
+      ? NO_POOL_SHELL
+      : environmentThreadShells.threadShellAtom(props.threadRef),
+  );
+  const poolProjection = useAtomValue(
+    props.run === undefined
+      ? NO_POOL_SHELL
+      : environmentThreadDetails.quietThreadAtom(props.threadRef),
+    (thread) => thread?.projection ?? null,
+  );
+  const poolFiles = usePoolIgnoredFilesGate({
+    environmentId: props.threadRef.environmentId,
+    projectId: picks.projectId ?? undefined,
+    providers: poolProviders,
+    instanceIds: picks.selection === null ? [] : [picks.selection.instanceId],
+    thread:
+      poolShell === null
+        ? undefined
+        : {
+            id: poolShell.id,
+            worktreePath: poolShell.worktreePath,
+            ranOn: poolShell.runtime?.providerInstanceId,
+          },
+  });
+  const poolStatuses = deriveProviderExtensionStatuses(poolProjection);
+  const poolStatusLine = poolStatuses.length === 0 ? null : extensionStatusLine(poolStatuses);
+  const poolProvider = local.provider;
+  const poolOffline =
+    poolProvider?.hostedOn?.online === false
+      ? (poolProvider.message ?? `${poolProvider.hostedOn.label} is offline.`)
+      : null;
   const { project, cwd } = useComposerWorkspace(props.threadRef, props.run !== undefined, picks);
   // What the draft's `$skill` and `model:` mentions chip as.
   const skillLabels = useMemo(
@@ -1182,7 +1224,11 @@ export const Composer = memo(function Composer(props: {
     (queuedEdit === null && reviewCommentCount > 0);
   const workspaceBlocked = props.workspaceMissing === true && queuedEdit === null;
   const sendBlocked =
-    workspaceBlocked || attachmentBlock !== null || operateDenied || modelUnavailable;
+    workspaceBlocked ||
+    attachmentBlock !== null ||
+    operateDenied ||
+    modelUnavailable ||
+    poolFiles.sendBlockReason !== null;
   const sendOpen = !sendBlocked && !importsPending && canEdit && !sendInFlight && !savingPaste;
   const canSend = hasContent && sendOpen && !dictating;
   // Send stops the microphone. Check the draft again once the recording or transcript lands.
@@ -1993,6 +2039,27 @@ export const Composer = memo(function Composer(props: {
           </Text>
         </Pressable>
       ) : null}
+      {poolOffline === null ? null : (
+        <ComposerNotice icon="exclamationmark.circle" text={poolOffline} tone="danger" />
+      )}
+      {poolStatusLine === null ? null : <ComposerNotice icon="clock" text={poolStatusLine} />}
+      {poolFiles.banner === null ? null : (
+        <Pressable
+          onPress={() => {
+            if (poolFiles.ask === null) return;
+            navigation.push("AgentPoolIgnoredFiles", poolFiles.ask);
+          }}
+        >
+          <ComposerNotice
+            icon="folder"
+            text={poolFiles.banner.title}
+            detail={poolFiles.banner.detail}
+          />
+        </Pressable>
+      )}
+      {poolFiles.sendBlockReason === null || poolFiles.banner !== null ? null : (
+        <ComposerNotice icon="folder" text={poolFiles.sendBlockReason} />
+      )}
       {freshSession && local.offersFreshSession && queuedEdit === null && !redirectsApproval ? (
         <ComposerNotice
           icon="arrow.clockwise"

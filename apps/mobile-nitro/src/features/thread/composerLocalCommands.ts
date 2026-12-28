@@ -40,6 +40,7 @@ import { msg } from "gt-i18n";
 import { confirm, showAlert } from "../../ui/uikit.ts";
 import { useForkFromRun } from "./ForkButton.tsx";
 import { useThreadPicks } from "../modelPicker/ModelPicker.tsx";
+import { runsOnAnotherMachine } from "@t3tools/client-runtime/agent-pool";
 import { m as mNow, useMessages } from "../../i18n/messages.ts";
 import { randomUUID, t3Platform } from "../../platform/native.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
@@ -92,7 +93,13 @@ export function useComposerLocalCommands(
     canOperate &&
     !editingQueuedMessage &&
     !pending?.approvals.length &&
-    !pending?.userInputs.length;
+    !pending?.userInputs.length &&
+    !runsOnAnotherMachine(
+      picks.config?.providers ?? [],
+      [shell?.runtime?.providerInstanceId ?? picks.selection?.instanceId].filter(
+        (instanceId) => instanceId != null,
+      ),
+    );
   const forkTargetAtom = environmentThreadDetails.latestForkTargetAtom(
     hasThread && handlesFork ? threadRef : null,
   );
@@ -116,19 +123,29 @@ export function useComposerLocalCommands(
     config?.providers.find((candidate) => candidate.instanceId === picks.selection?.instanceId) ??
     null;
   // Side chats do not nest or start from subagents, and need a server that forks them.
+  const threadRunsElsewhere = runsOnAnotherMachine(
+    config?.providers ?? [],
+    [shell?.runtime?.providerInstanceId ?? picks.selection?.instanceId].filter(
+      (instanceId) => instanceId != null,
+    ),
+  );
   const sideChatUnavailableReason = !hasThread
     ? m(msg("Side chats start after the first message."))
     : shell?.lineage.sideChat === true
       ? m(msg("Side chats cannot start side chats."))
       : shell?.lineage.relationshipToParent === "subagent"
         ? m(msg("Subagent threads cannot start side chats."))
-        : shell === null || config === null
-          ? m(msg("Side chats are not ready yet. Try again in a moment."))
-          : config.environment.capabilities.sideChats !== true
-            ? m(msg`Update this environment's ${{ product: "T3 Code" }} server to use side chats.`)
-            : worktreePending
-              ? m(msg("Available once the thread's worktree is set up."))
-              : null;
+        : threadRunsElsewhere
+          ? m(msg("Side chats aren't available with agents on other machines yet."))
+          : shell === null || config === null
+            ? m(msg("Side chats are not ready yet. Try again in a moment."))
+            : config.environment.capabilities.sideChats !== true
+              ? m(
+                  msg`Update this environment's ${{ product: "T3 Code" }} server to use side chats.`,
+                )
+              : worktreePending
+                ? m(msg("Available once the thread's worktree is set up."))
+                : null;
   return {
     provider,
     modelSelection: picks.selection,

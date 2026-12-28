@@ -50,9 +50,7 @@ const pinnedArgs = (copyRoot: string) =>
     "features.memories=false",
     "features.skill_mcp_dependency_install=false",
     "skills.bundled.enabled=false",
-  ]
-    .map((setting) => `-c ${JSON.stringify(setting)}`)
-    .join(" ");
+  ].flatMap((setting) => ["-c", setting]);
 
 const isRecord = Schema.is(Schema.Record(Schema.String, Schema.Unknown));
 
@@ -125,10 +123,11 @@ const MAX_INSTRUCTIONS_CHARS = 32 * 1024;
  * own, which the pool doesn't use. The new home is still out of the agent's reach here.
  */
 const launcher = Effect.fn("CodexPoolAdapter.launcher")(function* (input: PoolAgentStart) {
+  const pinned = pinnedArgs(input.copyRoot);
   const own = yield* input.readCopyFile("AGENTS.override.md");
   const instructions = Option.isSome(own) ? own : yield* input.readCopyFile("AGENTS.md");
   return (process: AgentProcess) => {
-    const confined = input.confined.launch(process);
+    const confined = input.confined.launch({ ...process, args: [...process.args, ...pinned] });
     if (Option.isSome(instructions) && confined.env.CODEX_HOME !== undefined) {
       NodeFS.writeFileSync(
         NodePath.join(confined.env.CODEX_HOME, "AGENTS.md"),
@@ -167,7 +166,6 @@ export const start = Effect.fn("CodexPoolAdapter.start")(function* (input: PoolA
       ...defaults,
       customModels: own.customModels,
       binaryPath: input.executable,
-      launchArgs: pinnedArgs(input.copyRoot),
     },
     environment: { LANG: environment.LANG ?? "en_US.UTF-8" },
     clientFactory,

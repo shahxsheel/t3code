@@ -126,8 +126,15 @@ import * as HandoffGit from "./peer/handoff/HandoffGit.ts";
 import * as HandoffImport from "./peer/handoff/HandoffImport.ts";
 import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
+import * as AgentSandbox from "./agentPool/AgentSandbox.ts";
+import * as CopyFileTools from "./agentPool/CopyFileTools.ts";
+import * as PoolAgentHost from "./agentPool/PoolAgentHost.ts";
 import * as PoolConnection from "./agentPool/PoolConnection.ts";
+import * as PoolLogins from "./agentPool/PoolLogins.ts";
 import * as PoolMembership from "./agentPool/PoolMembership.ts";
+import * as PooledProviderAdapterLive from "./agentPool/PooledProviderAdapterLive.ts";
+import * as ProjectCommandRunner from "./agentPool/ProjectCommandRunner.ts";
+import * as ProjectSync from "./agentPool/ProjectSync.ts";
 import * as PeerMcpClient from "./peer/PeerMcpClient.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as McpSessionRegistry from "./mcp/McpSessionRegistry.ts";
@@ -809,6 +816,18 @@ const layerServerRestart = Layer.effect(
   }),
 );
 
+const layerAgentPool = PooledProviderAdapterLive.layer.pipe(
+  Layer.provide(ProjectCommandRunner.layer),
+  Layer.provide(Layer.merge(ProjectionStoreV2.layer, IdAllocator.layer)),
+  Layer.provideMerge(ProjectSync.layer),
+  Layer.provideMerge(AgentSandbox.layer),
+  Layer.provideMerge(PoolConnection.layer),
+  Layer.provideMerge(PoolMembership.layer),
+  Layer.provide(ManagedPolicy.layer),
+  Layer.provide(layerServerSettings),
+  Layer.provide(layerPersistence),
+);
+
 const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   AgentAwarenessRelay.layer,
   ProviderHostPathWatcher.layer.pipe(Layer.provide(layerDesktopTelemetryReceiver)),
@@ -926,6 +945,8 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
     ProviderInstanceRegistryHydration.layer.pipe(
       Layer.provide(SqlitePersistence.layerConfig),
       Layer.provide(layerNativeTelemetry),
+      // Agents on other machines are provider instances here.
+      Layer.provideMerge(layerAgentPool),
     ),
   ),
   // One gate for the server, below hydration so the Claude adapter sees it: layers memoize by
@@ -1100,7 +1121,14 @@ const layerMakeRoutes = Layer.mergeAll(
   ),
   // Shares the WebSocket's ProviderMaintenanceRunner, so its updates queue behind manual ones.
   ProviderAutoUpdate.layer,
+  PooledProviderAdapterLive.layerCopyCleanup.pipe(Layer.provide(RuntimeLayer.layerEventSink)),
+  PoolAgentHost.layerRunning.pipe(
+    Layer.provide(PoolAgentHost.layer),
+    Layer.provide(CopyFileTools.layer),
+    Layer.provide(IdAllocator.layer),
+  ),
 ).pipe(
+  Layer.provide(PoolLogins.layer),
   Layer.provide(
     PullRequestReviewGuideService.layer.pipe(Layer.provide(PullRequestReviewGuides.layer)),
   ),
@@ -1134,12 +1162,6 @@ const layerMakeRoutes = Layer.mergeAll(
   ),
   Layer.provide(PreviewBrowser.layer),
   // Links to other environments, shared by clients (WebSocket) and agents (/mcp).
-  Layer.provide(
-    PoolConnection.layer.pipe(
-      Layer.provideMerge(PoolMembership.layer),
-      Layer.provide(ManagedPolicy.layer),
-    ),
-  ),
   Layer.provide(
     Layer.mergeAll(PeerForwarding.layer, PeerThreadRelay.layer, PeerClientPairing.layer).pipe(
       Layer.provideMerge(PeerMcpClient.layer),

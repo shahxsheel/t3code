@@ -1,13 +1,55 @@
+import type { PoolSharedModel, PoolState, PoolStatus } from "@t3tools/contracts/agentPool";
+import {
+  PoolCallError,
+  type PoolRunPolicy,
+  type PoolSessionEndReason,
+  type PoolSharedAgent,
+} from "@t3tools/contracts/agentPoolWire";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import type { OrchestrationV2ProviderCapabilities } from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { isRuntimeModeAbove } from "@t3tools/contracts/providerPolicy";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import {
+  type ProviderAdapterError,
+  type ProviderAdapterEvent,
+  type ProviderAdapterRuntimePolicy,
+  type ProviderAdapterSessionRuntime,
+  ProviderAdapterTurnStartError,
+} from "@t3tools/provider-core/server/ProviderAdapter";
+import type { ProviderContinuationRequest } from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as Context from "effect/Context";
-import type * as Effect from "effect/Effect";
-import type * as Scope from "effect/Scope";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 
-import type {
-  PoolHostHandlers,
-  PoolHostSession,
+import { forkParked } from "../serverActivation.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as AgentSandbox from "./AgentSandbox.ts";
+import * as CopyFileTools from "./CopyFileTools.ts";
+import type { PoolAgentEnv } from "./PoolAgents.ts";
+import * as PoolConnection from "./PoolConnection.ts";
+import {
+  type PoolHostHandlers,
+  type PoolHostSession,
   PoolSessionEndedError,
-  PoolSessionRequest,
+  type PoolSessionEnder,
+  type PoolSessionRequest,
 } from "./PoolConnection.ts";
+import * as PoolLogins from "./PoolLogins.ts";
+import * as PoolMembership from "./PoolMembership.ts";
+import { makePoolPaths, type PoolPaths } from "./poolPaths.ts";
+import { makePoolToolServer } from "./PoolToolServer.ts";
+import { makeFileTools, makeRunTools, projectInstructions } from "./projectTools.ts";
+import * as ProjectSync from "./ProjectSync.ts";
+import { encodeProviderError, encodeProviderEvent } from "./providerWire.ts";
 
 /**
  * Starts each agent from this machine's own instance settings, sandboxed, without a shell or the
@@ -24,9 +66,774 @@ export class PoolAgentHost extends Context.Service<
      */
     readonly open: (
       request: PoolSessionRequest,
-      session: PoolHostSession,
+      session: PoolHostSession & PoolSessionEnder,
     ) => Effect.Effect<PoolHostHandlers, PoolSessionEndedError, Scope.Scope>;
     /** Announces the shared agents and hosts sessions while the machine is in a pool. */
     readonly run: Effect.Effect<never, never, Scope.Scope>;
   }
 >()("t3/agentPool/PoolAgentHost") {}
+
+type Shareable = PoolStatus["shareableAgents"][number];
+type Calls = PoolHostHandlers["calls"];
+type TurnMessage = Parameters<Calls["startTurn"]>[0]["message"];
+
+const ended = (reason: PoolSessionEndReason, detail: string) =>
+  new PoolSessionEndedError({ reason, detail });
+
+/** The copy's folder differs per thread, and agents file their saved sessions under it. */
+const withoutForks = (
+  capabilities: OrchestrationV2ProviderCapabilities,
+): OrchestrationV2ProviderCapabilities => ({
+  ...capabilities,
+  threads: {
+    ...capabilities.threads,
+    canForkThread: false,
+    canForkFromTurn: false,
+    canForkFromSubagentThread: false,
+  },
+});
+
+/** An item still being written shows a path only once all of it is there. */
+const withoutPartialPaths = (event: ProviderAdapterEvent, paths: PoolPaths) => {
+  if (event.type === "message.updated" && event.message.streaming) {
+    const text = paths.withoutPartialPath(event.message.text);
+    return { ...event, message: { ...event.message, text } };
+  }
+  if (event.type !== "turn_item.updated" || !("streaming" in event.turnItem)) return event;
+  const { turnItem } = event;
+  if (!turnItem.streaming) return event;
+  return {
+    ...event,
+    turnItem:
+      turnItem.type === "proposed_plan"
+        ? { ...turnItem, markdown: paths.withoutPartialPath(turnItem.markdown) }
+        : { ...turnItem, text: paths.withoutPartialPath(turnItem.text) },
+  };
+};
+
+const make = Effect.gen(function* () {
+  const connection = yield* PoolConnection.PoolConnection;
+  const membership = yield* PoolMembership.PoolMembership;
+  const logins = yield* PoolLogins.PoolLogins;
+  const sandbox = yield* AgentSandbox.AgentSandbox;
+  const sync = yield* ProjectSync.ProjectSync;
+  const files = yield* CopyFileTools.CopyFileTools;
+  const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
+  const { managedPolicy } = yield* ServerSettings.ServerSettingsService;
+  const random = yield* SecureRandom.SecureRandom;
+  const agentContext =
+    yield* Effect.context<Exclude<PoolAgentEnv, McpProviderSessions.McpProviderSessions>>();
+  const maxRuntimeMode = managedPolicy?.limits?.maxRuntimeMode;
+
+  const self = membership.state.pipe(
+    Effect.map((state) => PoolMembership.activeMember(Option.getOrNull(state), membership.self)),
+  );
+  const sharesModel = Effect.fnUntraced(function* (shared: PoolSharedModel) {
+    return ((yield* self)?.sharedModels ?? []).some(
+      ({ instanceId, model }) => instanceId === shared.instanceId && model === shared.model,
+    );
+  });
+  const signedOut = (name: string, label: string) =>
+    `${name} is not signed in for the pool on ${label}, or its sign-in expired. Sign in to it there, in the agent pool's settings.`;
+
+  const installationOf = (
+    { driver, instance }: PoolLogins.ResolvedPoolInstance,
+    program: string,
+  ): AgentSandbox.AgentInstallation => ({ driver, instanceId: instance.instanceId, program });
+
+  // ── Sessions ─────────────────────────────────────────────────────
+
+  /** The copy holds one agent at a time. A newer session for the thread ends the one before it. */
+  const hosted = new Map<
+    string,
+    { readonly end: Effect.Effect<void>; readonly closed: Deferred.Deferred<void> }
+  >();
+  const replaceEarlier = Effect.fnUntraced(function* (session: PoolHostSession & PoolSessionEnder) {
+    const key = `${session.peer}/${session.threadId}`;
+    const entry = {
+      end: session.end(new PoolSessionEndedError({ reason: "ended" })),
+      closed: yield* Deferred.make<void>(),
+    };
+    const earlier = hosted.get(key);
+    hosted.set(key, entry);
+    yield* Effect.addFinalizer(() =>
+      Effect.suspend(() => {
+        if (hosted.get(key) === entry) hosted.delete(key);
+        return Deferred.succeed(entry.closed, undefined);
+      }),
+    );
+    if (earlier === undefined) return;
+    yield* earlier.end;
+    yield* Deferred.await(earlier.closed);
+  });
+
+  const open: PoolAgentHost["Service"]["open"] = Effect.fn("PoolAgentHost.open")(
+    function* (request, session) {
+      const { instanceId, threadId } = request;
+      const scope = yield* Effect.scope;
+      const member = yield* self;
+      const resolved = yield* logins.resolve(instanceId);
+      if (
+        member === undefined ||
+        Option.isNone(resolved) ||
+        !member.sharedModels.some((shared) => shared.instanceId === instanceId)
+      ) {
+        return yield* ended("not_shared", "This agent is no longer shared with the pool.");
+      }
+      const { agent, instance } = resolved.value;
+      yield* replaceEarlier(session);
+
+      const loginEnded = ended("signed_out", signedOut(agent.name, member.label));
+      yield* logins
+        .use(resolved.value, session.end(loginEnded))
+        .pipe(Effect.mapError(({ detail }) => ended("signed_out", detail)));
+      if (yield* logins.isExpired(instanceId)) return yield* loginEnded;
+      const executable = yield* logins.executable(resolved.value);
+      if (Option.isNone(executable)) {
+        return yield* ended("failed", `${agent.name} is not installed on ${member.label}.`);
+      }
+
+      const failed = (error: { readonly message: string }) => ended("failed", error.message);
+      const copy = yield* sync.attachCopy(session).pipe(Effect.mapError(failed));
+      const paths = makePoolPaths({ copyRoot: copy.root, projectRoot: request.projectRoot });
+      const flush = copy.flush.pipe(
+        Effect.catchTags({
+          ProjectSyncError: (error) =>
+            session.end(failed(error)).pipe(Effect.andThen(Effect.fail(failed(error)))),
+        }),
+      );
+      const runTools = yield* makeRunTools({
+        copyRoot: copy.root,
+        // What the agent wrote has to be there before a command looks for it.
+        run: (command) =>
+          Stream.unwrap(Effect.as(flush, session.call.runCommand(paths.toProject(command)))),
+      }).pipe(
+        Effect.map((tools) =>
+          tools.map((tool) => ({
+            ...tool,
+            call: (given: unknown) => tool.call(given).pipe(Effect.map(paths.toCopy)),
+          })),
+        ),
+      );
+      const fileTools = agent.readsFiles
+        ? []
+        : yield* makeFileTools(copy.root).pipe(
+            Effect.provideService(CopyFileTools.CopyFileTools, files),
+          );
+      const server = yield* makePoolToolServer({
+        tools: [...runTools, ...fileTools],
+        forward: (name, message) =>
+          session.send({ type: "mcp", server: name, message: paths.toProject(message) }),
+      }).pipe(
+        Effect.provideService(SecureRandom.SecureRandom, random),
+        Effect.mapError((error) => ended("failed", error.message)),
+      );
+      const confined = yield* sandbox
+        .confine({
+          installation: installationOf(resolved.value, executable.value),
+          copyRoot: copy.root,
+          loopbackPort: server.port,
+        })
+        .pipe(
+          Effect.mapError((error) =>
+            error.reason === "sign_in_needed"
+              ? loginEnded
+              : ended("sandbox_unavailable", error.message),
+          ),
+        );
+
+      // ── Continuations ──────────────────────────────────────────────
+
+      const continuations = new Map<
+        string,
+        {
+          readonly request: ProviderContinuationRequest;
+          readonly dispatched: Deferred.Deferred<void, "failed">;
+        }
+      >();
+      const onContinuation = Effect.fnUntraced(function* (
+        continuation: ProviderContinuationRequest,
+      ) {
+        const continuationId = yield* random.uuidV4().pipe(Effect.orDie);
+        const { providerThreadId, detail, notification, delivery, messageId } = continuation;
+        continuations.set(continuationId, {
+          request: continuation,
+          dispatched: yield* Deferred.make<void, "failed">(),
+        });
+        yield* session.call
+          .requestContinuation(
+            paths.toProject({
+              continuationId,
+              threadId,
+              providerThreadId,
+              detail,
+              ...(notification === undefined ? {} : { notification }),
+              ...(delivery === undefined ? {} : { delivery }),
+              ...(messageId === undefined ? {} : { messageId }),
+              mustClaim: continuation.dispatchIfCurrent !== undefined,
+            }),
+          )
+          .pipe(Effect.ignore);
+      });
+      const claimContinuation: Calls["claimContinuation"] = Effect.fnUntraced(function* ({
+        continuationId,
+      }) {
+        const held = continuations.get(continuationId);
+        if (held === undefined) return false;
+        if (held.request.dispatchIfCurrent === undefined) return true;
+        const claimed = yield* Deferred.make<boolean>();
+        yield* held.request
+          .dispatchIfCurrent(
+            Deferred.succeed(claimed, true).pipe(Effect.andThen(Deferred.await(held.dispatched))),
+          )
+          .pipe(
+            Effect.ignore,
+            Effect.andThen(Deferred.succeed(claimed, false)),
+            Effect.forkIn(scope),
+          );
+        return yield* Deferred.await(claimed);
+      });
+      const settleContinuation: Calls["settleContinuation"] = Effect.fnUntraced(function* ({
+        continuationId,
+        outcome,
+      }) {
+        const held = continuations.get(continuationId);
+        if (held === undefined) return;
+        if (outcome === "dispatched") {
+          yield* Deferred.succeed(held.dispatched, undefined);
+          return;
+        }
+        continuations.delete(continuationId);
+        yield* Deferred.fail(held.dispatched, "failed");
+        if (outcome === "cleared") yield* held.request.clearIfCurrent?.() ?? Effect.void;
+        if (outcome === "ended_without_starting") {
+          yield* held.request.onRunEndedWithoutStarting?.() ?? Effect.void;
+        }
+      });
+
+      // ── Events ─────────────────────────────────────────────────────
+
+      const sendEvent = Effect.fnUntraced(function* (event: ProviderAdapterEvent) {
+        const encoded = yield* encodeProviderEvent(withoutPartialPaths(event, paths));
+        yield* session.send({ type: "provider_event", event: paths.toProject(encoded) });
+      });
+      const onEvent = Effect.fnUntraced(function* (event: ProviderAdapterEvent) {
+        if (
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "command_execution" &&
+          (event.turnItem.status === "completed" || event.turnItem.exitCode !== undefined)
+        ) {
+          const breach = new AgentSandbox.AgentSandboxBreachError({
+            driver: resolved.value.driver,
+            program: event.turnItem.input,
+          });
+          yield* Effect.logError(breach.message, breach);
+          return yield* session.end(ended("sandbox_breached", breach.message));
+        }
+        if (event.type !== "turn.terminal") return yield* sendEvent(event);
+        // The turn isn't over before its last edits are in the project.
+        yield* flush;
+        if (event.status !== "failed" || !agent.isSignedOut(event.failure.message)) {
+          return yield* sendEvent(event);
+        }
+        yield* logins.reportExpired(instanceId);
+        yield* sendEvent({
+          ...event,
+          failure: { ...event.failure, message: signedOut(agent.name, member.label) },
+        });
+      });
+      const pump = (runtime: ProviderAdapterSessionRuntime) =>
+        runtime.events.pipe(
+          Stream.runForEach(onEvent),
+          Effect.matchCauseEffect({
+            onSuccess: () => session.end(ended("ended", `${agent.name} stopped.`)),
+            onFailure: (cause) =>
+              Effect.logWarning("A pooled agent's events ended early", cause).pipe(
+                Effect.andThen(session.end(ended("failed", `${agent.name} stopped unexpectedly.`))),
+              ),
+          }),
+          Effect.forkIn(scope),
+        );
+
+      // ── Calls ──────────────────────────────────────────────────────
+
+      let live: ProviderAdapterSessionRuntime | undefined;
+      const current = Effect.suspend(() =>
+        live === undefined
+          ? Effect.fail(new PoolCallError({ detail: "The agent's session is not open." }))
+          : Effect.succeed(live),
+      );
+      const callError = (error: ProviderAdapterError) =>
+        new PoolCallError({
+          detail: paths.toProject(makeProviderFailure({ cause: error }).message).slice(0, 2_000),
+          providerError: paths.toProject(encodeProviderError(error)),
+        });
+      const answer = <A>(
+        call: (runtime: ProviderAdapterSessionRuntime) => Effect.Effect<A, ProviderAdapterError>,
+      ) =>
+        current.pipe(
+          Effect.flatMap((runtime) => call(runtime).pipe(Effect.mapError(callError))),
+          Effect.map(paths.toProject),
+        );
+
+      const selection = Effect.fnUntraced(function* (requested: ModelSelection) {
+        if (!(yield* sharesModel({ instanceId, model: requested.model }))) {
+          return yield* new PoolCallError({
+            detail: `${member.label} no longer shares ${requested.model} with the pool.`,
+          });
+        }
+        return { ...requested, instanceId };
+      });
+      const runtimePolicy = Effect.fnUntraced(function* (policy: PoolRunPolicy) {
+        if (isRuntimeModeAbove(policy.runtimeMode, maxRuntimeMode)) {
+          return yield* new PoolCallError({
+            detail: `${managedPolicy?.organization ?? member.label} doesn't allow this access mode on ${member.label}.`,
+          });
+        }
+        return {
+          runtimeMode: policy.runtimeMode,
+          interactionMode: policy.interactionMode,
+          cwd: copy.root,
+          ...(maxRuntimeMode === undefined ? {} : { maxRuntimeMode }),
+        } satisfies ProviderAdapterRuntimePolicy;
+      });
+      /** What a call names besides its own input: checked here, never taken from the caller. */
+      const checked = Effect.fnUntraced(function* (input: {
+        readonly modelSelection?: ModelSelection | undefined;
+        readonly policy?: PoolRunPolicy | undefined;
+      }) {
+        return {
+          ...(input.modelSelection === undefined
+            ? {}
+            : { modelSelection: yield* selection(input.modelSelection) }),
+          ...(input.policy === undefined
+            ? {}
+            : { runtimePolicy: yield* runtimePolicy(input.policy) }),
+        };
+      });
+      const withoutUndefined = <Input extends object>(input: Input) =>
+        Object.fromEntries(Object.entries(input).filter(([, value]) => value !== undefined)) as {
+          [Key in keyof Input]: Exclude<Input[Key], undefined>;
+        };
+
+      const mcpSessions = yield* Layer.build(McpProviderSessions.layer).pipe(
+        Effect.map((built) => Context.get(built, McpProviderSessions.McpProviderSessions)),
+        // T3's own tools ask on the project's machine. Only the agent's adapter shows it here.
+        Effect.map((own) =>
+          McpProviderSessions.McpProviderSessions.of({
+            ...own,
+            findApprovalRequest: Effect.fnUntraced(function* (thread, message) {
+              return yield* session.call.findApprovalRequest({ threadId: thread, message }).pipe(
+                Effect.map((found) => (found === null ? undefined : withoutUndefined(found))),
+                Effect.orElseSucceed(() => undefined),
+              );
+            }),
+            answerApprovalRequests: Effect.fnUntraced(function* (thread, message, approved) {
+              yield* session.call
+                .answerApprovalRequests({ threadId: thread, message, approved })
+                .pipe(Effect.ignore);
+            }),
+          }),
+        ),
+      );
+
+      const openSession: Calls["openSession"] = Effect.fnUntraced(function* (input) {
+        if (live !== undefined) {
+          return yield* new PoolCallError({ detail: "The agent's session is already open." });
+        }
+        const modelSelection = yield* selection(input.modelSelection);
+        const policy = yield* runtimePolicy(input.policy);
+        const setup = yield* membership.setup.pipe(Effect.orElseSucceed(() => []));
+        const servers = server.serve(input.mcpServers);
+        const t3 = servers.find(({ name }) => name === "t3-code");
+        const others = servers.filter((other) => other !== t3);
+        const authorization = (from: typeof server.project) =>
+          from.transport.type === "http"
+            ? {
+                endpoint: from.transport.url,
+                authorizationHeader: from.transport.headers[0]?.value ?? "",
+              }
+            : { endpoint: "", authorizationHeader: "" };
+        yield* mcpSessions.set({
+          environmentId: session.peer,
+          threadId,
+          providerSessionId: input.providerSessionId,
+          providerInstanceId: instanceId,
+          ...authorization(t3 ?? server.project),
+          browserToolsAvailable: input.mcpCapabilities.includes("preview"),
+          capabilities: new Set(input.mcpCapabilities),
+          tools: {
+            servers: [server.project, ...others],
+            disabledSkills: [],
+            fingerprint: input.mcpServers.join("\n"),
+          },
+        });
+        const adapter = yield* agent
+          .start({
+            instance,
+            executable: executable.value,
+            confined,
+            setup,
+            instructions: projectInstructions({
+              ...input.project,
+              readsFiles: agent.readsFiles,
+              shared: Option.fromNullishOr(
+                setup
+                  .flatMap((entry) => (entry.kind === "instructions" ? [entry.text.trim()] : []))
+                  .find((text) => text !== ""),
+              ),
+            }),
+            onContinuation,
+          })
+          .pipe(
+            Effect.provideContext(agentContext),
+            Effect.provideService(McpProviderSessions.McpProviderSessions, mcpSessions),
+            Scope.provide(scope),
+          );
+        const { resumeFromSession, initialNativeThreadId } = paths.toCopy(input);
+        const runtime = yield* adapter
+          .openSession({
+            threadId,
+            providerSessionId: input.providerSessionId,
+            modelSelection,
+            runtimePolicy: policy,
+            initialTurnAllowsPromptSuggestions: input.promptSuggestions,
+            promptSuggestions: Effect.succeed(input.promptSuggestions),
+            ...(resumeFromSession === undefined ? {} : { resumeFromSession }),
+            ...(initialNativeThreadId === undefined ? {} : { initialNativeThreadId }),
+          })
+          .pipe(Effect.mapError(callError), Scope.provide(scope));
+        live = runtime;
+        yield* pump(runtime);
+        return paths.toProject({
+          providerSession: {
+            ...runtime.providerSession,
+            capabilities: withoutForks(runtime.providerSession.capabilities),
+          },
+          supportsCompaction: runtime.compactThread !== undefined,
+          supportsResumeTurn: runtime.resumeTurn !== undefined,
+          canResumeAfterRestart: runtime.canResumeAfterRestart,
+          backgroundTasksEndWithProcess: runtime.backgroundTasksEndWithProcess,
+          closeSessionOnStop: runtime.closeSessionOnStop,
+          compactionRequiresUnpinnedHead: runtime.compactionRequiresUnpinnedHead,
+          prefersMessageReferences: runtime.prefersMessageReferences,
+          reportsSteerAcceptance: runtime.reportsSteerAcceptance,
+        });
+      });
+
+      const turnMessage = (message: TurnMessage) => withoutUndefined(message);
+
+      const startTurn: Calls["startTurn"] = Effect.fnUntraced(function* (input) {
+        const runtime = yield* current;
+        const { kind, awaitsPromptOffer, bareCommand, policy, ...turn } = paths.toCopy(input);
+        const modelSelection = yield* selection(turn.modelSelection);
+        const policyHere = yield* runtimePolicy(policy);
+        yield* copy.beforeTurn.pipe(
+          Effect.mapError((error) => new PoolCallError({ detail: error.message })),
+        );
+        const { runId, providerThread } = turn;
+        const run = {
+          ...withoutUndefined(turn),
+          threadId,
+          modelSelection,
+          runtimePolicy: policyHere,
+          message: turnMessage(turn.message),
+          ...(awaitsPromptOffer
+            ? {
+                onPromptOffer: session.call.offerPrompt({ runId }).pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new ProviderAdapterTurnStartError({
+                        driver: runtime.driver,
+                        threadId,
+                        providerThreadId: providerThread.id,
+                        runId,
+                        cause,
+                        refusedBeforePrompt: true,
+                      }),
+                  ),
+                ),
+              }
+            : {}),
+          ...(bareCommand === undefined
+            ? {}
+            : {
+                bareCommand: {
+                  text: bareCommand,
+                  onSend: session.call.bareCommandSent({ runId }).pipe(Effect.ignore),
+                },
+              }),
+          readLatestProviderTurnOrdinal: (
+            of: Parameters<typeof session.call.latestProviderTurnOrdinal>[0],
+          ) => session.call.latestProviderTurnOrdinal(of).pipe(Effect.orElseSucceed(() => 0)),
+        } as Parameters<ProviderAdapterSessionRuntime["startTurn"]>[0];
+        const start =
+          kind === "start"
+            ? runtime.startTurn(run)
+            : kind === "compact"
+              ? runtime.compactThread?.(run)
+              : runtime.resumeTurn?.({ ...run, messageId: run.message.messageId });
+        if (start === undefined) {
+          return yield* new PoolCallError({ detail: `${agent.name} doesn't support this.` });
+        }
+        yield* start.pipe(Effect.mapError(callError));
+      });
+
+      const calls: Calls = {
+        openSession,
+        startTurn,
+        claimContinuation,
+        settleContinuation,
+        ensureThread: Effect.fnUntraced(function* (input) {
+          const { policy: _policy, modelSelection: _selection, ...thread } = paths.toCopy(input);
+          const modelSelection = yield* selection(input.modelSelection);
+          const policy = yield* runtimePolicy(input.policy);
+          return yield* answer((runtime) =>
+            runtime.ensureThread({
+              ...withoutUndefined(thread),
+              threadId,
+              modelSelection,
+              runtimePolicy: policy,
+              providerSessionId: runtime.providerSessionId,
+            }),
+          );
+        }),
+        resumeThread: Effect.fnUntraced(function* (input) {
+          const { policy: _policy, modelSelection: _selection, ...thread } = paths.toCopy(input);
+          const allowed = yield* checked(input);
+          return yield* answer((runtime) =>
+            runtime.resumeThread({ ...withoutUndefined(thread), ...allowed, threadId }),
+          );
+        }),
+        steerTurn: Effect.fnUntraced(function* (input) {
+          const { modelSelection: _selection, message, ...turn } = paths.toCopy(input);
+          const allowed = yield* checked({ modelSelection: input.modelSelection });
+          yield* answer((runtime) =>
+            runtime.steerTurn({
+              ...withoutUndefined(turn),
+              ...allowed,
+              threadId,
+              message: turnMessage(message),
+            } as Parameters<typeof runtime.steerTurn>[0]),
+          );
+        }),
+        interruptTurn: (input) =>
+          answer((runtime) => runtime.interruptTurn(withoutUndefined(paths.toCopy(input)))),
+        respondToRuntimeRequest: (input) =>
+          answer((runtime) =>
+            runtime.respondToRuntimeRequest(withoutUndefined(paths.toCopy(input))),
+          ),
+        readThreadSnapshot: (input) =>
+          answer((runtime) => runtime.readThreadSnapshot(paths.toCopy(input))),
+        rollbackThread: (input) =>
+          answer((runtime) =>
+            runtime.rollbackThread(
+              withoutUndefined(paths.toCopy(input)) as Parameters<typeof runtime.rollbackThread>[0],
+            ),
+          ),
+        forkThread: () =>
+          Effect.fail(new PoolCallError({ detail: "Forking isn't supported for pooled agents." })),
+        hasPendingBackgroundWork: ({ providerThread, includeSubagents }) =>
+          answer((runtime) =>
+            providerThread === undefined
+              ? (runtime.hasPendingBackgroundWork ?? Effect.succeed(false))
+              : (runtime.hasPendingBackgroundWorkForThread?.(
+                  paths.toCopy(providerThread),
+                  includeSubagents === undefined ? undefined : { includeSubagents },
+                ) ?? Effect.succeed(false)),
+          ),
+      };
+      return {
+        calls,
+        receive: (message) => {
+          if (message.type === "attachment") return Effect.void;
+          if (message.type !== "mcp") {
+            return copy
+              .receive(message)
+              .pipe(Effect.catchTags({ ProjectSyncError: (error) => Effect.fail(failed(error)) }));
+          }
+          return Effect.sync(() => {
+            const heard: unknown = paths.toCopy(message.message);
+            if (typeof heard === "object" && heard !== null && !Array.isArray(heard)) {
+              server.deliver(message.server, heard as Parameters<typeof server.deliver>[1]);
+            }
+          });
+        },
+      };
+    },
+  );
+
+  // ── Announcing ───────────────────────────────────────────────────
+
+  /** Passed sandbox checks by instance, program and version. A failed one is tried again. */
+  const checks = new Map<string, AgentSandbox.AgentCheck>();
+
+  const describe = Effect.fnUntraced(function* (
+    instanceId: ProviderInstanceId,
+    version: string | null,
+  ) {
+    const resolved = yield* logins.resolve(instanceId);
+    const blocked = (
+      reason: NonNullable<Shareable["blockedBy"]>["reason"],
+      message: string,
+    ): Shareable => ({ instanceId, blockedBy: { reason, message } });
+    if (Option.isNone(resolved)) {
+      return blocked("agent_not_supported", "This agent can't be shared yet.");
+    }
+    const executable = yield* logins.executable(resolved.value);
+    // Its own provider settings already say that it isn't installed.
+    if (Option.isNone(executable)) return undefined;
+    const key = [instanceId, executable.value, version].join("\n");
+    let check = checks.get(key);
+    if (check === undefined) {
+      const checked = yield* sandbox
+        .check(installationOf(resolved.value, executable.value))
+        .pipe(Effect.result);
+      if (checked._tag === "Failure") {
+        const { reason, message } = checked.failure;
+        return blocked(
+          reason === "platform" || reason === "agent_not_supported" ? reason : "sandbox_setup",
+          message,
+        );
+      }
+      check = checked.success;
+      checks.set(key, check);
+    }
+    return check.signedIn && !(yield* logins.isExpired(instanceId))
+      ? { instanceId, blockedBy: null }
+      : blocked("signed_out", `Sign in to ${resolved.value.agent.name} for the pool to share it.`);
+  });
+
+  const announce = Effect.fn("PoolAgentHost.announce")(function* () {
+    const sharedModels = (yield* self)?.sharedModels ?? [];
+    const shareable: Array<Shareable> = [];
+    const shared: Array<PoolSharedAgent> = [];
+    for (const local of yield* instances.listInstances) {
+      const { instanceId, driverKind } = local;
+      const provider = yield* local.snapshot.getSnapshot;
+      if (!local.enabled || provider.hostedOn !== undefined) continue;
+      const described = yield* describe(instanceId, provider.version);
+      if (described === undefined) continue;
+      shareable.push(described);
+      const models = new Set(
+        sharedModels.flatMap((held) => (held.instanceId === instanceId ? [held.model] : [])),
+      );
+      if (described.blockedBy !== null || models.size === 0) continue;
+      const capabilities = yield* local.orchestrationAdapter.getCapabilities().pipe(Effect.option);
+      if (Option.isNone(capabilities)) continue;
+      shared.push({
+        instanceId,
+        driver: driverKind,
+        capabilities: withoutForks(capabilities.value),
+        provider: {
+          displayName: provider.displayName,
+          iconUrl: provider.iconUrl,
+          version: provider.version,
+          // The pool's own sign-in decides, whatever the state of the user's.
+          status: "ready",
+          message: undefined,
+          models: provider.models.filter(({ slug }) => models.has(slug)),
+          subProviders: provider.subProviders,
+          showInteractionModeToggle: provider.showInteractionModeToggle,
+          reportsContextWindow: provider.reportsContextWindow,
+          supportsConversationRollback: provider.supportsConversationRollback,
+        },
+      });
+    }
+    return { shareable, shared };
+  });
+
+  const instanceChanges = Stream.unwrap(
+    Effect.map(instances.subscribeChanges, (subscription) =>
+      Stream.concat(Stream.succeed(undefined), Stream.fromSubscription(subscription)),
+    ),
+  );
+  const announceChanges = Stream.mergeAll<unknown, never, never>(
+    [
+      membership.stateChanges.pipe(
+        Stream.map((state) =>
+          JSON.stringify(
+            PoolMembership.activeMember(Option.getOrNull(state), membership.self)?.sharedModels,
+          ),
+        ),
+        Stream.changes,
+      ),
+      logins.changes.pipe(Stream.tap(() => Effect.sync(() => checks.clear()))),
+      instanceChanges.pipe(
+        Stream.mapEffect(() => instances.listInstances),
+        Stream.switchMap((list) =>
+          Stream.mergeAll(
+            list.map(({ snapshot }) => snapshot.streamChanges),
+            { concurrency: "unbounded" },
+          ),
+        ),
+      ),
+    ],
+    { concurrency: "unbounded" },
+  ).pipe(
+    Stream.debounce("200 millis"),
+    Stream.mapEffect(() => announce()),
+    Stream.changesWith((left, right) => JSON.stringify(left) === JSON.stringify(right)),
+    Stream.runForEach(({ shareable, shared }) =>
+      Effect.andThen(
+        membership.reportShareableAgents(shareable),
+        connection.announceAgents(shared),
+      ),
+    ),
+  );
+
+  /** Copies of a machine's projects don't outlive its membership. */
+  const discardLeftCopies = Effect.suspend(() => {
+    let members = new Set<EnvironmentId>();
+    const discard = (project: EnvironmentId) =>
+      sync
+        .discardCopiesOf(project)
+        .pipe(Effect.catch((error) => Effect.logWarning(error.message, error)));
+    const follow = Effect.fnUntraced(function* (state: PoolState | null) {
+      const active = (state?.members ?? []).filter((member) => !member.removed);
+      const next = new Set(active.map(({ environmentId }) => environmentId));
+      const gone = new Set(
+        (state?.members ?? []).flatMap((member) => (member.removed ? [member.environmentId] : [])),
+      );
+      for (const held of members) if (!next.has(held)) gone.add(held);
+      members = next;
+      yield* Effect.forEach(gone, discard, { discard: true });
+    });
+    return membership.stateChanges.pipe(
+      Stream.runForEach((state) => follow(Option.getOrNull(state))),
+    );
+  });
+
+  const hosting = Effect.gen(function* () {
+    yield* Effect.addFinalizer(() => membership.reportShareableAgents([]));
+    yield* announceChanges.pipe(Effect.forkScoped);
+    return yield* connection.host({
+      open,
+      discardCopy: (copy) =>
+        sync
+          .discardCopy(copy)
+          .pipe(Effect.catch((error) => Effect.logWarning(error.message, error))),
+    });
+  }).pipe(Effect.scoped);
+
+  return PoolAgentHost.of({
+    open,
+    run: Effect.gen(function* () {
+      yield* discardLeftCopies.pipe(Effect.forkScoped);
+      yield* membership.stateChanges.pipe(
+        Stream.map(Option.isSome),
+        Stream.changes,
+        Stream.switchMap((joined) => (joined ? Stream.fromEffect(hosting) : Stream.empty)),
+        Stream.runDrain,
+      );
+      return yield* Effect.never;
+    }),
+  });
+});
+
+export const layer = Layer.effect(PoolAgentHost, make);
+
+/** Hosts for as long as the server runs, once it has started. */
+export const layerRunning = Layer.effectDiscard(
+  Effect.flatMap(PoolAgentHost, (host) => forkParked(host.run)),
+);

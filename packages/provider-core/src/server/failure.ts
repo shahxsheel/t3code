@@ -182,6 +182,12 @@ function curatedCauseMessages(cause: unknown): {
         case "CodexGoalObjectiveTooLongError":
         case "CodexAppServerUnresponsiveError":
         case "CodexAppServerRetiredError":
+        case "PoolCallError":
+        case "PoolHostUnreachableError":
+        case "PoolNotJoinedError":
+        case "PoolSessionEndedError":
+        case "PoolVersionMismatchError":
+        case "ProjectSyncError":
         case "ProviderSetupError":
         case "ProviderAdapterThreadInUseError":
         case "ProviderCompactionUnsupportedError":

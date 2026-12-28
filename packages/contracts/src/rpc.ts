@@ -702,6 +702,12 @@ export const WS_METHODS = {
   agentPoolEditSetup: "agentPool.editSetup",
   agentPoolSaveSecret: "agentPool.saveSecret",
   agentPoolApproveServer: "agentPool.approveServer",
+  agentPoolAuthStart: "agentPool.auth.start",
+  agentPoolAuthRespond: "agentPool.auth.respond",
+  agentPoolAuthComplete: "agentPool.auth.complete",
+  agentPoolAuthCancel: "agentPool.auth.cancel",
+  agentPoolAuthLogout: "agentPool.auth.logout",
+  agentPoolAuthSubscribe: "agentPool.auth.subscribe",
   serverGetSettings: "server.getSettings",
   serverUpdateSettings: "server.updateSettings",
   serverDiscoverSourceControl: "server.discoverSourceControl",
@@ -1263,6 +1269,44 @@ const WsAgentPoolSaveSecretRpc = Rpc.make(WS_METHODS.agentPoolSaveSecret, {
 const WsAgentPoolApproveServerRpc = Rpc.make(WS_METHODS.agentPoolApproveServer, {
   payload: PoolApproveServerInput,
   error: agentPoolError,
+});
+
+// Apart from `provider.auth.*`, so no server mistakes the pool's sign-in for the user's own.
+const WsAgentPoolAuthStartRpc = Rpc.make(WS_METHODS.agentPoolAuthStart, {
+  payload: ProviderAuthStartInput,
+  success: ProviderAuthState,
+  error: ProviderSetupRpcError,
+});
+
+const WsAgentPoolAuthRespondRpc = Rpc.make(WS_METHODS.agentPoolAuthRespond, {
+  payload: ProviderAuthRespondInput,
+  success: ProviderAuthState,
+  error: ProviderSetupRpcError,
+});
+
+const WsAgentPoolAuthCompleteRpc = Rpc.make(WS_METHODS.agentPoolAuthComplete, {
+  payload: ProviderAuthCompleteInput,
+  success: ProviderAuthState,
+  error: ProviderSetupRpcError,
+});
+
+const WsAgentPoolAuthCancelRpc = Rpc.make(WS_METHODS.agentPoolAuthCancel, {
+  payload: ProviderAuthCancelInput,
+  success: ProviderAuthState,
+  error: ProviderSetupRpcError,
+});
+
+const WsAgentPoolAuthLogoutRpc = Rpc.make(WS_METHODS.agentPoolAuthLogout, {
+  payload: ProviderSetupInput,
+  success: ProviderAuthState,
+  error: ProviderSetupRpcError,
+});
+
+const WsAgentPoolAuthSubscribeRpc = Rpc.make(WS_METHODS.agentPoolAuthSubscribe, {
+  payload: ProviderSetupInput,
+  success: ProviderAuthState,
+  error: ProviderSetupRpcError,
+  stream: true,
 });
 
 const WsPeerLinksAnswerRequestRpc = Rpc.make(WS_METHODS.peerLinksAnswerRequest, {
@@ -2964,6 +3008,12 @@ export const WsRpcGroup = RpcGroup.make(
   WsAgentPoolEditSetupRpc,
   WsAgentPoolSaveSecretRpc,
   WsAgentPoolApproveServerRpc,
+  WsAgentPoolAuthStartRpc,
+  WsAgentPoolAuthRespondRpc,
+  WsAgentPoolAuthCompleteRpc,
+  WsAgentPoolAuthCancelRpc,
+  WsAgentPoolAuthLogoutRpc,
+  WsAgentPoolAuthSubscribeRpc,
   WsServerDiscoverSourceControlRpc,
   WsServerCheckSecretSourceRpc,
   WsServerSearchAcpRegistryRpc,

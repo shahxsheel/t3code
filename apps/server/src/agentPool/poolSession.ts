@@ -21,7 +21,11 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
-import { type PoolSession, PoolSessionEndedError } from "./PoolConnection.ts";
+import {
+  type PoolSession,
+  PoolSessionEndedError,
+  type PoolSessionEnder,
+} from "./PoolConnection.ts";
 
 /** Acknowledging this often keeps a sender of many small messages from holding all of them. */
 const ACK_EVERY_MESSAGES = 16;
@@ -93,7 +97,7 @@ export const makePoolSession = Effect.fnUntraced(function* <
   /** Calls what the other machine answers. `Client` is the same with the session's own error. */
   readonly client: Effect.Effect<object, never, RpcClient.Protocol | Scope.Scope>;
   readonly answer: (calls: Calls) => Effect.Effect<never, never, RpcServer.Protocol>;
-  readonly start: (session: PoolSession<Outgoing, Client>) => Effect.Effect<
+  readonly start: (session: PoolSession<Outgoing, Client> & PoolSessionEnder) => Effect.Effect<
     {
       readonly calls: Calls;
       readonly receive: (message: Incoming) => Effect.Effect<void, PoolSessionEndedError>;
@@ -244,7 +248,7 @@ export const makePoolSession = Effect.fnUntraced(function* <
     }),
   );
 
-  const session: PoolSession<Outgoing, Client> = {
+  const session: PoolSession<Outgoing, Client> & PoolSessionEnder = {
     sessionId: input.sessionId,
     threadId: input.threadId,
     peer: input.peer,
@@ -253,6 +257,7 @@ export const makePoolSession = Effect.fnUntraced(function* <
     settled,
     connected: SubscriptionRef.changes(connected),
     ended: Deferred.await(over),
+    end: (error) => Effect.sync(() => end(error, true)),
   };
 
   // ── Receiving ────────────────────────────────────────────────────

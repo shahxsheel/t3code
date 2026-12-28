@@ -279,6 +279,8 @@ export const PoolSessionEndReason = Schema.Literals([
   "ended",
   "not_shared",
   "agent_not_supported",
+  /** The agent's own sign-in for the pool is missing or has expired. */
+  "signed_out",
   "sandbox_unavailable",
   /** A command got past the sandbox and ran on the host. */
   "sandbox_breached",
@@ -433,8 +435,10 @@ export const PoolHostRpcs = RpcGroup.make(
         os: Schema.Literals(["darwin", "linux"]),
         shell: TrimmedNonEmptyString,
       }),
-      /** Servers the agent reaches through `mcp` messages. */
+      /** Servers the agent reaches through `mcp` messages. T3's own is `t3-code`. */
       mcpServers: Schema.Array(TrimmedNonEmptyString),
+      /** What `t3-code` offers this thread, which decides what the agent is told about it. */
+      mcpCapabilities: Schema.Array(TrimmedNonEmptyString),
       promptSuggestions: Schema.Boolean,
       resumeFromSession: Schema.optional(OrchestrationV2ProviderSession),
       initialNativeThreadId: Schema.optional(Schema.String),

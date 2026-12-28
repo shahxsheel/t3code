@@ -5,7 +5,6 @@ import type {
 import type { ProviderAdapter } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
-import type * as Scope from "effect/Scope";
 
 /** Everything the adapter emits carries the pooled instance's id and driver, not the host's own. */
 export class PooledProviderAdapter extends Context.Service<
@@ -19,6 +18,6 @@ export class PooledProviderAdapter extends Context.Service<
     readonly make: (input: {
       readonly instanceId: ProviderInstanceId;
       readonly hostedOn: ProviderInstanceHostedOn;
-    }) => Effect.Effect<ProviderAdapter["Service"], never, Scope.Scope>;
+    }) => Effect.Effect<ProviderAdapter["Service"]>;
   }
 >()("t3/agentPool/PooledProviderAdapter") {}

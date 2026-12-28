@@ -6,6 +6,7 @@ import {
   ProviderAdapterError,
   ProviderAdapterEvent,
 } from "@t3tools/provider-core/server/ProviderAdapter";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Struct from "effect/Struct";
 
@@ -27,5 +28,12 @@ export const encodeProviderError = (error: ProviderAdapterError): Schema.Json =>
   );
 
 /** Some of these errors require a cause; the real one stays on the machine that raised it. */
-export const decodeProviderError = (wire: Schema.Json) =>
-  decodeError(Object.assign({ cause: "Reported by another machine." }, wire));
+export const decodeProviderError = (
+  wire: Schema.Json,
+  cause: unknown = "Reported by another machine.",
+) =>
+  decodeError(Object.assign({ cause: "" }, wire)).pipe(
+    Effect.map((error) =>
+      Object.defineProperty(error, "cause", { value: cause, configurable: true, writable: true }),
+    ),
+  );

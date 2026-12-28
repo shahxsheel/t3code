@@ -161,12 +161,12 @@ function PoolBusyDialog({
                 task,
               );
               const age = poolTaskAge(task.since, now, m);
-              const values = { agent, model, machine: task.machineLabel, age };
+              const machine = task.machineLabel;
               return (
                 <li key={task.taskId} className="wrap-anywhere">
                   {task.state === "waiting"
-                    ? gt`${values.agent}, ${values.model}, for ${values.machine}, waiting ${values.age}`
-                    : gt`${values.agent}, ${values.model}, for ${values.machine}, ${values.age}`}
+                    ? gt`${{ agent }}, ${{ model }}, for ${{ machine }}, waiting ${{ age }}`
+                    : gt`${{ agent }}, ${{ model }}, for ${{ machine }}, ${{ age }}`}
                 </li>
               );
             })}

@@ -64,6 +64,25 @@ const ProviderAuthTerminal = lazy(() => import("./ProviderAuthTerminal"));
 
 type AccountAction = "start" | "open" | "respond" | "callback" | "cancel" | "signOut";
 
+/** Where an account row signs in: the agent's own login, or the one the agent pool keeps. */
+export type ProviderSignInCommands = Readonly<{
+  state: typeof serverEnvironment.providerAuthState;
+  start: typeof serverEnvironment.startProviderAuth;
+  respond: typeof serverEnvironment.respondProviderAuth;
+  complete: typeof serverEnvironment.completeProviderAuth;
+  cancel: typeof serverEnvironment.cancelProviderAuth;
+  signOut: typeof serverEnvironment.logoutProviderAuth;
+}>;
+
+const OWN_SIGN_IN: ProviderSignInCommands = {
+  state: serverEnvironment.providerAuthState,
+  start: serverEnvironment.startProviderAuth,
+  respond: serverEnvironment.respondProviderAuth,
+  complete: serverEnvironment.completeProviderAuth,
+  cancel: serverEnvironment.cancelProviderAuth,
+  signOut: serverEnvironment.logoutProviderAuth,
+};
+
 /** A key the provider can use in place of a sign-in. */
 export interface SignInKeyChoice {
   /** Such as "Use API key". */
@@ -89,6 +108,11 @@ export function ProviderAuthenticationSection({
   readOnly,
   justInstalled = false,
   signInKey,
+  commands: signIn = OWN_SIGN_IN,
+  title,
+  signOutQuestion,
+  signOutWhenUnknown = false,
+  signedOutText,
 }: {
   readonly environmentId: EnvironmentId;
   readonly environmentLabel: string;
@@ -98,17 +122,26 @@ export function ProviderAuthenticationSection({
   /** The program was installed, which the provider's own next check has yet to report. */
   readonly justInstalled?: boolean;
   readonly signInKey?: SignInKeyChoice | undefined;
+  readonly commands?: ProviderSignInCommands;
+  /** Defaults to "Account". */
+  readonly title?: string;
+  /** What a sign-out asks first. */
+  readonly signOutQuestion?: string;
+  /** Where the environment can't tell whether there is a sign-in, so signing out stays offered. */
+  readonly signOutWhenUnknown?: boolean;
+  /** What the row says while signed out, when signing in does something other than use it here. */
+  readonly signedOutText?: string;
 }) {
   const m = useMessages();
   const gt = useGT();
   const target = { environmentId, input: { instanceId } };
-  const query = useEnvironmentQuery(serverEnvironment.providerAuthState(target), useMessages());
+  const query = useEnvironmentQuery(signIn.state(target), useMessages());
   const commands = { reportFailure: false, reportDefect: false };
-  const start = useAtomCommand(serverEnvironment.startProviderAuth, commands);
-  const respond = useAtomCommand(serverEnvironment.respondProviderAuth, commands);
-  const complete = useAtomCommand(serverEnvironment.completeProviderAuth, commands);
-  const cancel = useAtomCommand(serverEnvironment.cancelProviderAuth, commands);
-  const logout = useAtomCommand(serverEnvironment.logoutProviderAuth, commands);
+  const start = useAtomCommand(signIn.start, commands);
+  const respond = useAtomCommand(signIn.respond, commands);
+  const complete = useAtomCommand(signIn.complete, commands);
+  const cancel = useAtomCommand(signIn.cancel, commands);
+  const logout = useAtomCommand(signIn.signOut, commands);
   const [draft, setDraft] = useState({ id: "", values: {} as Record<string, string> });
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState<AccountAction | null>(null);
@@ -266,7 +299,9 @@ export function ProviderAuthenticationSection({
   }
 
   async function signOut() {
-    const question = gt`Sign out of ${{ provider: name }} on ${{ environment: environmentLabel }}? This stops running threads that share this sign-in. Thread history is kept.`;
+    const question =
+      signOutQuestion ??
+      gt`Sign out of ${{ provider: name }} on ${{ environment: environmentLabel }}? This stops running threads that share this sign-in. Thread history is kept.`;
     const note = providerSignOutNote(provider, environmentLabel);
     const confirmed = await ensureLocalApi().dialogs.confirm(
       note === null ? question : `${question} ${m(note)}`,
@@ -284,7 +319,7 @@ export function ProviderAuthenticationSection({
 
   return (
     <SettingsRow
-      title={gt`Account`}
+      title={title ?? gt`Account`}
       description={
         email ? (
           <span className="flex min-w-0 items-baseline gap-1 whitespace-nowrap">
@@ -293,7 +328,11 @@ export function ProviderAuthenticationSection({
             </T>
           </span>
         ) : (
-          <SignInStatus busy={showsProgress}>{accountDescription}</SignInStatus>
+          <SignInStatus busy={showsProgress}>
+            {signedOutText !== undefined && !active && provider.auth.status === "unauthenticated"
+              ? signedOutText
+              : accountDescription}
+          </SignInStatus>
         )
       }
       status={
@@ -360,13 +399,15 @@ export function ProviderAuthenticationSection({
           ) : undefined
         ) : (
           <>
-            {signedIn ? (
+            {signedIn || (signOutWhenUnknown && provider.auth.status === "unknown") ? (
               <ProviderAccountMenu
                 switchLabel={
                   provider.setup?.canAuthenticate !== false && canStart
-                    ? usesCredentials
-                      ? gt`Reconnect`
-                      : gt`Switch account`
+                    ? !signedIn
+                      ? gt`Sign in`
+                      : usesCredentials
+                        ? gt`Reconnect`
+                        : gt`Switch account`
                     : null
                 }
                 methods={methods}

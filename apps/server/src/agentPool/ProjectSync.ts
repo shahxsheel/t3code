@@ -56,6 +56,7 @@ import {
   locateChanges,
   isLeftOutPath,
   isLoss,
+  isMissing,
   type LeftOutReason,
   type Manifest,
   PathSpellings,
@@ -654,6 +655,12 @@ const projectSession = Effect.fn("ProjectSync.projectSession")(function* (input:
   yield* watchAttached(
     tree.root,
     changes,
+    {
+      synced: Effect.sync(() => [...advertised.keys()].filter((path) => !late.has(path))),
+      ignored: (paths) =>
+        git.ignored(files.repositories(), paths).pipe(Effect.mapError((cause) => syncError(cause))),
+      io,
+    },
     Effect.fnUntraced(function* (paths, everything) {
       const look = Effect.gen(function* () {
         const visible = yield* scanChanged(
@@ -888,6 +895,7 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
         .pipe(Effect.mapError((cause) => syncError(cause)));
       for (const path of listing.unsupported) leftOut.add(path, "unsupported_name");
       return yield* longIo(async (signal) => {
+        for (const path of listing.strays) tree.removeStray(path);
         const paths: PoolRelativePath[] = [];
         for (const { path, directory } of listing.paths) {
           if (!directory) paths.push(path);
@@ -1004,7 +1012,7 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
     for (const path of yield* longIo((signal) => snapshot.lost(baseline, signal))) {
       if (!manifest.has(path) || blocked.has(path)) continue;
       const { file } = yield* io(() => snapshot.inspect(path), path);
-      if (isLoss(baseline.get(path), file)) update({ path, file });
+      if (isMissing(baseline.get(path), file)) update({ path, file });
     }
     const wanted = new Map<PoolContentHash, number>();
     for (const path of locateChanges(baseline, manifest, () => false)) {
@@ -1012,7 +1020,7 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
       if (file?.type === "file") wanted.set(file.hash, file.size);
     }
     yield* io(async () => {
-      const retained = new Set<string>();
+      const retained = new Set<string>(snapshot.stored());
       for (const file of [...manifest.values(), ...baseline.values(), ...editBases.values()]) {
         if (file?.type === "file") retained.add(file.hash);
       }
@@ -1155,6 +1163,14 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
   yield* watchAttached(
     tree.root,
     changes,
+    {
+      synced: readyEffect.pipe(
+        Effect.map(() => [...baseline.keys()].filter((path) => !isLate(path))),
+      ),
+      ignored: (paths) =>
+        git.ignored([repository], paths).pipe(Effect.mapError((cause) => syncError(cause))),
+      io,
+    },
     Effect.fnUntraced(function* (paths, everything) {
       yield* readyEffect;
       const look = Effect.gen(function* () {

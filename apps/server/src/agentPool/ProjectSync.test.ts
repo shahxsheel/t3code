@@ -518,36 +518,46 @@ it.live("refuses a copy that lost its files before deleting any, and starts it o
         yield* disk(() => NodeFSP.mkdir(source));
         for (let index = 0; index < 400; index++) yield* write(source, `${index}`, `${index}`);
         const all = yield* names(source);
-        yield* Effect.scoped(
-          Effect.gen(function* () {
-            const session = yield* pair(root);
-            yield* disk(() =>
-              NodeFSP.rm(NodePath.join(session.copy.root, "src"), { recursive: true }),
-            );
-            // The copy waits for an answer that never comes.
-            const refusal = yield* Effect.raceFirst(
-              session.copy.flush,
-              session.toProject.failed,
-            ).pipe(Effect.exit);
-            assert.isTrue(Exit.isFailure(refusal));
-            const later = yield* session.project
-              .receive({
-                type: "files",
-                changes: [{ path: poolPath("src/0"), base: contentOf("0"), file: null }],
-                losses: 1,
-              })
-              .pipe(Effect.flip);
-            assert.equal(later._tag === "ProjectSyncError" && later.reason, "mass_deletion");
-            assert.deepEqual(yield* names(source), all);
-          }),
-        );
-        yield* Effect.scoped(
-          Effect.gen(function* () {
-            const session = yield* pair(root);
-            yield* session.settle;
-            assert.deepEqual(yield* names(NodePath.join(session.copy.root, "src")), all);
-          }),
-        );
+        // At once, so the copy's watcher can't send a part of it first.
+        const aside = (name: string) => NodePath.join(NodePath.dirname(root), name);
+        const deleted = (copy: string) => NodeFSP.rename(copy, aside("deleted"));
+        const linked = async (copy: string) => {
+          await NodeFSP.mkdir(aside("links"));
+          for (const name of all) await NodeFSP.symlink("elsewhere", aside(`links/${name}`));
+          await NodeFSP.rename(copy, aside("replaced"));
+          await NodeFSP.rename(aside("links"), copy);
+        };
+        for (const lose of [deleted, linked]) {
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const session = yield* pair(root);
+              yield* disk(() => lose(NodePath.join(session.copy.root, "src")));
+              const refusal = yield* session.copy.flush.pipe(
+                Effect.andThen(session.toProject.settled),
+                Effect.raceFirst(session.toProject.failed),
+                Effect.exit,
+              );
+              assert.isTrue(Exit.isFailure(refusal));
+              const later = yield* session.project
+                .receive({
+                  type: "files",
+                  changes: [{ path: poolPath("src/0"), base: contentOf("0"), file: null }],
+                  losses: 1,
+                })
+                .pipe(Effect.flip);
+              assert.equal(later._tag === "ProjectSyncError" && later.reason, "mass_deletion");
+              assert.deepEqual(yield* names(source), all);
+            }),
+          );
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const session = yield* pair(root);
+              yield* session.settle;
+              assert.deepEqual(yield* names(NodePath.join(session.copy.root, "src")), all);
+            }),
+          );
+        }
+        assert.equal(yield* read(source, "7"), "7");
         assert.deepEqual(yield* names(source), all);
       }),
     ),

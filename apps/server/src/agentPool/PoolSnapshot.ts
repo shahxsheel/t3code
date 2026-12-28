@@ -19,6 +19,7 @@ import {
   CorruptPoolBlob,
   entryUnchanged,
   fdChunks,
+  fitsEverywhere,
   hasCode,
   nameKey,
   pacer,
@@ -26,7 +27,7 @@ import {
   stillSame,
   type Leaf,
   type NameCache,
-  type NodeEntry,
+  type PoolFolder,
   type PoolTree,
   UnsafePoolPath,
 } from "./PoolFilesystem.ts";
@@ -155,8 +156,9 @@ export class PoolBlobs {
     try {
       await NodeFSP.writeFile(stage, data, { flag: "wx", mode: 0o600 });
       await NodeFSP.rename(stage, this.path(hash));
-    } finally {
+    } catch (error) {
       await NodeFSP.rm(stage, { force: true });
+      throw error;
     }
   }
 
@@ -203,10 +205,16 @@ export class PoolBlobs {
   }
 }
 
-/** Whether a change takes content away: a deletion, or a file left empty. */
-export function isLoss(base: PoolFile | null | undefined, file: PoolFile | null) {
+/** Whether a file is gone or was left empty, as after a crash. A link in its place is an edit. */
+export function isMissing(base: PoolFile | null | undefined, file: PoolFile | null) {
   if (!base || (base.type === "file" && base.size === 0)) return false;
   return file === null || (file.type === "file" && file.size === 0);
+}
+
+/** Whether a change takes content away. */
+export function isLoss(base: PoolFile | null | undefined, file: PoolFile | null) {
+  if (isMissing(base, file)) return true;
+  return base?.type === "file" && base.size > 0 && file?.type === "link";
 }
 
 export function setFile(manifest: Manifest, path: PoolRelativePath, file: PoolFile | null) {
@@ -217,6 +225,22 @@ export function setFile(manifest: Manifest, path: PoolRelativePath, file: PoolFi
 function generation(entry: Extract<Leaf, { kind: "file" }>) {
   const { dev, ino, mode, size, mtimeNs, ctimeNs } = entry.stat;
   return `${dev}/${ino}/${mode}/${size}/${mtimeNs}/${ctimeNs}`;
+}
+
+function nameOf(path: PoolRelativePath) {
+  return path.slice(path.lastIndexOf("/") + 1);
+}
+
+// Every open from the project's root costs one per folder on the way.
+function byFolder(paths: Iterable<PoolRelativePath>) {
+  const folders = new Map<string, PoolRelativePath[]>();
+  for (const path of paths) {
+    const parent = path.slice(0, Math.max(0, path.lastIndexOf("/")));
+    const children = folders.get(parent);
+    if (children) children.push(path);
+    else folders.set(parent, [path]);
+  }
+  return folders;
 }
 
 export class PoolSnapshot {
@@ -285,32 +309,30 @@ export class PoolSnapshot {
     const current: Manifest = new Map();
     const asked = new Map<PoolRelativePath, PoolRelativePath>();
     const kept = new Set<PoolRelativePath>();
-    const unread: PoolRelativePath[] = [];
     const names: NameCache = new Map();
     const pace = pacer(signal);
-    const folders = new Map<string, PoolRelativePath[]>();
-    for (const path of paths) {
-      const parent = path.slice(0, Math.max(0, path.lastIndexOf("/")));
-      const children = folders.get(parent);
-      if (children) children.push(path);
-      else folders.set(parent, [path]);
-    }
     const keep = (path: PoolRelativePath, reason: LeftOutReason) => {
       kept.add(path);
       leaveOut(path, reason);
     };
 
-    for (const [parent, children] of folders) {
+    for (const [parent, children] of byFolder(paths)) {
       await pace();
       const folder = this.tree.folder(parent);
       if (folder === "unreadable") for (const path of children) keep(path, "unreadable");
       if (!folder || folder === "unreadable") continue;
+      const unread: PoolRelativePath[] = [];
       try {
         for (const path of children) {
           await pace();
-          const entry = folder.entry(path.slice(parent ? parent.length + 1 : 0));
+          const name = nameOf(path);
+          const entry = folder.entry(name);
           closeEntry(entry);
           if (entry === null || entry.kind === "directory") continue;
+          if (!fitsEverywhere(name)) {
+            keep(path, "unsupported_name");
+            continue;
+          }
           if (entry.kind === "special") {
             keep(path, entry.unreadable ? "unreadable" : "not_a_file");
             continue;
@@ -329,57 +351,86 @@ export class PoolSnapshot {
             else unread.push(actual);
           }
         }
+
+        const iterator = unread[Symbol.iterator]();
+        const workers = await Promise.allSettled(
+          Array.from({ length: Math.min(24, unread.length) }, async () => {
+            for (let item = iterator.next(); !item.done; item = iterator.next()) {
+              const path = item.value;
+              await pace();
+              if ((this.#changing.get(path) ?? 0) > performance.now()) {
+                keep(path, "changing");
+                continue;
+              }
+              try {
+                const file =
+                  (await this.#readIn(folder, path, signal)) ??
+                  (await this.inspect(path, { signal })).file;
+                this.#changing.delete(path);
+                if (file) current.set(path, file);
+              } catch (error) {
+                if (isLeftOutPath(error)) keep(path, error.reason);
+                else if (isChangedPoolPath(error)) {
+                  this.#changing.set(path, performance.now() + RETRY_CHANGING_MS);
+                  keep(path, "changing");
+                } else throw error;
+              }
+            }
+          }),
+        );
+        for (const result of workers) if (result.status === "rejected") throw result.reason;
       } finally {
         folder.close();
       }
     }
-
-    const iterator = unread[Symbol.iterator]();
-    const workers = await Promise.allSettled(
-      Array.from({ length: Math.min(24, unread.length) }, async () => {
-        for (let item = iterator.next(); !item.done; item = iterator.next()) {
-          const path = item.value;
-          await pace();
-          if ((this.#changing.get(path) ?? 0) > performance.now()) {
-            keep(path, "changing");
-            continue;
-          }
-          try {
-            const { file } = await this.inspect(path, { signal });
-            this.#changing.delete(path);
-            if (file) current.set(path, file);
-          } catch (error) {
-            if (isLeftOutPath(error)) keep(path, error.reason);
-            else if (isChangedPoolPath(error)) {
-              this.#changing.set(path, performance.now() + RETRY_CHANGING_MS);
-              keep(path, "changing");
-            } else throw error;
-          }
-        }
-      }),
-    );
-    for (const result of workers) if (result.status === "rejected") throw result.reason;
     return { current, kept, asked };
+  }
+
+  /** Reads a file that is where it was listed and stays as it is. Leaves the rest to `inspect`. */
+  async #readIn(folder: PoolFolder, path: PoolRelativePath, signal: AbortSignal) {
+    const entry = folder.entry(nameOf(path));
+    try {
+      if (entry?.kind !== "file") return undefined;
+      const file = await this.blobs.capture(entry, signal);
+      if (!folder.unchanged(nameOf(path), entry)) return undefined;
+      this.#cache.set(path, { key: generation(entry), file });
+      return file;
+    } catch (error) {
+      if (isChangedPoolPath(error)) return undefined;
+      throw error;
+    } finally {
+      closeEntry(entry);
+    }
   }
 
   /** Known files that are gone or empty, told without reading any. */
   async lost(known: Manifest, signal: AbortSignal) {
     const lost: PoolRelativePath[] = [];
     const pace = pacer(signal);
-    for (const [path, file] of known) {
+    for (const [parent, children] of byFolder(known.keys())) {
       await pace();
-      let entry: NodeEntry | null = null;
+      const folder = this.tree.folder(parent);
+      if (folder === "unreadable") continue;
       try {
-        entry = this.tree.entry(path);
-        closeEntry(entry);
-      } catch (error) {
-        if (!isBlockedPoolPath(error)) throw error;
+        for (const path of children) {
+          await pace();
+          const file = known.get(path);
+          const entry = folder?.entry(nameOf(path)) ?? null;
+          closeEntry(entry);
+          const gone = entry === null || entry.kind === "directory";
+          const empty = entry?.kind === "file" && entry.stat.size === 0n;
+          if (gone || (empty && !(file?.type === "file" && file.size === 0))) lost.push(path);
+        }
+      } finally {
+        folder?.close();
       }
-      const gone = entry === null || entry.kind === "directory";
-      const empty = entry?.kind === "file" && entry.stat.size === 0n;
-      if (gone || (empty && !(file.type === "file" && file.size === 0))) lost.push(path);
     }
     return lost;
+  }
+
+  /** The content this holds for files it has read. A scan counts on finding it again. */
+  *stored() {
+    for (const { file } of this.#cache.values()) yield file.hash;
   }
 
   /** Files to read again soon although nothing may report another change to them. */

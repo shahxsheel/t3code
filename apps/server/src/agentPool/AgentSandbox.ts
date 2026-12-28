@@ -129,6 +129,8 @@ export interface ConfinedProjectAgent extends ConfinedAgent {
   readonly sessions: string;
 }
 
+type ConfinedProject = Omit<Parameters<AgentSandbox["Service"]["confine"]>[0], "installation">;
+
 /** Where the output of `claude setup-token` is kept. The other agents keep their login on disk. */
 export const claudeTokenSecret = (instanceId: ProviderInstanceId) =>
   `agent-pool-claude-token-${instanceId}`;
@@ -151,6 +153,8 @@ export class AgentSandbox extends Context.Service<
       readonly copyRoot: string;
       /** Port of the local, loopback-only MCP server for this agent. */
       readonly loopbackPort: number;
+      /** A folder every launch can read and none can change. */
+      readonly attachmentsDir?: string | undefined;
     }) => Effect.Effect<ConfinedProjectAgent, AgentSandboxUnavailableError, Scope.Scope>;
     /**
      * Runs the agent's own login or logout command, with no project in reach. The result is saved
@@ -475,8 +479,10 @@ const make = Effect.gen(function* () {
       for (const name of profile.sessions) {
         const saved = path.join(sessions, name);
         NodeFS.symlinkSync(saved, path.join(state, name));
-        linked.push(saved);
+        if (platform !== "linux") linked.push(saved);
       }
+      // One mount for all of them: Codex archives a session by moving it to the next folder.
+      if (platform === "linux") linked.push(sessions);
     }
     return {
       home,
@@ -604,7 +610,7 @@ const make = Effect.gen(function* () {
   const prepare = Effect.fn("AgentSandbox.prepare")(function* (
     installation: Installation,
     purpose: Purpose,
-    project?: { readonly copyRoot: string; readonly loopbackPort: number },
+    project?: ConfinedProject,
   ) {
     const { driver, profile, executable, programs, folder } = installation;
     const tempDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-pool-sandbox-" });
@@ -623,6 +629,20 @@ const make = Effect.gen(function* () {
     ) {
       return yield* unavailable(driver);
     }
+    const attachments =
+      project?.attachmentsDir === undefined
+        ? undefined
+        : yield* absoluteDirectory(project.attachmentsDir);
+    if (
+      attachments === null ||
+      (attachments !== undefined &&
+        [copyRoot, base, folder].some(
+          (entry) => isWithin(attachments, entry) || isWithin(entry, attachments),
+        ))
+    ) {
+      return yield* unavailable(driver);
+    }
+    const readOnly = attachments === undefined ? [] : [attachments];
     let sessions: string | undefined;
     if (project !== undefined) {
       sessions = yield* privateDirectory(
@@ -651,12 +671,17 @@ const make = Effect.gen(function* () {
           file,
           buildMacSandboxProfile({
             trees,
+            readOnlyTrees: readOnly,
             programs: allowed,
             // Codex and AGY resolve their own paths step by step, and read /etc/hosts through a link.
             metadata:
               driver === "claudeAgent"
                 ? []
-                : ["/etc", "/private/etc", ...new Set([...trees, ...programs].flatMap(ancestors))],
+                : [
+                    "/etc",
+                    "/private/etc",
+                    ...new Set([...trees, ...readOnly, ...programs].flatMap(ancestors)),
+                  ],
             preferences: driver === "codex",
             listens,
             loopbackPort: project?.loopbackPort,
@@ -702,7 +727,16 @@ const make = Effect.gen(function* () {
     } else {
       const launcher = yield* findLauncher(driver);
       const blocked = yield* fileSystem.realPath("/usr/bin/true");
-      if (!(yield* canMountSafely([base, copyRoot, launcher, ...programs, ...probeHome.linked]))) {
+      if (
+        !(yield* canMountSafely([
+          base,
+          copyRoot,
+          launcher,
+          ...programs,
+          ...readOnly,
+          ...probeHome.linked,
+        ]))
+      ) {
         return yield* unavailable(driver);
       }
       const stagedPrograms = yield* Effect.forEach(programs, (program, index) =>
@@ -714,6 +748,7 @@ const make = Effect.gen(function* () {
         launcher,
         copyRoot,
         writable: [home.home, ...home.linked],
+        readOnly,
         programs: stagedPrograms,
         command: executable,
         loopbackPort: project?.loopbackPort,
@@ -779,7 +814,7 @@ const make = Effect.gen(function* () {
   const open = Effect.fnUntraced(function* (
     input: AgentInstallation,
     purpose: Purpose,
-    project?: { readonly copyRoot: string; readonly loopbackPort: number },
+    project?: ConfinedProject,
   ) {
     const installation = yield* resolveInstallation(input);
     if (purpose === "run" && !installation.signedIn) {

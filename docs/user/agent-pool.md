@@ -70,6 +70,7 @@ On the Agent pool page:
 
 - Shared agents run in **Full access** or **Supervised** [permission mode](./permission-modes.md) only.
 - You can't fork a thread that uses a shared agent.
+- Files that are over 2 GB, can't be read or can't be synced aren't sent to the agent. The thread names them.
 - A shared agent can't use folders outside the project.
 - In WSL, keep the project in the Linux home folder. Under `/mnt/c`, your own edits don't reach the agent right away.
 - Every machine in the pool can use what you share, and any of them can invite another. Add only machines you trust.

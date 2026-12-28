@@ -1,4 +1,9 @@
-import type { PoolSharedModel, PoolState, PoolStatus } from "@t3tools/contracts/agentPool";
+import {
+  PoolRelativePath,
+  type PoolSharedModel,
+  type PoolState,
+  type PoolStatus,
+} from "@t3tools/contracts/agentPool";
 import {
   PoolCallError,
   type PoolRunPolicy,
@@ -215,9 +220,10 @@ const make = Effect.gen(function* () {
           })),
         ),
       );
+      const setup = yield* membership.setup.pipe(Effect.orElseSucceed(() => []));
       const fileTools = agent.readsFiles
         ? []
-        : yield* makeFileTools(copy.root).pipe(
+        : yield* makeFileTools(copy.root, setup).pipe(
             Effect.provideService(CopyFileTools.CopyFileTools, files),
           );
       const server = yield* makePoolToolServer({
@@ -333,7 +339,7 @@ const make = Effect.gen(function* () {
         if (event.type !== "turn.terminal") return yield* sendEvent(event);
         // The turn isn't over before its last edits are in the project.
         yield* flush;
-        if (event.status !== "failed" || !agent.isSignedOut(event.failure.message)) {
+        if (event.status !== "failed" || !agent.isSignedOut(event.failure)) {
           return yield* sendEvent(event);
         }
         yield* logins.reportExpired(instanceId);
@@ -437,13 +443,16 @@ const make = Effect.gen(function* () {
         ),
       );
 
+      const callFailed = (error: { readonly message: string }) =>
+        new PoolCallError({ detail: error.message });
       const openSession: Calls["openSession"] = Effect.fnUntraced(function* (input) {
         if (live !== undefined) {
           return yield* new PoolCallError({ detail: "The agent's session is already open." });
         }
         const modelSelection = yield* selection(input.modelSelection);
         const policy = yield* runtimePolicy(input.policy);
-        const setup = yield* membership.setup.pipe(Effect.orElseSucceed(() => []));
+        // An agent can read the project's instructions and skills as soon as it starts.
+        yield* copy.ready.pipe(Effect.mapError(callFailed));
         const servers = server.serve(input.mcpServers);
         const t3 = servers.find(({ name }) => name === "t3-code");
         const others = servers.filter((other) => other !== t3);
@@ -474,6 +483,16 @@ const make = Effect.gen(function* () {
             executable: executable.value,
             confined,
             setup,
+            copyRoot: copy.root,
+            readCopyFile: (name) =>
+              files.read(copy.root, { path: PoolRelativePath.make(name) }).pipe(
+                Effect.map(({ text }) => text),
+                Effect.option,
+              ),
+            models: instances.getInstance(instanceId).pipe(
+              Effect.flatMap((local) => local?.snapshot.getSnapshot ?? Effect.undefined),
+              Effect.map((provider) => provider?.models ?? []),
+            ),
             instructions: projectInstructions({
               ...input.project,
               readsFiles: agent.readsFiles,
@@ -528,9 +547,7 @@ const make = Effect.gen(function* () {
         const { kind, awaitsPromptOffer, bareCommand, policy, ...turn } = paths.toCopy(input);
         const modelSelection = yield* selection(turn.modelSelection);
         const policyHere = yield* runtimePolicy(policy);
-        yield* copy.beforeTurn.pipe(
-          Effect.mapError((error) => new PoolCallError({ detail: error.message })),
-        );
+        yield* copy.beforeTurn.pipe(Effect.mapError(callFailed));
         const { runId, providerThread } = turn;
         const run = {
           ...withoutUndefined(turn),

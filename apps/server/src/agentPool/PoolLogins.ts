@@ -29,7 +29,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { claudeTokenSecret } from "./AgentSandbox.ts";
+import { AgentSandbox, claudeTokenSecret } from "./AgentSandbox.ts";
 import {
   type PoolAgent,
   type PoolAgentInstance,
@@ -104,6 +104,7 @@ const make = Effect.gen(function* () {
   const membership = yield* PoolMembership.PoolMembership;
   const settings = yield* ServerSettings.ServerSettingsService;
   const secrets = yield* ServerSecretStore.ServerSecretStore;
+  const sandbox = yield* AgentSandbox;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const home = yield* HostProcess.HomeDirectory;
@@ -171,23 +172,35 @@ const make = Effect.gen(function* () {
       return yield* failure(instanceId, "This agent can't be shared yet.");
     }
     const { agent, instance } = resolved.value;
+    const onChanged = Effect.suspend(() => {
+      expired.delete(instanceId);
+      return changed;
+    });
+    const program = resolve(instanceId).pipe(
+      Effect.flatMap(
+        Option.match({
+          onNone: () => Effect.succeed(Option.none<string>()),
+          onSome: executable,
+        }),
+      ),
+      Effect.flatMap(
+        Option.match({
+          onNone: () => Effect.fail(failure(instanceId, `${agent.name} is not installed.`)),
+          onSome: Effect.succeed,
+        }),
+      ),
+    );
     const created = yield* agent
       .signIn({
         instance,
-        executable: resolve(instanceId).pipe(
-          Effect.flatMap(
-            Option.match({
-              onNone: () => Effect.succeed(Option.none<string>()),
-              onSome: executable,
-            }),
-          ),
-          Effect.flatMap(
-            Option.match({
-              onNone: () => Effect.fail(failure(instanceId, `${agent.name} is not installed.`)),
-              onSome: Effect.succeed,
-            }),
-          ),
-        ),
+        executable: program,
+        login: Effect.gen(function* () {
+          const found = yield* program;
+          const confined = yield* sandbox
+            .login({ driver: resolved.value.driver, instanceId, program: found })
+            .pipe(Effect.mapError((cause) => failure(instanceId, cause.message, cause)));
+          return (args) => confined.launch({ command: found, args, env: {} });
+        }),
         saveToken: (token) =>
           (token === null
             ? secrets.remove(claudeTokenSecret(instanceId))
@@ -199,13 +212,9 @@ const make = Effect.gen(function* () {
             Effect.mapError((cause) =>
               failure(instanceId, "Could not save the pool's sign-in.", cause),
             ),
-            Effect.andThen(
-              Effect.suspend(() => {
-                expired.delete(instanceId);
-                return changed;
-              }),
-            ),
+            Effect.andThen(onChanged),
           ),
+        onChanged,
       })
       .pipe(Effect.provideContext(context), Scope.provide(scope));
     controllers.set(instanceId, created);

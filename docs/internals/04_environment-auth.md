@@ -81,10 +81,12 @@ model.
 - **A pooled agent never shares anything with the user's own agent.** It runs for another machine's
   thread, so the user signs it in once more for the pool, and its login and saved sessions live under
   T3's state directory. In the user's own agent folder it could plant a file their normal sessions
-  later run. Two things it touches stay hostile: the project's own agent settings, which could send
-  the login to another address, so
-  [`ClaudePoolAdapter`](../../apps/server/src/agentPool/agents/ClaudePoolAdapter.ts) pins those that
-  matter above them, and the saved sessions it writes, which T3 reads only through
+  later run. Two things it touches stay hostile. The project's agent settings, and the agent's own
+  once it has rewritten them, could send the login to another address or turn its shell back on, so
+  each adapter pins what matters above both
+  ([Claude](../../apps/server/src/agentPool/agents/ClaudePoolAdapter.ts),
+  [Codex](../../apps/server/src/agentPool/agents/CodexPoolAdapter.ts)). The saved sessions it writes
+  are read by T3 only through
   [`savedSessions`](../../apps/server/src/agentPool/agents/savedSessions.ts). A new agent needs both.
 - **Local MCP commands belong to one provider session.** Only its current credential can use its
   gateway routes. Worktrees of the same project share discovery replies on disk. Keep credentials,

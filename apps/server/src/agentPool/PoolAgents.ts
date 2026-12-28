@@ -1,5 +1,7 @@
 import type { PoolSetupEntry } from "@t3tools/contracts/agentPool";
+import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProviderModel } from "@t3tools/contracts/server";
 import type { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import type { ProviderAuthController } from "@t3tools/provider-core/server/auth";
 import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -9,9 +11,11 @@ import type { ProviderAdapter } from "@t3tools/provider-core/server/ProviderAdap
 import type { ProviderContinuationRequest } from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import type { ProviderEventLoggers } from "@t3tools/provider-core/server/ProviderEventLoggers";
 import type { PtyAdapter } from "@t3tools/shared/PtyAdapter";
+import type * as Digest from "effect/crypto/Digest";
 import type * as SecureRandom from "effect/crypto/SecureRandom";
 import type * as Effect from "effect/Effect";
 import type * as FileSystem from "effect/FileSystem";
+import type * as Option from "effect/Option";
 import type * as Path from "effect/Path";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type * as Redacted from "effect/Redacted";
@@ -19,11 +23,14 @@ import type * as Scope from "effect/Scope";
 
 import type * as ServerConfig from "../config.ts";
 import type * as PortScanner from "../preview/PortScanner.ts";
-import type { ConfinedProjectAgent } from "./AgentSandbox.ts";
+import type * as ServerSettings from "../serverSettings.ts";
+import type { ConfinedProcess, ConfinedProjectAgent } from "./AgentSandbox.ts";
 import * as ClaudePoolAgent from "./agents/ClaudePoolAgent.ts";
+import * as CodexPoolAgent from "./agents/CodexPoolAgent.ts";
 
 export type PoolAgentEnv =
   | ChildProcessSpawner.ChildProcessSpawner
+  | Digest.Digest
   | FileSystem.FileSystem
   | IdAllocator.IdAllocatorV2
   | McpProviderSessions
@@ -32,9 +39,11 @@ export type PoolAgentEnv =
   | PortScanner.PortDiscovery
   | ProviderEventLoggers
   | SecureRandom.SecureRandom
-  | ServerConfig.ServerConfig;
+  | ServerConfig.ServerConfig
+  | ServerSettings.ServerSettingsService;
 
 export type PoolSignInEnv =
+  | ChildProcessSpawner.ChildProcessSpawner
   | FileSystem.FileSystem
   | Path.Path
   | PtyAdapter
@@ -51,6 +60,17 @@ export interface PoolAgentInstance {
 export interface PoolSignInInput {
   readonly instance: PoolAgentInstance;
   readonly executable: Effect.Effect<string, ProviderSetupError>;
+  /**
+   * The agent's own program in the sandbox's login mode: what it is started with, in turn. The
+   * login it leaves is saved when the scope closes.
+   */
+  readonly login: Effect.Effect<
+    (args: ReadonlyArray<string>) => ConfinedProcess,
+    ProviderSetupError,
+    Scope.Scope
+  >;
+  /** For an agent that keeps its login itself: call it once that is saved. */
+  readonly onChanged: Effect.Effect<void>;
   /** Kept in the secret store. Null forgets it. Reports the change by itself. */
   readonly saveToken: (
     token: Redacted.Redacted<string> | null,
@@ -63,6 +83,11 @@ export interface PoolAgentStart {
   /** Everything the agent starts has to come from its `launch`. */
   readonly confined: ConfinedProjectAgent;
   readonly setup: ReadonlyArray<PoolSetupEntry>;
+  readonly copyRoot: string;
+  /** None if it isn't a text file inside the copy. */
+  readonly readCopyFile: (path: string) => Effect.Effect<Option.Option<string>>;
+  /** The models of this machine's own instance. */
+  readonly models: Effect.Effect<ReadonlyArray<ServerProviderModel>>;
   /** What the agent is told about working on another machine's project. */
   readonly instructions: string;
   readonly onContinuation: (request: ProviderContinuationRequest) => Effect.Effect<void>;
@@ -76,8 +101,8 @@ export interface PoolAgent {
   readonly signIn: (
     input: PoolSignInInput,
   ) => Effect.Effect<ProviderAuthController, never, PoolSignInEnv | Scope.Scope>;
-  /** Whether a failed turn's message says that the sign-in no longer works. */
-  readonly isSignedOut: (message: string) => boolean;
+  /** Whether a failed turn says that the sign-in no longer works. */
+  readonly isSignedOut: (failure: OrchestrationV2ProviderFailure) => boolean;
   /** False gives it the pool's own tools for reading and searching the copy. */
   readonly readsFiles: boolean;
   /** Its adapter, in a separate module so that a server outside a pool never loads it. */
@@ -88,6 +113,7 @@ export interface PoolAgent {
 
 const agents: Readonly<Record<string, PoolAgent>> = {
   claudeAgent: ClaudePoolAgent.agent,
+  codex: CodexPoolAgent.agent,
 };
 
 export const poolAgentFor = (driver: ProviderDriverKind): PoolAgent | undefined =>

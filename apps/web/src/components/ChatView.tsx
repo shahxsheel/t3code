@@ -3602,10 +3602,14 @@ export default function ChatView(props: ChatViewProps) {
     serverConfig?.environment.capabilities.sideChats === true;
   const sideChat = useSideChat({
     threadRef: sideChatsOffered && isServerThread ? activeThreadRef : null,
-    readSettings: () => ({
-      runtimeMode,
-      modelSelection: composerRef.current?.getSendContext().selectedModelSelection,
-    }),
+    readSettings: () => {
+      const context = composerRef.current?.getSendContext();
+      return {
+        runtimeMode,
+        // A gone pick has another model standing in; the side chat keeps the thread's instead.
+        modelSelection: context?.poolPickBlocked ? undefined : context?.selectedModelSelection,
+      };
+    },
     onError: (message) => {
       if (activeThread) setThreadError(activeThread.id, message);
     },

@@ -653,6 +653,12 @@ const projectSession = Effect.fn("ProjectSync.projectSession")(function* (input:
   yield* watchAttached(
     tree.root,
     changes,
+    {
+      synced: Effect.sync(() => [...advertised.keys()].filter((path) => !late.has(path))),
+      ignored: (paths) =>
+        git.ignored(files.repositories(), paths).pipe(Effect.mapError((cause) => syncError(cause))),
+      io,
+    },
     Effect.fnUntraced(function* (paths, everything) {
       const look = Effect.gen(function* () {
         const visible = yield* scanChanged(
@@ -1154,6 +1160,14 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
   yield* watchAttached(
     tree.root,
     changes,
+    {
+      synced: readyEffect.pipe(
+        Effect.map(() => [...baseline.keys()].filter((path) => !isLate(path))),
+      ),
+      ignored: (paths) =>
+        git.ignored([repository], paths).pipe(Effect.mapError((cause) => syncError(cause))),
+      io,
+    },
     Effect.fnUntraced(function* (paths, everything) {
       yield* readyEffect;
       const look = Effect.gen(function* () {

@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- owns the scoped watcher and streams immutable pool blobs
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeOS from "node:os";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Queue from "effect/Queue";
@@ -26,6 +27,7 @@ import {
 import type { BlobChunk, LeftOutReason, PoolSnapshot } from "./PoolSnapshot.ts";
 import type { ProjectSyncError } from "./ProjectSync.ts";
 import { PoolSessionEndedError } from "./PoolConnection.ts";
+import { FolderWatcher } from "./FolderWatcher.ts";
 
 type SyncError = ProjectSyncError | PoolSessionEndedError;
 type SyncOperation = Effect.Effect<void, SyncError>;
@@ -158,13 +160,18 @@ class ChangedPaths {
     this.wake = wake;
   }
 
+  isQuiet(path: string) {
+    if (this.quiet.size > 0) {
+      for (let end = path.length; end > 0; end = path.lastIndexOf("/", end - 1))
+        if (this.quiet.has(path.slice(0, end))) return true;
+    }
+    return false;
+  }
+
   add(name: string | null) {
     if (name !== null) {
       for (const part of name.split("/")) if (isGitName(part) || isStagingName(part)) return;
-      if (this.quiet.size > 0) {
-        for (let end = name.length; end > 0; end = name.lastIndexOf("/", end - 1))
-          if (this.quiet.has(name.slice(0, end))) return;
-      }
+      if (this.isQuiet(name)) return;
     }
     // The paths kept after an overflow still show which ignored folder caused it.
     if (name === null || this.#paths.size >= MAX_CHANGED_PATHS) this.#all = true;
@@ -192,20 +199,29 @@ export const makeChangedPaths = Queue.sliding<void>(1).pipe(
   Effect.map((wake) => new ChangedPaths(wake)),
 );
 
-/**
- * Scans what the watcher names soon after it changes. The watcher can miss things, so everything
- * is read again now and then, and always before a command and between turns.
- */
-export const watchAttached = Effect.fn("ProjectSync.watchAttached")(function* (
+const watchProject = Effect.fnUntraced(function* (
   root: string,
   changes: ChangedPaths,
-  /** With `everything`, the paths are only some of what changed. */
-  scan: (
-    paths: ReadonlyArray<PoolRelativePath>,
-    everything: boolean,
-  ) => Effect.Effect<ReadonlyArray<PoolRelativePath>, SyncError>,
-  fail: (error: SyncError) => Effect.Effect<void>,
+  files: SyncedFiles,
 ) {
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- the kernel decides what one watcher can cover
+  if (NodeOS.platform() === "linux") {
+    const watcher = yield* Effect.acquireRelease(
+      Effect.sync(() => new FolderWatcher(root, changes)),
+      (watcher) => Effect.sync(() => watcher.close()),
+    );
+    return {
+      healthy: () => !watcher.incomplete,
+      follow: Effect.gen(function* () {
+        const synced = yield* files.synced;
+        const others = yield* files.io(() => watcher.follow(synced));
+        if (others.length === 0) return;
+        const ignored = yield* files.ignored(others);
+        yield* files.io(() => watcher.enter(others.filter((path) => !ignored.has(path))));
+      }),
+      settle: Effect.sync(() => watcher.dropQuiet()),
+    };
+  }
   let healthy = false;
   yield* Effect.acquireRelease(
     Effect.sync(() => {
@@ -228,16 +244,52 @@ export const watchAttached = Effect.fn("ProjectSync.watchAttached")(function* (
     }),
     (observer) => Effect.sync(() => observer?.close()),
   );
+  return { healthy: () => healthy, follow: Effect.void, settle: Effect.void };
+});
+
+interface SyncedFiles {
+  readonly synced: Effect.Effect<Iterable<PoolRelativePath>, SyncError>;
+  readonly ignored: (
+    paths: ReadonlyArray<PoolRelativePath>,
+  ) => Effect.Effect<ReadonlySet<PoolRelativePath>, SyncError>;
+  readonly io: <A>(work: () => Promise<A>) => Effect.Effect<A, SyncError>;
+}
+
+/**
+ * Scans what the watcher names soon after it changes. The watcher can miss things, so everything
+ * is read again now and then, and always before a command and between turns.
+ */
+export const watchAttached = Effect.fn("ProjectSync.watchAttached")(function* (
+  root: string,
+  changes: ChangedPaths,
+  files: SyncedFiles,
+  /** With `everything`, the paths are only some of what changed. */
+  scan: (
+    paths: ReadonlyArray<PoolRelativePath>,
+    everything: boolean,
+  ) => Effect.Effect<ReadonlyArray<PoolRelativePath>, SyncError>,
+  fail: (error: SyncError) => Effect.Effect<void>,
+) {
+  const watcher = yield* watchProject(root, changes, files);
   let again: ReadonlyArray<PoolRelativePath> = [];
-  yield* Effect.gen(function* () {
+  const next = Effect.gen(function* () {
     const woken = yield* Queue.take(changes.wake).pipe(
-      Effect.timeoutOption(again.length > 0 ? "2 seconds" : healthy ? "1 minute" : "20 seconds"),
+      Effect.timeoutOption(
+        again.length > 0 ? "2 seconds" : watcher.healthy() ? "1 minute" : "20 seconds",
+      ),
     );
     if (woken._tag === "Some") yield* Effect.sleep("80 millis");
     yield* Queue.clear(changes.wake);
     const { paths, incomplete } = changes.take();
-    const overdue = woken._tag === "None" && again.length === 0;
-    again = yield* scan([...paths, ...again], incomplete || overdue);
-  }).pipe(Effect.forever, Effect.catch(fail), Effect.forkScoped);
+    const everything = incomplete || (woken._tag === "None" && again.length === 0);
+    again = yield* scan([...paths, ...again], everything);
+    yield* watcher.settle;
+    if (everything) yield* watcher.follow;
+  });
+  yield* watcher.follow.pipe(
+    Effect.andThen(Effect.forever(next)),
+    Effect.catch(fail),
+    Effect.forkScoped,
+  );
 });
 export type { ChangedPaths };

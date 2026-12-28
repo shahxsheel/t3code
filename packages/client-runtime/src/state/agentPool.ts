@@ -69,5 +69,11 @@ export function createAgentPoolEnvironmentAtoms<R, E>(
       scheduler,
       concurrency,
     }),
+    approveServer: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:agent-pool:approve-server",
+      tag: WS_METHODS.agentPoolApproveServer,
+      scheduler,
+      concurrency,
+    }),
   };
 }

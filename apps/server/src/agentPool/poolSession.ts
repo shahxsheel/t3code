@@ -27,6 +27,9 @@ import { type PoolSession, PoolSessionEndedError } from "./PoolConnection.ts";
 const ACK_EVERY_MESSAGES = 16;
 const ACK_EVERY_BYTES = 256 * 1024;
 
+/** A sender that waits for acknowledgements stays far below this; one that doesn't is cut off. */
+const MAX_UNHANDLED_BYTES = 2 * MAX_POOL_UNACKED_BYTES;
+
 /** One socket's way out. Never waits: each session limits what it has unacknowledged. */
 export interface PoolLink {
   readonly send: (frame: string) => void;
@@ -124,6 +127,7 @@ export const makePoolSession = Effect.fnUntraced(function* <
   let settling: Array<{ readonly seq: number; readonly done: Deferred.Deferred<void> }> = [];
 
   let arrivedSeq = 0;
+  let unhandledBytes = 0;
   let handledSeq = 0;
   let handledSinceAck = 0;
   let bytesSinceAck = 0;
@@ -278,6 +282,7 @@ export const makePoolSession = Effect.fnUntraced(function* <
         yield* onRequest(message.message as RpcMessage.FromClientEncoded);
       } else yield* onResponse(message.message as RpcMessage.FromServerEncoded);
       handledSeq = seq;
+      unhandledBytes -= bytes;
       handledSinceAck += 1;
       bytesSinceAck += bytes;
       if (
@@ -320,6 +325,7 @@ export const makePoolSession = Effect.fnUntraced(function* <
   // Not part of the session's own scope, which it closes.
   yield* Deferred.await(over).pipe(
     Effect.andThen(Scope.close(scope, Exit.void)),
+    Effect.andThen(Queue.shutdown(inbox)),
     Effect.forkIn(parent),
   );
 
@@ -351,6 +357,10 @@ export const makePoolSession = Effect.fnUntraced(function* <
       if (endedWith !== null || seq <= arrivedSeq) return;
       if (seq > arrivedSeq + 1) return link?.drop();
       arrivedSeq = seq;
+      unhandledBytes += bytes;
+      if (unhandledBytes > MAX_UNHANDLED_BYTES) {
+        return end(new PoolSessionEndedError({ reason: "failed" }), true);
+      }
       Queue.offerUnsafe(inbox, { seq, bytes, message });
     },
     /** What arrived before the end is handled first, such as an agent's last words. */

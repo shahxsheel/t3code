@@ -4442,6 +4442,10 @@ const layerWsRpc = (
             poolMembership
               .saveSecret(ref, Redacted.make(value))
               .pipe(Effect.mapError(PoolMembership.toRequestError)),
+          [WS_METHODS.agentPoolApproveServer]: (input) =>
+            poolMembership
+              .approveServer(input)
+              .pipe(Effect.mapError(PoolMembership.toRequestError)),
           [WS_METHODS.peerLinksAnswerRequest]: (input) =>
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
               Effect.andThen(peerLinkRequests.answer(input)),

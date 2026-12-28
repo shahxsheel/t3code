@@ -177,7 +177,7 @@ const failStorage = (cause: unknown) =>
   );
 
 /** Whether credentials sent to `url` cross the network unencrypted. */
-const sendsInClear = (url: string | URL) => {
+export const sendsInClear = (url: string | URL) => {
   const { protocol, hostname } = url instanceof URL ? url : new URL(url);
   return protocol === "http:" && !isLocalLoopbackHost(hostname) && !isTailnetHost(hostname);
 };
@@ -196,7 +196,7 @@ const isLanAddress = (host: string) =>
  * and the tailnet is accepted only to a LAN address. A name is refused: DNS
  * could resolve it to a public address.
  */
-const peerOrigin = (url: string) => {
+export const peerOrigin = (url: string) => {
   const parsed = URL.parse(url);
   if (parsed === null || (parsed.protocol !== "https:" && parsed.protocol !== "http:")) {
     return Effect.fail(
@@ -227,12 +227,6 @@ const preferEncrypted = (origins: ReadonlyArray<string>) => {
   const encrypted = origins.filter((origin) => !sendsInClear(origin));
   return encrypted.length > 0 ? encrypted : origins;
 };
-
-/** The origins of `urls` that credentials may be sent to, by the same rules a link follows. */
-export const usableOrigins = (urls: ReadonlyArray<string>) =>
-  Effect.forEach(urls, (url) => Effect.option(peerOrigin(url))).pipe(
-    Effect.map((origins) => [...new Set(preferEncrypted(origins.flatMap(Option.toArray)))]),
-  );
 
 /** The system error under a failed connection, such as ECONNREFUSED or ENOTFOUND. */
 const connectionCode = (cause: unknown) =>

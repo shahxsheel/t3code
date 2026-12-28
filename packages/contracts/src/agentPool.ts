@@ -74,7 +74,12 @@ export const PoolMember = Schema.Struct({
   /** Where the machine answers, best first: local network, Tailscale or T3 Connect. */
   urls: Schema.Array(TrimmedNonEmptyString),
   sharedModels: Schema.Array(PoolSharedModel),
-  /** Kept after a machine leaves, so a member that was offline can't bring it back. */
+  /**
+   * Counts how often the machine was let in. Only accepting an invite raises it, which is what
+   * separates joining again from a member that hasn't heard of the removal.
+   */
+  generation: NonNegativeInt,
+  /** Kept after a machine leaves. No edit undoes it within the same generation. */
   removed: Schema.Boolean,
   version: PoolVersion,
 });
@@ -92,6 +97,12 @@ export const PoolMcpText = Schema.Array(
 );
 export type PoolMcpText = typeof PoolMcpText.Type;
 
+const PoolMcpStdioTransport = Schema.Struct({
+  ...McpStdioTransport.fields,
+  args: Schema.Array(PoolMcpText),
+  env: Schema.Array(PoolMcpVariable),
+});
+
 /**
  * An `McpServerConfig` that names its secrets without holding them; each machine asks for its own.
  * An edit may carry values: `editSetup` keeps on its own machine all it doesn't find in `safe`.
@@ -101,11 +112,7 @@ export const PoolMcpServer = Schema.Struct({
   /** The exact values the user marked safe to share. A changed value has to be marked again. */
   safe: Schema.Array(Schema.String),
   transport: Schema.Union([
-    Schema.Struct({
-      ...McpStdioTransport.fields,
-      args: Schema.Array(PoolMcpText),
-      env: Schema.Array(PoolMcpVariable),
-    }),
+    PoolMcpStdioTransport,
     Schema.Struct({
       ...McpHttpTransport.fields,
       url: PoolMcpText,
@@ -198,6 +205,16 @@ export const PoolSecretRef = Schema.Struct({
 });
 export type PoolSecretRef = typeof PoolSecretRef.Type;
 
+/** A shared server that starts a program here once this machine's user allows it. */
+export const PoolUnapprovedServer = Schema.Struct({
+  server: McpServerName,
+  /** What would run, with its secrets named. */
+  transport: PoolMcpStdioTransport,
+  /** Names exactly this definition, so an approval can't reach one that changed meanwhile. */
+  fingerprint: TrimmedNonEmptyString,
+});
+export type PoolUnapprovedServer = typeof PoolUnapprovedServer.Type;
+
 /** What this machine's clients see of the pool. Live, never saved. */
 export const PoolStatus = Schema.Struct({
   /** Null when this machine hasn't joined. */
@@ -208,6 +225,11 @@ export const PoolStatus = Schema.Struct({
       label: TrimmedNonEmptyString,
       self: Schema.Boolean,
       online: Schema.Boolean,
+      /**
+       * Whether everything between the two machines travels encrypted, over https or Tailscale.
+       * Null for this machine and while offline.
+       */
+      encrypted: Schema.NullOr(Schema.Boolean),
       sharedModels: Schema.Array(PoolSharedModel),
     }),
   ),
@@ -224,6 +246,8 @@ export const PoolStatus = Schema.Struct({
     }),
   ),
   missingSecrets: Schema.Array(PoolSecretRef),
+  /** Enabled servers that agents don't get until `approveServer`. */
+  unapprovedServers: Schema.Array(PoolUnapprovedServer),
 });
 export type PoolStatus = typeof PoolStatus.Type;
 
@@ -237,6 +261,11 @@ export const PoolEditSetupInput = Schema.Struct({ edit: PoolSetupEdit });
 export const PoolSaveSecretInput = Schema.Struct({
   ref: PoolSecretRef,
   value: Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(64 * 1024)),
+});
+export const PoolApproveServerInput = Schema.Struct({
+  server: McpServerName,
+  /** From the `PoolUnapprovedServer` the user was shown. */
+  fingerprint: TrimmedNonEmptyString,
 });
 export const PoolSetupResult = Schema.Struct({ setup: Schema.Array(PoolSetupEntry) });
 

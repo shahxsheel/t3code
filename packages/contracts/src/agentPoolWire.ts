@@ -218,6 +218,8 @@ const openSessions = Schema.Array(
 export const PoolHello = Schema.Struct({
   type: Schema.Literal("hello"),
   protocolVersion: PositiveInt,
+  /** Only the caller knows which address it dialed. */
+  encrypted: Schema.Boolean,
   sessions: openSessions,
 });
 export type PoolHello = typeof PoolHello.Type;
@@ -233,6 +235,8 @@ const PoolWelcome = Schema.Struct({
   type: Schema.Literal("welcome"),
   protocolVersion: PositiveInt,
   proof: TrimmedNonEmptyString,
+  /** False when the host holds one of the two as removed. One `pool_state` follows, then the end. */
+  linked: Schema.Boolean,
   sessions: openSessions,
 });
 

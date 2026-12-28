@@ -95,6 +95,7 @@ const RPC_AGGREGATES = {
   [WS_METHODS.agentPoolSetSharedModels]: "agentPool",
   [WS_METHODS.agentPoolEditSetup]: "agentPool",
   [WS_METHODS.agentPoolSaveSecret]: "agentPool",
+  [WS_METHODS.agentPoolApproveServer]: "agentPool",
   [WS_METHODS.serverGetSettings]: "server",
   [WS_METHODS.threadHandoffOptions]: "threadHandoff",
   [WS_METHODS.threadHandoffStart]: "threadHandoff",

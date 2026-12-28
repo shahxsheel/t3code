@@ -67,6 +67,7 @@ import {
   PoolJoinInput,
   PoolRemoveMemberInput,
   PoolRequestError,
+  PoolApproveServerInput,
   PoolSaveSecretInput,
   PoolSetSharedModelsInput,
   PoolSetupResult,
@@ -700,6 +701,7 @@ export const WS_METHODS = {
   agentPoolSetSharedModels: "agentPool.setSharedModels",
   agentPoolEditSetup: "agentPool.editSetup",
   agentPoolSaveSecret: "agentPool.saveSecret",
+  agentPoolApproveServer: "agentPool.approveServer",
   serverGetSettings: "server.getSettings",
   serverUpdateSettings: "server.updateSettings",
   serverDiscoverSourceControl: "server.discoverSourceControl",
@@ -1255,6 +1257,11 @@ const WsAgentPoolEditSetupRpc = Rpc.make(WS_METHODS.agentPoolEditSetup, {
 
 const WsAgentPoolSaveSecretRpc = Rpc.make(WS_METHODS.agentPoolSaveSecret, {
   payload: PoolSaveSecretInput,
+  error: agentPoolError,
+});
+
+const WsAgentPoolApproveServerRpc = Rpc.make(WS_METHODS.agentPoolApproveServer, {
+  payload: PoolApproveServerInput,
   error: agentPoolError,
 });
 
@@ -2956,6 +2963,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsAgentPoolSetSharedModelsRpc,
   WsAgentPoolEditSetupRpc,
   WsAgentPoolSaveSecretRpc,
+  WsAgentPoolApproveServerRpc,
   WsServerDiscoverSourceControlRpc,
   WsServerCheckSecretSourceRpc,
   WsServerSearchAcpRegistryRpc,

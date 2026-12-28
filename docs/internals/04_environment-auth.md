@@ -74,7 +74,10 @@ model.
   A machine that is out of the pool still gets an answer to its proof, holding nothing but its own
   removal, because that is the only way a machine that was offline learns of it. MCP values in the
   shared setup are secret unless the user marked that exact value safe, so
-  [`mcpSecrets`](../../apps/server/src/agentPool/mcpSecrets.ts) errs towards asking again.
+  [`mcpSecrets`](../../apps/server/src/agentPool/mcpSecrets.ts) errs towards asking again. Every member
+  may edit the setup, so a server that starts a program runs on a machine only after its user approved
+  that exact definition there. Versions order edits but can't be trusted to keep a removed machine out,
+  because it can claim any version: only accepting an invite raises a member's generation.
 - **Local MCP commands belong to one provider session.** Only its current credential can use its
   gateway routes. Worktrees of the same project share discovery replies on disk. Keep credentials,
   command arguments and environment settings out of those files.

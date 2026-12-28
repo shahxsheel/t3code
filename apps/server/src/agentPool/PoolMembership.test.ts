@@ -14,7 +14,7 @@ const mcpEdit = (server: PoolMcpServer): PoolSetupEdit => ({
   server,
 });
 
-it.effect("an invite lets one machine in once, and a machine that left learns nothing more", () =>
+it.effect("an invite lets one machine in once, and only a new one undoes its removal", () =>
   Effect.gen(function* () {
     const [a, b, c] = yield* Effect.all([startMachine("a"), startMachine("b"), startMachine("c")]);
     yield* a.membership.join(null);
@@ -26,17 +26,49 @@ it.effect("an invite lets one machine in once, and a machine that left learns no
     expect(refused).toMatchObject({ _tag: "PoolJoinError", reason: "code_rejected" });
 
     const old = Option.getOrThrow(yield* a.membership.state);
+    const unused = yield* b.membership.createInvite;
     yield* a.membership.removeMember(b.id);
-    // A member that was offline sends what it still holds; the removal has to win.
-    yield* a.membership.mergeState(old);
-    expect((yield* a.membership.status).members.map((member) => member.label)).toEqual(["a"]);
-
-    yield* b.membership.mergeState(Option.getOrThrow(yield* a.membership.state));
+    const removal = Option.getOrThrow(yield* a.membership.state);
+    yield* b.membership.mergeState({ sender: a.id, state: removal });
     expect((yield* b.membership.status).poolId).toBeNull();
+
+    // An invite made for the pool that is gone opens no later one.
+    yield* b.membership.join(null);
+    expect(yield* Effect.flip(c.membership.join(unused))).toMatchObject({
+      reason: "code_rejected",
+    });
+    yield* b.membership.leave;
+
+    const labels = a.membership.status.pipe(
+      Effect.map(({ members }) => members.map((member) => member.label)),
+    );
+    /** What a machine holds that hasn't heard of the removal, with its entry changed since. */
+    const claim = (change: { readonly generation: number; readonly publicKey?: string }) => ({
+      ...old,
+      members: old.members.map((member) =>
+        member.environmentId === b.id
+          ? { ...member, ...change, version: { counter: 1_000_000, environmentId: b.id } }
+          : member,
+      ),
+    });
+    yield* a.membership.mergeState({ sender: c.id, state: claim({ generation: 0 }) });
+    yield* a.membership.mergeState({ sender: b.id, state: claim({ generation: 1 }) });
+    expect(yield* labels).toEqual(["a"]);
+
+    // Only a new invite lets it back in, and then the old removal is no longer news.
+    yield* b.membership.join(yield* a.membership.createInvite);
+    yield* a.membership.mergeState({ sender: c.id, state: removal });
+    expect(yield* labels).toEqual(["a", "b"]);
+    yield* a.membership.mergeState({
+      sender: c.id,
+      state: claim({ generation: 1, publicKey: "another key" }),
+    });
+    const [, held] = Option.getOrThrow(yield* a.membership.state).members;
+    expect(held).toMatchObject({ generation: 1, publicKey: old.members[1]?.publicKey });
   }),
 );
 
-it.effect("shares no MCP value unless the user marked it safe", () =>
+it.effect("shares no MCP value unasked, and starts no shared program unasked", () =>
   Effect.gen(function* () {
     const [a, b] = yield* Effect.all([startMachine("a"), startMachine("b")]);
     yield* joinPool(a, b);
@@ -68,7 +100,7 @@ it.effect("shares no MCP value unless the user marked it safe", () =>
     const shared = Option.getOrThrow(yield* a.membership.state);
     expect(JSON.stringify(shared)).not.toContain("hidden");
     expect(JSON.stringify(shared)).toContain("--region=eu");
-    yield* b.membership.mergeState(shared);
+    yield* b.membership.mergeState({ sender: a.id, state: shared });
 
     // The machine that made the edit can run the server; the other one asks for its own values.
     const [own] = yield* a.membership.mcpServers;
@@ -84,6 +116,11 @@ it.effect("shares no MCP value unless the user marked it safe", () =>
     yield* Effect.forEach(missingSecrets, (ref) =>
       b.membership.saveSecret(ref, Redacted.make("own")),
     );
+    expect(yield* b.membership.mcpServers).toEqual([]);
+    const [asked] = (yield* b.membership.status).unapprovedServers;
+    if (asked === undefined) throw new Error("nothing to approve");
+    expect(asked).toMatchObject({ server: "tracker", transport: { command: "npx" } });
+    yield* b.membership.approveServer(asked);
     expect(yield* b.membership.mcpServers).toHaveLength(1);
 
     // Saving the shared form again, as a client does to switch it off, cuts nothing twice.
@@ -95,7 +132,25 @@ it.effect("shares no MCP value unless the user marked it safe", () =>
     });
     expect((yield* a.membership.status).missingSecrets).toEqual([]);
 
-    expect(yield* b.savedSecrets).toBe(8);
+    // The same server with one harmless argument more is another program to the other machine.
+    const changed: PoolMcpServer = {
+      ...entry.server,
+      transport: { ...entry.server.transport, args: [["-y"], ["mcp-tracker@2.0.1"]] } as never,
+    };
+    yield* a.membership.editSetup(mcpEdit(changed));
+    expect(yield* a.membership.mcpServers).toHaveLength(1);
+    const state = Option.getOrThrow(yield* a.membership.state);
+    yield* b.membership.mergeState({ sender: a.id, state });
+    expect(yield* b.membership.mcpServers).toEqual([]);
+    expect(yield* Effect.flip(b.membership.approveServer(asked))).toMatchObject({
+      _tag: "PoolServerChangedError",
+    });
+    // Switching it off and on says nothing about what it runs.
+    yield* b.membership.editSetup(mcpEdit({ ...changed, enabled: false }));
+    yield* b.membership.editSetup(mcpEdit(changed));
+    expect((yield* b.membership.status).unapprovedServers).toHaveLength(1);
+
+    expect(yield* b.savedSecrets).toBe(1);
     yield* b.membership.leave;
     expect(yield* b.savedSecrets).toBe(0);
   }),

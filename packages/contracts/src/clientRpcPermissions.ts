@@ -122,6 +122,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.agentPoolGetSetup]: AuthProvidersManageScope,
   [WS_METHODS.agentPoolEditSetup]: AuthProvidersManageScope,
   [WS_METHODS.agentPoolSaveSecret]: AuthProvidersManageScope,
+  [WS_METHODS.agentPoolApproveServer]: AuthProvidersManageScope,
   // Moving a thread ends its work here and starts it on the linked environment.
   [WS_METHODS.threadHandoffStart]: AuthOrchestrationOperateScope,
   [WS_METHODS.threadHandoffCancel]: AuthOrchestrationOperateScope,

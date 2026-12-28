@@ -45,7 +45,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import * as PeerNameLookup from "../peer/PeerNameLookup.ts";
-import { probeTimeout, usableOrigins } from "../peer/PeerLinks.ts";
+import { probeTimeout } from "../peer/PeerLinks.ts";
 import {
   allowsAgentPool,
   type ManagedPolicyRefusedError,
@@ -53,6 +53,7 @@ import {
 } from "../policy/managedLimits.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { forkParked } from "../serverActivation.ts";
+import { type PoolOrigin, poolOrigins } from "./poolAddresses.ts";
 import * as PoolMembership from "./PoolMembership.ts";
 import { makePoolSession, type PoolLink } from "./poolSession.ts";
 
@@ -104,7 +105,8 @@ export type PoolToProject = Exclude<PoolMessageToProject, { readonly type: RpcTy
 
 /**
  * One thread's agent. It outlives a dropped socket for `POOL_RECONNECT_WINDOW_MS` with nothing
- * lost, repeated or reordered, and doesn't outlive either server process.
+ * lost, repeated or reordered, and doesn't outlive either server process. Ending it stops both
+ * sides at once and drops what isn't handled yet: wait for `settled` first when that matters.
  */
 export interface PoolSession<Outgoing, Calls> {
   readonly sessionId: PoolSessionId;
@@ -131,7 +133,8 @@ export type PoolHostSession = PoolSession<
 
 /**
  * `receive` gets one message at a time and holds back the ones after it, calls included, so it
- * must not wait for the other machine. Calls run beside each other once started.
+ * must not wait for the other machine. `send` counts as waiting: with both sides full, neither
+ * would handle anything again. Calls run beside each other once started.
  */
 export interface PoolSessionHandlers<Incoming, Group extends RpcGroup.Any> {
   readonly calls: {
@@ -157,7 +160,10 @@ type PoolCaller = Effect.Success<
 export class PoolConnection extends Context.Service<
   PoolConnection,
   {
-    /** A. Closing the scope ends the session on both machines. */
+    /**
+     * A. Closing the scope ends the session on both machines, dropping messages that aren't
+     * handled yet.
+     */
     readonly openSession: (
       input: PoolSessionRequest & {
         readonly host: EnvironmentId;
@@ -369,6 +375,8 @@ const openLink = Effect.fn("PoolConnection.openLink")(function* (
 /** Another member in one of its two roles. */
 interface Peer<Core> {
   link: PoolLink | null;
+  /** Whether `link` is. */
+  encrypted: boolean;
   readonly sessions: Map<PoolSessionId, Core>;
 }
 
@@ -432,6 +440,7 @@ const make = Effect.gen(function* () {
   const hostOf = Effect.fnUntraced(function* (environmentId: EnvironmentId) {
     const made: Host = {
       link: null,
+      encrypted: false,
       sessions: new Map(),
       unknown: new Map(),
       wake: yield* Queue.sliding<void>(1),
@@ -448,6 +457,7 @@ const make = Effect.gen(function* () {
   const projectOf = (environmentId: EnvironmentId) => {
     const project: Peer<HostCore> = projects.get(environmentId) ?? {
       link: null,
+      encrypted: false,
       sessions: new Map(),
     };
     projects.set(environmentId, project);
@@ -504,9 +514,23 @@ const make = Effect.gen(function* () {
     return [changes, removal] as const;
   };
 
-  const merge = (state: PoolState) =>
+  /** A member is online while this machine reaches it. Its own socket to here may be another kind. */
+  const reportLinks = (environmentId: EnvironmentId, agents?: ReadonlyArray<PoolSharedAgent>) =>
+    Effect.suspend(() => {
+      const open = [hosts.get(environmentId), projects.get(environmentId)].filter(
+        (peer) => peer !== undefined && peer.link !== null,
+      );
+      return membership.reportPeer({
+        environmentId,
+        online: open.includes(hosts.get(environmentId)),
+        encrypted: open.every((peer) => peer?.encrypted),
+        ...(agents === undefined ? {} : { agents }),
+      });
+    });
+
+  const merge = (sender: EnvironmentId, state: PoolState) =>
     membership
-      .mergeState(state)
+      .mergeState({ sender, state })
       .pipe(Effect.catch((error) => Effect.logWarning(error.message, error)));
 
   const detachAll = Effect.fnUntraced(function* (
@@ -536,9 +560,9 @@ const make = Effect.gen(function* () {
       case "ping":
         return Effect.void;
       case "pool_state":
-        return merge(frame.state);
+        return merge(environmentId, frame.state);
       case "shared_agents":
-        return membership.reportPeer({ environmentId, online: true, agents: frame.agents });
+        return reportLinks(environmentId, frame.agents);
       case "session_closed":
       case "session_message":
       case "ack": {
@@ -576,11 +600,11 @@ const make = Effect.gen(function* () {
     }
   });
 
-  /** Whether the two were linked. Not when the host runs another version. */
+  /** Whether the two were linked. Not when the host runs another version or holds one as removed. */
   const dial = Effect.fn("PoolConnection.dial")(function* (
     host: Host,
     environmentId: EnvironmentId,
-    origin: string,
+    { origin, encrypted }: PoolOrigin,
   ) {
     const jti = yield* uuid;
     const proof = yield* membership.signProof({
@@ -601,6 +625,7 @@ const make = Effect.gen(function* () {
     const hello = encodeToHost({
       type: "hello",
       protocolVersion,
+      encrypted,
       sessions: openSessions(host),
     });
     link.send(hello);
@@ -625,6 +650,15 @@ const make = Effect.gen(function* () {
     if (answerer.member.environmentId !== environmentId) {
       return yield* new PoolLinkError({ reason: "wrong_machine" });
     }
+    if (!answered.linked) {
+      const removal = yield* next.pipe(
+        Effect.flatMap(decodeToProject),
+        Effect.timeout(HANDSHAKE_TIMEOUT),
+      );
+      // Out of date when this machine joined again meanwhile; then another member has to tell it.
+      if (removal.type === "pool_state") yield* merge(environmentId, removal.state);
+      return false;
+    }
 
     const readFrame = next.pipe(
       Effect.flatMap((text) =>
@@ -637,8 +671,9 @@ const make = Effect.gen(function* () {
     const setLinked = (linked: boolean) =>
       SubscriptionRef.update(host.progress, (held) => ({ ...held, linked, peerVersion: null }));
     yield* Effect.gen(function* () {
+      host.encrypted = encrypted;
       yield* attachToHost(host, link, answered.sessions);
-      yield* membership.reportPeer({ environmentId, online: true });
+      yield* reportLinks(environmentId);
       yield* setLinked(true);
       yield* run(
         ...shareState(environmentId, link, encodeToHost),
@@ -650,7 +685,7 @@ const make = Effect.gen(function* () {
       Effect.ensuring(
         detachAll(host, link).pipe(
           Effect.andThen(setLinked(false)),
-          Effect.andThen(membership.reportPeer({ environmentId, online: false })),
+          Effect.andThen(reportLinks(environmentId)),
         ),
       ),
     );
@@ -667,12 +702,13 @@ const make = Effect.gen(function* () {
       if (member === undefined) return;
       yield* Queue.clear(host.wake);
       yield* SubscriptionRef.update(host.progress, (held) => ({ ...held, peerVersion: null }));
-      for (const origin of yield* usableOrigins(member.urls)) {
-        const linked = yield* dial(host, environmentId, origin).pipe(
+      for (const address of (yield* poolOrigins(member.urls)).origins) {
+        const linked = yield* dial(host, environmentId, address).pipe(
           Effect.catch((cause) =>
-            Effect.logDebug("Could not reach a pool member", { origin, cause }).pipe(
-              Effect.as(undefined),
-            ),
+            Effect.logDebug("Could not reach a pool member", {
+              origin: address.origin,
+              cause,
+            }).pipe(Effect.as(undefined)),
           ),
         );
         if (linked === undefined) continue;
@@ -713,7 +749,7 @@ const make = Effect.gen(function* () {
       case "ping":
         return Effect.void;
       case "pool_state":
-        return merge(frame.state);
+        return merge(environmentId, frame.state);
       case "discard_copy":
         return (
           hosting?.discardCopy({ project: environmentId, threadId: frame.threadId }) ?? Effect.void
@@ -772,7 +808,7 @@ const make = Effect.gen(function* () {
       });
       const welcome = { type: "welcome" as const, protocolVersion, proof };
       if (caller.farewell !== undefined) {
-        link.send(encodeToProject({ ...welcome, sessions: [] }));
+        link.send(encodeToProject({ ...welcome, linked: false, sessions: [] }));
         link.send(encodeToProject({ type: "pool_state", state: caller.farewell }));
         link.finish();
         return yield* flush;
@@ -781,12 +817,13 @@ const make = Effect.gen(function* () {
       const project = projectOf(environmentId);
       project.link?.drop();
       project.link = link;
+      project.encrypted = hello.encrypted;
       const listed = new Map(hello.sessions.map((held) => [held.sessionId, held.receivedSeq]));
       for (const [sessionId, session] of project.sessions) {
         if (listed.has(sessionId)) continue;
         session.end(new PoolSessionEndedError({ reason: "ended" }), false);
       }
-      link.send(encodeToProject({ ...welcome, sessions: openSessions(project) }));
+      link.send(encodeToProject({ ...welcome, linked: true, sessions: openSessions(project) }));
       if (shared !== null) link.send(encodeToProject({ type: "shared_agents", agents: shared }));
       // It is awake and on a network, so it may answer now too.
       wake(environmentId);
@@ -801,11 +838,14 @@ const make = Effect.gen(function* () {
         ),
       );
       yield* Effect.gen(function* () {
+        yield* reportLinks(environmentId);
         for (const [sessionId, session] of Array.from(project.sessions)) {
           yield* session.attach(link, listed.get(sessionId) ?? 0);
         }
         yield* run(...shareState(environmentId, link, encodeToProject), Effect.forever(readFrame));
-      }).pipe(Effect.ensuring(detachAll(project, link)));
+      }).pipe(
+        Effect.ensuring(detachAll(project, link).pipe(Effect.andThen(reportLinks(environmentId)))),
+      );
     },
     Effect.scoped,
     Effect.catch((cause) => Effect.logDebug("A pool connection ended", { cause })),

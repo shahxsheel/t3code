@@ -72,22 +72,27 @@ export class PoolHostUnreachableError extends Schema.TaggedError<PoolHostUnreach
   "PoolHostUnreachableError",
   {
     environmentId: EnvironmentId,
+    label: Schema.optionalKey(Schema.String),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
   override get message(): string {
-    return "The machine this agent runs on is offline.";
+    return `${this.label ?? "The machine this agent runs on"} is offline.`;
   }
 }
 
 export class PoolVersionMismatchError extends Schema.TaggedError<PoolVersionMismatchError>()(
   "PoolVersionMismatchError",
-  { ownVersion: Schema.Number, peerVersion: Schema.Number },
+  {
+    ownVersion: Schema.Number,
+    peerVersion: Schema.Number,
+    label: Schema.optionalKey(Schema.String),
+  },
 ) {
   override get message(): string {
     return this.ownVersion < this.peerVersion
       ? "Update T3 Code on this machine to use this agent."
-      : "Update T3 Code on the machine this agent runs on.";
+      : `Update T3 Code on ${this.label ?? "the machine this agent runs on"}.`;
   }
 }
 
@@ -454,6 +459,11 @@ const make = Effect.gen(function* () {
       Effect.map((state) => PoolMembership.activeMember(state, environmentId)),
     );
 
+  const labelOf = (environmentId: EnvironmentId) =>
+    memberNow(environmentId).pipe(
+      Effect.map((member) => (member === undefined ? {} : { label: member.label })),
+    );
+
   const endAll = (
     peer: Peer<ProjectCore> | Peer<HostCore>,
     reason: PoolSessionEndReason,
@@ -688,6 +698,7 @@ const make = Effect.gen(function* () {
       const mismatch = new PoolVersionMismatchError({
         ownVersion: protocolVersion,
         peerVersion: answered.protocolVersion,
+        ...(yield* labelOf(environmentId)),
       });
       endAll(host, "failed", mismatch.message);
       yield* SubscriptionRef.update(host.progress, (held) => ({
@@ -942,13 +953,15 @@ const make = Effect.gen(function* () {
       Effect.map(Option.getOrNull),
     );
     if (outcome?.linked) return host;
+    const named = yield* labelOf(environmentId);
     if (outcome?.peerVersion != null) {
       return yield* new PoolVersionMismatchError({
         ownVersion: protocolVersion,
         peerVersion: outcome.peerVersion,
+        ...named,
       });
     }
-    return yield* new PoolHostUnreachableError({ environmentId });
+    return yield* new PoolHostUnreachableError({ environmentId, ...named });
   });
 
   const openSession: PoolConnection["Service"]["openSession"] = Effect.fn(

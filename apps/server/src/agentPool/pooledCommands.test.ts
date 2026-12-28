@@ -52,6 +52,8 @@ it.effect("in Ask first, a command runs only once the user accepts it", () =>
       providerSessionId: ProviderSessionId.make("session"),
       emit: (event) => Queue.offerUnsafe(events, event),
       isActive: () => true,
+      turnActive: () => true,
+      currentRun: () => "run",
       asksFirst: () => true,
       stopTurn: Effect.void,
       execute: ({ command, approve }) =>
@@ -99,6 +101,8 @@ it.effect("pairs identical commands with the folder they ran in", () =>
       providerSessionId: ProviderSessionId.make("session"),
       emit: (event) => Queue.offerUnsafe(events, event),
       isActive: () => true,
+      turnActive: () => true,
+      currentRun: () => "run",
       asksFirst: () => false,
       stopTurn: Effect.void,
       execute: ({ cwd }) =>
@@ -124,6 +128,76 @@ it.effect("pairs identical commands with the folder they ran in", () =>
     }
     assert.equal(outputs.get("row-a"), "a");
     assert.equal(outputs.get("row-b"), "b");
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(IdAllocator.layer.pipe(Layer.provideMerge(NodeCrypto.layer))),
+  ),
+);
+
+it.effect("refuses a command when this session has no active turn", () =>
+  Effect.gen(function* () {
+    const ran: Array<string> = [];
+    const commands = yield* makePooledCommands({
+      driver,
+      providerSessionId: ProviderSessionId.make("session"),
+      emit: () => undefined,
+      isActive: () => true,
+      turnActive: () => false,
+      currentRun: () => undefined,
+      asksFirst: () => false,
+      stopTurn: Effect.void,
+      execute: ({ command }) =>
+        Stream.sync(() => {
+          ran.push(command);
+          return { type: "exited" as const, exitCode: 0 };
+        }),
+    });
+    const refused = yield* commands
+      .run({ command: "make", cwd: null })
+      .pipe(Stream.runDrain, Effect.exit);
+    assert.equal(refused._tag, "Failure");
+    assert.deepEqual(ran, []);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(IdAllocator.layer.pipe(Layer.provideMerge(NodeCrypto.layer))),
+  ),
+);
+
+it.effect("Stop ends commands of the stopped turn and leaves earlier ones running", () =>
+  Effect.gen(function* () {
+    let run = "run-1";
+    let active = true;
+    const started = yield* Queue.unbounded<string>();
+    const commands = yield* makePooledCommands({
+      driver,
+      providerSessionId: ProviderSessionId.make("session"),
+      emit: () => undefined,
+      isActive: () => true,
+      turnActive: () => active,
+      currentRun: () => run,
+      asksFirst: () => false,
+      stopTurn: Effect.void,
+      execute: ({ command }) =>
+        Stream.unwrap(Queue.offer(started, command).pipe(Effect.as(Stream.never))),
+    });
+    const earlier = yield* commands
+      .run({ command: "serve", cwd: null })
+      .pipe(Stream.runDrain, Effect.exit, Effect.forkScoped);
+    assert.equal(yield* Queue.take(started), "serve");
+    active = false;
+    run = "run-2";
+    active = true;
+    const current = yield* commands
+      .run({ command: "test", cwd: null })
+      .pipe(Stream.runDrain, Effect.exit, Effect.forkScoped);
+    assert.equal(yield* Queue.take(started), "test");
+    active = false;
+    commands.stopTurn("run-2");
+    yield* Fiber.join(current);
+    assert.isTrue(commands.isRunning());
+    commands.stopTurn("run-1");
+    yield* Fiber.join(earlier);
+    assert.isFalse(commands.isRunning());
   }).pipe(
     Effect.scoped,
     Effect.provide(IdAllocator.layer.pipe(Layer.provideMerge(NodeCrypto.layer))),

@@ -610,7 +610,7 @@ export const PoolHostRpcs = RpcGroup.make(
 );
 
 export class PoolCommandError extends Schema.TaggedError<PoolCommandError>()("PoolCommandError", {
-  reason: Schema.Literals(["declined", "start_failed", "cwd_missing"]),
+  reason: Schema.Literals(["declined", "start_failed", "cwd_missing", "no_turn"]),
 }) {
   override get message(): string {
     switch (this.reason) {
@@ -620,6 +620,8 @@ export class PoolCommandError extends Schema.TaggedError<PoolCommandError>()("Po
         return "The command could not be started on the project's machine.";
       case "cwd_missing":
         return "The command's folder does not exist in the project.";
+      case "no_turn":
+        return "No turn is running. Start a turn before running a command.";
     }
   }
 }

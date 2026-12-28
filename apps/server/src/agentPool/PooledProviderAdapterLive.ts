@@ -227,6 +227,8 @@ const make = Effect.gen(function* () {
         providerSessionId,
         emit,
         isActive,
+        turnActive: () => turn?.active === true,
+        currentRun: () => turn?.input.runId,
         asksFirst: () =>
           policyNow.runtimeMode !== "full-access" || policyNow.interactionMode === "plan",
         stopTurn,
@@ -645,6 +647,11 @@ const make = Effect.gen(function* () {
       const interruptTurn: ProviderAdapterSessionRuntime["interruptTurn"] = Effect.fnUntraced(
         function* (interrupt) {
           const stopping = turn;
+          const wasActive = stopping?.active === true;
+          if (wasActive && stopping !== undefined) {
+            stopping.active = false;
+            commands.stopTurn(stopping.input.runId);
+          }
           const stopped = connected
             ? yield* call(
                 session.call.interruptTurn(toHost(interrupt)),
@@ -657,9 +664,8 @@ const make = Effect.gen(function* () {
                   }),
               ).pipe(Effect.timeoutOption(STOP_TIMEOUT))
             : Option.none();
-          if (Option.isSome(stopped) || stopping?.active !== true) return;
+          if (Option.isSome(stopped) || stopping === undefined || !wasActive) return;
           // The host can't be asked. Ending the session stops the agent as soon as it can hear it.
-          stopping.active = false;
           emit({
             type: "turn.terminal",
             driver,

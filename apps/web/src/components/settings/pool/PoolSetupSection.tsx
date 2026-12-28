@@ -10,10 +10,12 @@ import {
   type PoolUnapprovedServer,
 } from "@t3tools/contracts/agentPool";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { useBlocker } from "@tanstack/react-router";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import { PlusIcon } from "lucide-react";
 import { useRef, useState } from "react";
 
+import { requestConfirmDialog } from "../../../confirmDialog";
 import { agentPoolEnvironment } from "../../../state/agentPool";
 import type { EnvironmentPresentation } from "../../../state/environments";
 import { useEnvironmentQuery } from "../../../state/query";
@@ -23,6 +25,7 @@ import { Switch } from "../../ui/switch";
 import { Textarea } from "../../ui/textarea";
 import { toastManager } from "../../ui/toast";
 import { SettingsRow, SettingsSection } from "../settingsLayout";
+import type { SettingsScopeSearch } from "../settingsScope";
 import { PoolConfirmButton } from "./PoolConfirmButton";
 import { PoolMcpDialog } from "./PoolMcpDialog";
 import { usePoolCommand } from "./usePoolCommand";
@@ -244,11 +247,44 @@ function InstructionsSection({
 }) {
   const gt = useGT();
   const edit = usePoolCommand(agentPoolEnvironment.editSetup);
-  const saved = entries.find((entry) => entry.kind === "instructions")?.text ?? "";
+  const entry = entries.find((held) => held.kind === "instructions");
+  const stored = entry?.kind === "instructions" ? entry.text : "";
+  const version = entry ? `${entry.version.counter}.${entry.version.environmentId}` : "";
+  // The setup is read again after a save answers, and until then holds the text it replaced.
+  const [sent, setSent] = useState<{ readonly text: string; readonly over: string } | null>(null);
+  const saved = sent?.over === version ? sent.text : stored;
   // Null while unedited, so another machine's edit shows as it arrives.
-  const [draft, setDraft] = useState<string | null>(null);
+  const [draft, setDraft] = useState<{ readonly text: string; readonly from: string } | null>(null);
   const [saving, setSaving] = useState(false);
-  const dirty = draft !== null && draft !== saved;
+  const dirty = draft !== null && draft.text !== saved;
+  const value = dirty ? draft.text : saved;
+  useBlocker({
+    shouldBlockFn: async ({ current, next }) =>
+      dirty &&
+      // Another page, or another machine's setup on this one.
+      (current.pathname !== next.pathname ||
+        (current.search as SettingsScopeSearch).machine !==
+          (next.search as SettingsScopeSearch).machine) &&
+      !(await (requestConfirmDialog(
+        gt`Leave without saving? Your changes to the shared instructions are lost.`,
+        { variant: "destructive" },
+      ) ?? Promise.resolve(false))),
+    enableBeforeUnload: () => dirty,
+  });
+  const save = async () => {
+    setSaving(true);
+    const result = await edit(
+      { environmentId, input: { edit: { kind: "instructions", text: value } } },
+      gt`Could not save the instructions`,
+    );
+    setSaving(false);
+    if (!result) return;
+    setSent({ text: value, over: version });
+    // Typing while it saved keeps the newer text.
+    setDraft((held) =>
+      held === null || held.text === value ? null : { text: held.text, from: value },
+    );
+  };
   return (
     <SettingsSection id="agent-pool-setup" title={gt`Shared instructions`}>
       <SettingsRow
@@ -260,36 +296,33 @@ function InstructionsSection({
               <Button size="sm" variant="ghost" disabled={saving} onClick={() => setDraft(null)}>
                 <T>Discard</T>
               </Button>
-              <Button
-                size="sm"
-                disabled={saving}
-                onClick={() => {
-                  setSaving(true);
-                  void edit(
-                    { environmentId, input: { edit: { kind: "instructions", text: draft } } },
-                    gt`Could not save the instructions`,
-                  ).then((result) => {
-                    setSaving(false);
-                    // Typing while it saved keeps the newer text.
-                    if (result) setDraft((current) => (current === draft ? null : current));
-                  });
-                }}
-              >
+              <Button size="sm" disabled={saving} onClick={() => void save()}>
                 <T>Save</T>
               </Button>
             </div>
           ) : null
         }
       >
-        <div className="pb-2">
+        <div className="grid gap-2 pb-2">
           <Textarea
             aria-label={gt`Shared instructions`}
             rows={6}
             dir="auto"
-            value={draft ?? saved}
+            value={value}
             maxLength={256 * 1024}
-            onChange={(event) => setDraft(event.target.value)}
+            onChange={(event) => {
+              const text = event.target.value;
+              setDraft(text === saved ? null : { text, from: draft?.from ?? saved });
+            }}
           />
+          {dirty && !saving && draft.from !== saved ? (
+            <p role="status" className="text-xs text-warning-foreground">
+              <T>
+                Another machine changed these while you were editing. Saving replaces its change;
+                Discard shows it.
+              </T>
+            </p>
+          ) : null}
         </div>
       </SettingsRow>
     </SettingsSection>

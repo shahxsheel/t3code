@@ -86,9 +86,9 @@ model.
   each adapter pins what matters above both
   ([Claude](../../apps/server/src/agentPool/agents/ClaudePoolAdapter.ts),
   [Codex](../../apps/server/src/agentPool/agents/CodexPoolAdapter.ts),
-  [Antigravity](../../apps/server/src/agentPool/agents/AntigravityPoolAdapter.ts), whose own file
-  tools can read its login, so it also checks each file they ask for). The saved sessions it writes
-  are read by T3 only through
+  [Antigravity](../../apps/server/src/agentPool/agents/AntigravityPoolAdapter.ts), whose tools can
+  read its login, so it runs with only the file tools that ask first, and each file they ask for is
+  checked). The saved sessions it writes are read by T3 only through
   [`savedSessions`](../../apps/server/src/agentPool/agents/savedSessions.ts). A new agent needs both.
 - **Local MCP commands belong to one provider session.** Only its current credential can use its
   gateway routes. Worktrees of the same project share discovery replies on disk. Keep credentials,

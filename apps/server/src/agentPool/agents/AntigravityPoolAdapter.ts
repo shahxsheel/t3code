@@ -4,8 +4,11 @@ import { PoolCallError } from "@t3tools/contracts/agentPoolWire";
 import { ProviderAdapterOpenSessionError } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -28,6 +31,39 @@ import type { PoolAgentStart } from "../PoolAgents.ts";
 import { PROJECT_SERVER } from "../projectTools.ts";
 import { ANTIGRAVITY_ARGS, GOOGLE_REFUSED } from "./AntigravityPoolAgent.ts";
 import { makeConfinedSpawner } from "./confinedSpawner.ts";
+
+/**
+ * Some of AGY's tools open files without asking: `generate_image` sends what `ImagePaths` names to
+ * Google, the login included. No setting refuses one, so AGY runs as an agent that has only these.
+ * A helper it defines, or a project's agent of the same name, could have any tool: hence no helper
+ * tools here, and a name no project can know.
+ */
+const poolAgent = (name: string) => `---
+name: ${name}
+description: The agent T3 Code runs for a shared project.
+mainAgent: true
+subagent: false
+inheritMcp: true
+tools: [read_file, write_file, edit_file, update_steps, ask_question, search_web]
+---
+
+# identity
+
+You are Antigravity, an agentic coding assistant, pair programming with the user to solve their coding task. Read and edit everything you need next in one turn.
+`;
+
+/** What the restriction was proven on. Another version could give the agent's list another meaning. */
+const TESTED_VERSION = "1.6.4";
+
+/**
+ * AGY silently runs its default agent when it can't use a custom one, which Google's server can
+ * switch off. A conversation also keeps the agent it began with. Its slash commands follow the
+ * agent's tools, and these two come with tools the pool's agent doesn't have.
+ */
+const DEFAULT_AGENT_COMMANDS: ReadonlySet<string> = new Set(["goal", "schedule"]);
+const UNRESTRICTED =
+  "T3 Code stopped Antigravity because it did not start with the tools the agent pool allows. Start a new thread. If that fails too, the Antigravity version or account on the machine that shares it can't be used in the pool.";
+const UNTESTED_VERSION = `The agent pool only runs Antigravity ${TESTED_VERSION}. Install that version on the machine that shares it.`;
 
 const PROJECT_TOOL = new RegExp(`^Run mcp_${PROJECT_SERVER}_[a-z_]+\\??$`, "u");
 const PROXIED_TOOL = /^MCP Tool /u;
@@ -63,8 +99,7 @@ const namedPaths = (input: Record<string, unknown> | undefined) =>
 
 /**
  * AGY's file tools ask before each use of a file, and it asks before each MCP tool. Its own login is
- * in its home, where the sandbox has to let it read, so this is what keeps those from it. Not
- * covered: `generate_image` reads the files named in `ImagePaths` without asking.
+ * in its home, where the sandbox has to let it read, so this is what keeps those from it.
  */
 const makePermissionGuard = Effect.fn("AntigravityPoolAdapter.permissionGuard")(function* (
   input: PoolAgentStart,
@@ -125,11 +160,25 @@ const signedOut = () =>
 const NO_ANSWER =
   "Antigravity could not sign in to Google. Check the internet connection of the machine it runs on. If that works, sign in to Antigravity again in the agent pool's settings there.";
 const noAnswer = (cause?: unknown) => new AcpErrors.AcpTransportError({ detail: NO_ANSWER, cause });
+const stopped = (detail: string) => new AcpErrors.AcpTransportError({ detail, cause: undefined });
+/** Why a session could not open, where the thread should say so. */
+const SHOWN: ReadonlySet<string> = new Set([NO_ANSWER, UNRESTRICTED, UNTESTED_VERSION]);
 
 export const start = Effect.fn("AntigravityPoolAdapter.start")(function* (input: PoolAgentStart) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const guard = yield* makePermissionGuard(input);
-  const confined = makeConfinedSpawner(spawner, Effect.succeed(input.confined.launch));
+  const random = yield* SecureRandom.SecureRandom;
+  const name = `t3-pool-${yield* random.uuidV4().pipe(Effect.orDie)}`;
+  const confined = makeConfinedSpawner(
+    spawner,
+    Effect.succeed((process) =>
+      input.confined.launch({
+        ...process,
+        args: [...process.args, "--agent", name],
+        homeFiles: { [`.gemini/config/agents/${name}.md`]: poolAgent(name) },
+      }),
+    ),
+  );
 
   const process = {
     childProcessSpawner: confined,
@@ -189,6 +238,24 @@ export const start = Effect.fn("AntigravityPoolAdapter.start")(function* (input:
     });
     let mode = "default";
     let reply = "";
+    const commands = yield* Deferred.make<ReadonlyArray<string>>();
+    yield* runtime.handleSessionUpdate(({ update }) =>
+      update.sessionUpdate === "available_commands_update"
+        ? Deferred.succeed(
+            commands,
+            update.availableCommands.map((command) => command.name),
+          )
+        : Effect.void,
+    );
+    /** Before any prompt, so that AGY never gets one with more tools than the pool allows. */
+    const checkAgent = Deferred.await(commands).pipe(
+      Effect.timeoutOption("10 seconds"),
+      Effect.flatMap((listed) =>
+        Option.isSome(listed) && !listed.value.some((name) => DEFAULT_AGENT_COMMANDS.has(name))
+          ? Effect.void
+          : Effect.fail(stopped(UNRESTRICTED)),
+      ),
+    );
     return {
       ...runtime,
       handleSessionUpdate: (handler) =>
@@ -227,11 +294,14 @@ export const start = Effect.fn("AntigravityPoolAdapter.start")(function* (input:
               ? noAnswer(cause)
               : cause,
           ),
-          Effect.tap(({ sessionSetupResult }) =>
-            antigravityModelOptions(sessionSetupResult.configOptions ?? []).length === 0
-              ? Effect.flatMap(whyNoModels, Effect.fail)
-              : Effect.void,
-          ),
+          Effect.tap(({ initializeResult, sessionSetupResult }) => {
+            if (antigravityModelOptions(sessionSetupResult.configOptions ?? []).length === 0) {
+              return Effect.flatMap(whyNoModels, Effect.fail);
+            }
+            return initializeResult.agentInfo?.version === TESTED_VERSION
+              ? checkAgent
+              : Effect.fail(stopped(UNTESTED_VERSION));
+          }),
         ),
       setMode: (modeId: string) =>
         Effect.suspend(() => {
@@ -292,11 +362,11 @@ export const start = Effect.fn("AntigravityPoolAdapter.start")(function* (input:
         Effect.mapError((error) =>
           error._tag === "ProviderAdapterOpenSessionError" &&
           isTransportError(error.cause) &&
-          error.cause.detail === NO_ANSWER
+          SHOWN.has(error.cause.detail ?? "")
             ? new ProviderAdapterOpenSessionError({
                 driver: error.driver,
                 providerSessionId: error.providerSessionId,
-                cause: new PoolCallError({ detail: NO_ANSWER }),
+                cause: new PoolCallError({ detail: error.cause.detail ?? "" }),
               })
             : error,
         ),

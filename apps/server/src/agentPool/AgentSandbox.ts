@@ -94,6 +94,8 @@ export interface AgentProcess {
   readonly args: ReadonlyArray<string>;
   /** Only LANG is passed on. Everything else an agent needs is set by the sandbox. */
   readonly env: Readonly<Record<string, string>>;
+  /** T3's own files for this launch, by their path in the new home. */
+  readonly homeFiles?: Readonly<Record<string, string>>;
 }
 
 class PoolFolderReplacedError extends Schema.TaggedError<PoolFolderReplacedError>()(
@@ -822,6 +824,11 @@ const make = Effect.gen(function* () {
         try {
           const home = newHome(purpose);
           homes.push(home);
+          for (const [name, content] of Object.entries(process.homeFiles ?? {})) {
+            const file = path.join(home.home, name);
+            NodeFS.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+            NodeFS.writeFileSync(file, content, { mode: 0o600, flag: "wx" });
+          }
           return { ...wrap(home, process.args, process.env.LANG), [confined]: true };
         } catch (cause) {
           throw new AgentSandboxUnavailableError({ driver, reason: "failed", cause });

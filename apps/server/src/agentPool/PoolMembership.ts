@@ -27,6 +27,7 @@ import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   AGENT_POOL_DRIVER,
   AgentPoolInstanceConfig,
+  pooledInstanceId,
   type ProviderInstanceHostedOn,
   ProviderInstanceId,
 } from "@t3tools/contracts/providerInstance";
@@ -531,9 +532,7 @@ const make = Effect.gen(function* () {
   // ── Provider instances ───────────────────────────────────────────
 
   const instanceIdOf = (environmentId: EnvironmentId, instanceId: ProviderInstanceId) =>
-    hash(JSON.stringify([environmentId, instanceId])).pipe(
-      Effect.map((id) => ProviderInstanceId.make(`pool-${id.slice(0, 20)}`)),
-    );
+    hash(JSON.stringify([environmentId, instanceId])).pipe(Effect.map(pooledInstanceId));
 
   /** Agents whose driver isn't known yet are listed only by id, so a restart removes none. */
   const sharedInstances = Effect.fnUntraced(function* (

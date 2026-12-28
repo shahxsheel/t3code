@@ -94,6 +94,12 @@ export type ProviderInstanceConfig = typeof ProviderInstanceConfig.Type;
  */
 export const AGENT_POOL_DRIVER = ProviderDriverKind.make("agentPool");
 
+/** How pool membership names its instances, so one that is gone can still be recognized. */
+export const pooledInstanceId = (hash: string) =>
+  ProviderInstanceId.make(`pool-${hash.slice(0, 20)}`);
+export const isPooledInstanceId = (instanceId: ProviderInstanceId) =>
+  /^pool-[0-9a-f]{20}$/u.test(instanceId);
+
 /** The machine a pooled agent is signed in on, and which of that machine's instances it is. */
 export const ProviderInstanceHostedOn = Schema.Struct({
   environmentId: EnvironmentId,

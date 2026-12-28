@@ -70,7 +70,10 @@ const LAST_RETRY_MS = 60_000;
 
 export class PoolHostUnreachableError extends Schema.TaggedError<PoolHostUnreachableError>()(
   "PoolHostUnreachableError",
-  { environmentId: EnvironmentId, cause: Schema.optional(Schema.Defect()) },
+  {
+    environmentId: EnvironmentId,
+    cause: Schema.optional(Schema.Defect()),
+  },
 ) {
   override get message(): string {
     return "The machine this agent runs on is offline.";
@@ -681,6 +684,12 @@ const make = Effect.gen(function* () {
       Effect.timeout(HANDSHAKE_TIMEOUT),
     );
     if (answered.type === "refused") {
+      // It restarted on another version, so what ran there is gone and nothing can resume.
+      const mismatch = new PoolVersionMismatchError({
+        ownVersion: protocolVersion,
+        peerVersion: answered.protocolVersion,
+      });
+      endAll(host, "failed", mismatch.message);
       yield* SubscriptionRef.update(host.progress, (held) => ({
         ...held,
         peerVersion: answered.protocolVersion,
@@ -859,6 +868,9 @@ const make = Effect.gen(function* () {
         Effect.timeout(HANDSHAKE_TIMEOUT),
       );
       if (hello.protocolVersion !== protocolVersion) {
+        // Frees the places its sessions held.
+        const stale = projects.get(environmentId);
+        if (stale !== undefined) endAll(stale, "ended");
         link.send(encodeToProject({ type: "refused", protocolVersion }));
         link.finish();
         return yield* flush;

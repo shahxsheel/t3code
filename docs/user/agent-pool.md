@@ -13,7 +13,7 @@ Put your own computers in a pool, and a thread on one can use a coding agent sig
 
 Open **Settings → Agent pool** and choose the machine you are setting up.
 
-1. On the first machine, choose **Start a pool**.
+1. On the first machine, turn on **Use the agent pool**.
 2. Under **Invite another machine**, choose **Create invite**, then **Copy invite**. An invite works once, for 10 minutes. Treat it like a password.
 3. On the second machine, choose **Join with invite**, paste it, and choose **Join**.
 
@@ -23,8 +23,10 @@ If the page says other machines can't reach this one, turn on network access or 
 
 On the machine that has the account you want to use, find **Shared from this machine**:
 
-1. Sign in under **Pool sign-in**. This is a second sign-in, kept apart from your own, so work for other machines can't touch it.
+1. Open the agent and sign in under **Pool sign-in**. This is a second sign-in, kept apart from your own, so work for other machines can't touch it.
 2. Tick the agent, or only the models you want to share.
+3. To cap how many tasks other machines run on it at once, set **Pool tasks at a time**. More tasks wait their turn. Your own don't count.
+4. Choose **Save changes**.
 
 If an agent shows a setup step instead, such as installing Bubblewrap on Linux, follow it first. T3 Code doesn't run a shared agent it can't isolate.
 
@@ -67,9 +69,13 @@ If the connection is lost, the thread waits up to 10 minutes for it to come back
 
 On the Agent pool page:
 
-- **Stop sharing:** untick the models. Threads using them stop.
+- **Stop sharing:** untick the models and choose **Save changes**.
+- **Stop a task:** open the agent and choose **Stop** next to the task.
+- **Pause:** turn off **Use the agent pool**. The machine stays in the pool and keeps its sign-ins and ticks, so turning it on again needs no invite.
 - **Remove a machine:** choose **Remove** next to it under **Machines**. It needs a new invite to return.
-- **Leave:** choose **Leave pool**. This removes that machine's pool sign-ins and the project copies it holds.
+- **Leave:** choose **Leave pool** at the bottom. This removes that machine's pool sign-ins and the project copies it holds.
+
+If a change would stop a task that another machine is running, T3 Code asks first. You can make the change when the task finishes, or stop the task now.
 
 ## Limits
 

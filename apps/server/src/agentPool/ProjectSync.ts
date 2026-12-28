@@ -1449,7 +1449,8 @@ const make = Effect.gen(function* () {
           const known = new Set(listed.map(({ path }) => path));
           // Exposed by an agent's edit to an ignore file. The answer given here settles them.
           for (const path of withheld) {
-            if (withParents(path, (path) => known.has(path))) continue;
+            // What led to it may be a file or a link by now.
+            if (withParents(path, (path) => known.has(path)) || tree.parentBlocked(path)) continue;
             const entry = size(path);
             if (entry) listed.push({ path, directory: entry.kind === "directory" });
           }

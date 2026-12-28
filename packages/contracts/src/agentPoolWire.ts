@@ -63,6 +63,7 @@ export const POOL_RECONNECT_WINDOW_MS = 10 * 60 * 1000;
 
 // ── Who is calling ───────────────────────────────────────────────────
 
+export const POOL_CONNECT_ROUTE = "/api/pool/connect";
 export const POOL_CONNECT_JWT_TYP = "t3-agent-pool+jwt";
 export const POOL_WELCOME_JWT_TYP = "t3-agent-pool-welcome+jwt";
 

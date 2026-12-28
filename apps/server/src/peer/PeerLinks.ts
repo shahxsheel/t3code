@@ -230,6 +230,12 @@ const preferEncrypted = (origins: ReadonlyArray<string>) => {
   return encrypted.length > 0 ? encrypted : origins;
 };
 
+/** The origins of `urls` that credentials may be sent to, by the same rules a link follows. */
+export const usableOrigins = (urls: ReadonlyArray<string>) =>
+  Effect.forEach(urls, (url) => Effect.option(peerOrigin(url))).pipe(
+    Effect.map((origins) => [...new Set(preferEncrypted(origins.flatMap(Option.toArray)))]),
+  );
+
 /** The system error under a failed connection, such as ECONNREFUSED or ENOTFOUND. */
 const connectionCode = (cause: unknown) =>
   [cause, Predicate.hasProperty(cause, "cause") ? cause.cause : undefined]

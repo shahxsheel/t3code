@@ -1,0 +1,164 @@
+import { expect, it } from "@effect/vitest";
+import type { PoolMcpServer, PoolSetupEdit } from "@t3tools/contracts/agentPool";
+import { POOL_CONNECT_JWT_TYP } from "@t3tools/contracts/agentPoolWire";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
+
+import { joinPool, startMachine } from "./pool.testkit.ts";
+
+const mcpEdit = (server: PoolMcpServer): PoolSetupEdit => ({
+  kind: "mcp_server",
+  name: "tracker" as never,
+  server,
+});
+
+it.effect("an invite lets one machine in once, and a machine that left learns nothing more", () =>
+  Effect.gen(function* () {
+    const [a, b, c] = yield* Effect.all([startMachine("a"), startMachine("b"), startMachine("c")]);
+    yield* a.membership.join(null);
+    const invite = yield* a.membership.createInvite;
+    yield* b.membership.join(invite);
+
+    expect((yield* b.membership.status).members.map((member) => member.label)).toEqual(["a", "b"]);
+    const refused = yield* Effect.flip(c.membership.join(invite));
+    expect(refused).toMatchObject({ _tag: "PoolJoinError", reason: "code_rejected" });
+
+    const old = Option.getOrThrow(yield* a.membership.state);
+    yield* a.membership.removeMember(b.id);
+    // A member that was offline sends what it still holds; the removal has to win.
+    yield* a.membership.mergeState(old);
+    expect((yield* a.membership.status).members.map((member) => member.label)).toEqual(["a"]);
+
+    yield* b.membership.mergeState(Option.getOrThrow(yield* a.membership.state));
+    expect((yield* b.membership.status).poolId).toBeNull();
+  }),
+);
+
+it.effect("shares no MCP value unless the user marked it safe", () =>
+  Effect.gen(function* () {
+    const [a, b] = yield* Effect.all([startMachine("a"), startMachine("b")]);
+    yield* joinPool(a, b);
+    const server: PoolMcpServer = {
+      enabled: true,
+      safe: ["debug", "eu"],
+      transport: {
+        type: "stdio",
+        command: "npx",
+        args: [
+          ["-y"],
+          ["mcp-tracker@2.0.0"],
+          ["--region=eu"],
+          ["--api-key"],
+          ["hidden-1"],
+          ["--token=hidden-2"],
+          ["--header=Authorization: Bearer hidden-3"],
+          ["https://me:hidden-4@tracker.test/hiddenpath5aaaaaaaaaa/sse?q=1&access_token=hidden-6"],
+          ['{"password":"hidden-7"}'],
+        ],
+        env: [
+          { name: "LOG_LEVEL", value: "debug" },
+          { name: "TEAM", value: "hidden-8" },
+        ],
+      },
+    };
+    yield* a.membership.editSetup(mcpEdit(server));
+
+    const shared = Option.getOrThrow(yield* a.membership.state);
+    expect(JSON.stringify(shared)).not.toContain("hidden");
+    expect(JSON.stringify(shared)).toContain("--region=eu");
+    yield* b.membership.mergeState(shared);
+
+    // The machine that made the edit can run the server; the other one asks for its own values.
+    const [own] = yield* a.membership.mcpServers;
+    const transport = own?.transport.type === "stdio" ? own.transport : undefined;
+    expect(transport?.args).toEqual(
+      server.transport.type === "stdio" ? server.transport.args.flat() : [],
+    );
+    expect(transport?.env.map((variable) => variable.value)).toEqual(["debug", "hidden-8"]);
+    expect(yield* b.membership.mcpServers).toEqual([]);
+
+    const { missingSecrets } = yield* b.membership.status;
+    expect(missingSecrets).toHaveLength(8);
+    yield* Effect.forEach(missingSecrets, (ref) =>
+      b.membership.saveSecret(ref, Redacted.make("own")),
+    );
+    expect(yield* b.membership.mcpServers).toHaveLength(1);
+
+    // Saving the shared form again, as a client does to switch it off, cuts nothing twice.
+    const entry = shared.setup[0];
+    if (entry?.kind !== "mcp_server" || entry.server === null) throw new Error("no server");
+    yield* a.membership.editSetup(mcpEdit({ ...entry.server, enabled: false }));
+    expect((yield* a.membership.setup)[0]).toMatchObject({
+      server: { ...entry.server, enabled: false },
+    });
+    expect((yield* a.membership.status).missingSecrets).toEqual([]);
+
+    expect(yield* b.savedSecrets).toBe(8);
+    yield* b.membership.leave;
+    expect(yield* b.savedSecrets).toBe(0);
+  }),
+);
+
+it.effect("accepts a member's proof once, and nobody else's", () =>
+  Effect.gen(function* () {
+    const [a, b, outsider] = yield* Effect.all([
+      startMachine("a"),
+      startMachine("b"),
+      startMachine("c"),
+    ]);
+    yield* joinPool(a, b);
+    yield* outsider.membership.join(null);
+    const { poolId } = Option.getOrThrow(yield* a.membership.state);
+    const proof = { typ: POOL_CONNECT_JWT_TYP, audience: a.id, poolId } as const;
+    const verify = (token: string) =>
+      a.membership.verifyProof({ typ: POOL_CONNECT_JWT_TYP, token }).pipe(
+        Effect.map(({ member, farewell }) => (farewell === undefined ? member.label : "farewell")),
+        Effect.catchTags({ PoolProofError: (error) => Effect.succeed(error.reason) }),
+      );
+
+    const token = yield* b.membership.signProof({ ...proof, jti: "1" });
+    expect(yield* verify(token)).toBe("b");
+    expect(yield* verify(token)).toBe("replayed");
+
+    // Another machine's key, first under its own name and then under a member's.
+    const foreign = yield* outsider.membership.signProof({ ...proof, jti: "2" });
+    expect(yield* verify(foreign)).toBe("not_a_member");
+    const [header, , signature] = foreign.split(".");
+    const claims = (yield* b.membership.signProof({ ...proof, jti: "3" })).split(".")[1];
+    expect(yield* verify([header, claims, signature].join("."))).toBe("invalid");
+    const elsewhere = yield* b.membership.signProof({ ...proof, audience: outsider.id, jti: "4" });
+    expect(yield* verify(elsewhere)).toBe("invalid");
+
+    yield* a.membership.removeMember(b.id);
+    const late = yield* b.membership.signProof({ ...proof, jti: "5" });
+    expect(yield* verify(late)).toBe("farewell");
+  }),
+);
+
+it.effect("keeps the pool across a restart, and holds it back while policy rules it out", () =>
+  Effect.gen(function* () {
+    const a = yield* startMachine("a");
+    const b = yield* startMachine("b");
+    yield* joinPool(a, b);
+    yield* b.membership.setSharedModels([
+      { instanceId: ProviderInstanceId.make("codex"), model: "gpt" },
+    ]);
+    const { stateFolder } = b;
+    const restarted = yield* startMachine("b", { stateFolder });
+    expect((yield* restarted.membership.status).members).toMatchObject([
+      { label: "a" },
+      { label: "b", sharedModels: [{ model: "gpt" }] },
+    ]);
+
+    const managed = yield* startMachine("b", {
+      stateFolder,
+      policy: { version: 1, organization: "Acme", limits: { agentPool: false } } as never,
+    });
+    expect((yield* managed.membership.status).poolId).toBeNull();
+    expect(yield* Effect.flip(managed.membership.join(null))).toMatchObject({
+      _tag: "ManagedPolicyRefusedError",
+    });
+  }),
+);

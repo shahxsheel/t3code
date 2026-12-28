@@ -61,6 +61,17 @@ import {
   TrimmedNonEmptyString,
   TurnItemId,
 } from "./baseSchemas.ts";
+import {
+  PoolEditSetupInput,
+  PoolInvite,
+  PoolJoinInput,
+  PoolRemoveMemberInput,
+  PoolRequestError,
+  PoolSaveSecretInput,
+  PoolSetSharedModelsInput,
+  PoolSetupResult,
+  PoolStatus,
+} from "./agentPool.ts";
 import { SecretSourceCheckResult } from "./settingsSecretValue.ts";
 import { SecretReference } from "./secretReference.ts";
 import {
@@ -680,6 +691,15 @@ export const WS_METHODS = {
   peerLinksThreadItem: "peerLinks.threadItem",
   peerLinksPairClient: "peerLinks.pairClient",
   peerLinksPairLink: "peerLinks.pairLink",
+  subscribeAgentPool: "agentPool.subscribe",
+  agentPoolGetSetup: "agentPool.getSetup",
+  agentPoolJoin: "agentPool.join",
+  agentPoolCreateInvite: "agentPool.createInvite",
+  agentPoolLeave: "agentPool.leave",
+  agentPoolRemoveMember: "agentPool.removeMember",
+  agentPoolSetSharedModels: "agentPool.setSharedModels",
+  agentPoolEditSetup: "agentPool.editSetup",
+  agentPoolSaveSecret: "agentPool.saveSecret",
   serverGetSettings: "server.getSettings",
   serverUpdateSettings: "server.updateSettings",
   serverDiscoverSourceControl: "server.discoverSourceControl",
@@ -1185,6 +1205,57 @@ const WsPeerLinksPairLinkRpc = Rpc.make(WS_METHODS.peerLinksPairLink, {
   payload: PeerLinkLinkPairingInput,
   success: PeerLinkClientPairingResult,
   error: Schema.Union([PeerLinkError, EnvironmentAuthorizationError]),
+});
+
+const WsSubscribeAgentPoolRpc = Rpc.make(WS_METHODS.subscribeAgentPool, {
+  payload: Schema.Struct({}),
+  success: PoolStatus,
+  error: EnvironmentAuthorizationError,
+  stream: true,
+});
+
+const agentPoolError = Schema.Union([PoolRequestError, EnvironmentAuthorizationError]);
+
+const WsAgentPoolGetSetupRpc = Rpc.make(WS_METHODS.agentPoolGetSetup, {
+  payload: Schema.Struct({}),
+  success: PoolSetupResult,
+  error: agentPoolError,
+});
+
+const WsAgentPoolJoinRpc = Rpc.make(WS_METHODS.agentPoolJoin, {
+  payload: PoolJoinInput,
+  error: agentPoolError,
+});
+
+const WsAgentPoolCreateInviteRpc = Rpc.make(WS_METHODS.agentPoolCreateInvite, {
+  payload: Schema.Struct({}),
+  success: PoolInvite,
+  error: agentPoolError,
+});
+
+const WsAgentPoolLeaveRpc = Rpc.make(WS_METHODS.agentPoolLeave, {
+  payload: Schema.Struct({}),
+  error: agentPoolError,
+});
+
+const WsAgentPoolRemoveMemberRpc = Rpc.make(WS_METHODS.agentPoolRemoveMember, {
+  payload: PoolRemoveMemberInput,
+  error: agentPoolError,
+});
+
+const WsAgentPoolSetSharedModelsRpc = Rpc.make(WS_METHODS.agentPoolSetSharedModels, {
+  payload: PoolSetSharedModelsInput,
+  error: agentPoolError,
+});
+
+const WsAgentPoolEditSetupRpc = Rpc.make(WS_METHODS.agentPoolEditSetup, {
+  payload: PoolEditSetupInput,
+  error: agentPoolError,
+});
+
+const WsAgentPoolSaveSecretRpc = Rpc.make(WS_METHODS.agentPoolSaveSecret, {
+  payload: PoolSaveSecretInput,
+  error: agentPoolError,
 });
 
 const WsPeerLinksAnswerRequestRpc = Rpc.make(WS_METHODS.peerLinksAnswerRequest, {
@@ -2876,6 +2947,15 @@ export const WsRpcGroup = RpcGroup.make(
   WsPeerLinksThreadItemRpc,
   WsPeerLinksPairClientRpc,
   WsPeerLinksPairLinkRpc,
+  WsSubscribeAgentPoolRpc,
+  WsAgentPoolGetSetupRpc,
+  WsAgentPoolJoinRpc,
+  WsAgentPoolCreateInviteRpc,
+  WsAgentPoolLeaveRpc,
+  WsAgentPoolRemoveMemberRpc,
+  WsAgentPoolSetSharedModelsRpc,
+  WsAgentPoolEditSetupRpc,
+  WsAgentPoolSaveSecretRpc,
   WsServerDiscoverSourceControlRpc,
   WsServerCheckSecretSourceRpc,
   WsServerSearchAcpRegistryRpc,

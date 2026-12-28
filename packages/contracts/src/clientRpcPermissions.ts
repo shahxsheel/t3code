@@ -112,6 +112,16 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.peerLinksAnswerRequest]: AuthAccessWriteScope,
   [WS_METHODS.peerLinksPairClient]: AuthAccessWriteScope,
   [WS_METHODS.peerLinksPairLink]: AuthAccessWriteScope,
+  // A pool member can run its agents' work here and spend this machine's subscriptions.
+  [WS_METHODS.agentPoolJoin]: AuthAccessWriteScope,
+  [WS_METHODS.agentPoolCreateInvite]: AuthAccessWriteScope,
+  [WS_METHODS.agentPoolLeave]: AuthAccessWriteScope,
+  [WS_METHODS.agentPoolRemoveMember]: AuthAccessWriteScope,
+  [WS_METHODS.agentPoolSetSharedModels]: AuthAccessWriteScope,
+  // The setup holds MCP servers, which are commands, and instructions for every agent.
+  [WS_METHODS.agentPoolGetSetup]: AuthProvidersManageScope,
+  [WS_METHODS.agentPoolEditSetup]: AuthProvidersManageScope,
+  [WS_METHODS.agentPoolSaveSecret]: AuthProvidersManageScope,
   // Moving a thread ends its work here and starts it on the linked environment.
   [WS_METHODS.threadHandoffStart]: AuthOrchestrationOperateScope,
   [WS_METHODS.threadHandoffCancel]: AuthOrchestrationOperateScope,

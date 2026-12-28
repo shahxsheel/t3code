@@ -86,13 +86,29 @@ const PoolMcpVariable = Schema.Union([
   Schema.Struct({ name: TrimmedNonEmptyString, value: Schema.String }),
 ]);
 
-/** An `McpServerConfig` that names its secrets without holding them; each machine asks for its own. */
+/** Text in order, with each key-like part replaced by the name machines keep their own value under. */
+export const PoolMcpText = Schema.Array(
+  Schema.Union([Schema.String, Schema.Struct({ secret: TrimmedNonEmptyString })]),
+);
+export type PoolMcpText = typeof PoolMcpText.Type;
+
+/**
+ * An `McpServerConfig` that names its secrets without holding them; each machine asks for its own.
+ * An edit may carry values: `editSetup` keeps on its own machine all it doesn't find in `safe`.
+ */
 export const PoolMcpServer = Schema.Struct({
   enabled: Schema.Boolean,
+  /** The exact values the user marked safe to share. A changed value has to be marked again. */
+  safe: Schema.Array(Schema.String),
   transport: Schema.Union([
-    Schema.Struct({ ...McpStdioTransport.fields, env: Schema.Array(PoolMcpVariable) }),
+    Schema.Struct({
+      ...McpStdioTransport.fields,
+      args: Schema.Array(PoolMcpText),
+      env: Schema.Array(PoolMcpVariable),
+    }),
     Schema.Struct({
       ...McpHttpTransport.fields,
+      url: PoolMcpText,
       headers: Schema.Array(PoolMcpVariable),
       oauth: Schema.optionalKey(
         Schema.Struct({
@@ -112,28 +128,39 @@ export const PoolSkillFile = Schema.Struct({
 });
 export type PoolSkillFile = typeof PoolSkillFile.Type;
 
-/**
- * One separately versioned part of the shared setup. Two machines editing different entries keep
- * both edits; for the same entry the newer version wins. A null body is a removal, which is kept.
- */
-export const PoolSetupEntry = Schema.Union([
-  Schema.Struct({
+const setupFields = {
+  instructions: {
     kind: Schema.Literal("instructions"),
     text: Schema.String.check(Schema.isMaxLength(256 * 1024)),
-    version: PoolVersion,
-  }),
-  Schema.Struct({
+  },
+  skill: {
     kind: Schema.Literal("skill"),
     name: TrimmedNonEmptyString.check(Schema.isMaxLength(128)),
     files: Schema.NullOr(Schema.Array(PoolSkillFile)),
-    version: PoolVersion,
-  }),
-  Schema.Struct({
+  },
+  mcpServer: {
     kind: Schema.Literal("mcp_server"),
     name: McpServerName,
     server: Schema.NullOr(PoolMcpServer),
-    version: PoolVersion,
-  }),
+  },
+};
+
+/** Adds or replaces one part of the shared setup. A null body removes it. */
+export const PoolSetupEdit = Schema.Union([
+  Schema.Struct(setupFields.instructions),
+  Schema.Struct(setupFields.skill),
+  Schema.Struct(setupFields.mcpServer),
+]);
+export type PoolSetupEdit = typeof PoolSetupEdit.Type;
+
+/**
+ * One separately versioned part of the shared setup. Two machines editing different entries keep
+ * both edits; for the same entry the newer version wins. A removal is kept, with its null body.
+ */
+export const PoolSetupEntry = Schema.Union([
+  Schema.Struct({ ...setupFields.instructions, version: PoolVersion }),
+  Schema.Struct({ ...setupFields.skill, version: PoolVersion }),
+  Schema.Struct({ ...setupFields.mcpServer, version: PoolVersion }),
 ]);
 export type PoolSetupEntry = typeof PoolSetupEntry.Type;
 
@@ -156,6 +183,8 @@ export const PoolInvite = Schema.Struct({
 });
 export type PoolInvite = typeof PoolInvite.Type;
 
+export const POOL_JOIN_ROUTE = "/api/pool/join";
+
 export const PoolJoinRequest = Schema.Struct({
   code: TrimmedNonEmptyString,
   member: PoolMember,
@@ -164,7 +193,7 @@ export type PoolJoinRequest = typeof PoolJoinRequest.Type;
 
 export const PoolSecretRef = Schema.Struct({
   server: McpServerName,
-  /** Null is the server's OAuth client secret. */
+  /** A variable, a header or a `PoolMcpText` secret. Null is the server's OAuth client secret. */
   variable: Schema.NullOr(TrimmedNonEmptyString),
 });
 export type PoolSecretRef = typeof PoolSecretRef.Type;
@@ -197,6 +226,24 @@ export const PoolStatus = Schema.Struct({
   missingSecrets: Schema.Array(PoolSecretRef),
 });
 export type PoolStatus = typeof PoolStatus.Type;
+
+export const PoolJoinInput = Schema.Struct({
+  /** Null starts a new pool. */
+  invite: Schema.NullOr(PoolInvite),
+});
+export const PoolRemoveMemberInput = Schema.Struct({ environmentId: EnvironmentId });
+export const PoolSetSharedModelsInput = Schema.Struct({ models: Schema.Array(PoolSharedModel) });
+export const PoolEditSetupInput = Schema.Struct({ edit: PoolSetupEdit });
+export const PoolSaveSecretInput = Schema.Struct({
+  ref: PoolSecretRef,
+  value: Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(64 * 1024)),
+});
+export const PoolSetupResult = Schema.Struct({ setup: Schema.Array(PoolSetupEntry) });
+
+/** Why a client's change to the pool was refused, in words for the user. */
+export class PoolRequestError extends Schema.TaggedError<PoolRequestError>()("PoolRequestError", {
+  message: Schema.String,
+}) {}
 
 export const POOL_LARGE_IGNORED_FOLDER_BYTES = 1_000_000_000;
 

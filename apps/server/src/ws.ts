@@ -147,6 +147,7 @@ import { CanRememberProjectApproval } from "./orchestration-v2/CommandPolicy.ts"
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
 import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
+import * as PoolMembership from "./agentPool/PoolMembership.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
 
@@ -161,6 +162,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
@@ -3554,6 +3556,7 @@ const layerWsRpc = (
         const storageCleanup = yield* StorageCleanup.StorageCleanup;
         const databaseStorage = yield* DatabaseStorage.DatabaseStorage;
         const serverSettings = yield* ServerSettings.ServerSettingsService;
+        const poolMembership = yield* PoolMembership.PoolMembership;
         const peerLinks = yield* PeerLinks.PeerLinks;
         const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
         const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
@@ -4413,6 +4416,32 @@ const layerWsRpc = (
             peerClientPairing.request(input, currentSession),
           [WS_METHODS.peerLinksPairLink]: (input) =>
             peerClientPairing.requestForLink(input, currentSession),
+          [WS_METHODS.subscribeAgentPool]: () => poolMembership.statusChanges,
+          [WS_METHODS.agentPoolGetSetup]: () =>
+            poolMembership.setup.pipe(
+              Effect.map((setup) => ({ setup })),
+              Effect.mapError(PoolMembership.toRequestError),
+            ),
+          [WS_METHODS.agentPoolJoin]: ({ invite }) =>
+            poolMembership.join(invite).pipe(Effect.mapError(PoolMembership.toRequestError)),
+          [WS_METHODS.agentPoolCreateInvite]: () =>
+            poolMembership.createInvite.pipe(Effect.mapError(PoolMembership.toRequestError)),
+          [WS_METHODS.agentPoolLeave]: () =>
+            poolMembership.leave.pipe(Effect.mapError(PoolMembership.toRequestError)),
+          [WS_METHODS.agentPoolRemoveMember]: ({ environmentId }) =>
+            poolMembership
+              .removeMember(environmentId)
+              .pipe(Effect.mapError(PoolMembership.toRequestError)),
+          [WS_METHODS.agentPoolSetSharedModels]: ({ models }) =>
+            poolMembership
+              .setSharedModels(models)
+              .pipe(Effect.mapError(PoolMembership.toRequestError)),
+          [WS_METHODS.agentPoolEditSetup]: ({ edit }) =>
+            poolMembership.editSetup(edit).pipe(Effect.mapError(PoolMembership.toRequestError)),
+          [WS_METHODS.agentPoolSaveSecret]: ({ ref, value }) =>
+            poolMembership
+              .saveSecret(ref, Redacted.make(value))
+              .pipe(Effect.mapError(PoolMembership.toRequestError)),
           [WS_METHODS.peerLinksAnswerRequest]: (input) =>
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
               Effect.andThen(peerLinkRequests.answer(input)),
@@ -5325,6 +5354,7 @@ export const layer = Layer.unwrap(
     const threadIssues = yield* ThreadIssueService.ThreadIssueService;
     const issueTrackers = yield* IssueTrackerConnections.IssueTrackerConnections;
     const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
+    const poolMembership = yield* PoolMembership.PoolMembership;
     const peerLinks = yield* PeerLinks.PeerLinks;
     const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
@@ -5376,7 +5406,12 @@ export const layer = Layer.unwrap(
                   reviewGuides,
                 ),
               ),
-              Layer.provide(Layer.succeed(PeerLinks.PeerLinks, peerLinks)),
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(PeerLinks.PeerLinks, peerLinks),
+                  Layer.succeed(PoolMembership.PoolMembership, poolMembership),
+                ),
+              ),
               Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),
               Layer.provide(Layer.succeed(PeerThreadRelay.PeerThreadRelay, peerThreadRelay)),
               Layer.provide(Layer.succeed(PeerClientPairing.PeerClientPairing, peerClientPairing)),

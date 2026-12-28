@@ -1,32 +1,85 @@
-import type {
-  PoolInvite,
+import {
+  AgentPoolId,
+  isNewerPoolVersion,
+  MAX_POOL_SETUP_BYTES,
+  POOL_JOIN_ROUTE,
+  type PoolInvite,
   PoolJoinRequest,
-  PoolMember,
-  PoolSecretRef,
+  type PoolMember,
+  PoolRequestError,
+  type PoolSecretRef,
+  type PoolSetupEdit,
   PoolSetupEntry,
-  PoolSharedModel,
+  type PoolSharedModel,
   PoolState,
   PoolStatus,
+  type PoolVersion,
 } from "@t3tools/contracts/agentPool";
-import type {
+import {
   POOL_CONNECT_JWT_TYP,
-  POOL_WELCOME_JWT_TYP,
+  type POOL_WELCOME_JWT_TYP,
+  PoolProofClaims,
   PoolSharedAgent,
 } from "@t3tools/contracts/agentPoolWire";
 import type { ResolvedMcpServer } from "@t3tools/contracts/agentTools";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type {
-  ProviderInstanceHostedOn,
+import {
+  AGENT_POOL_DRIVER,
+  AgentPoolInstanceConfig,
+  type ProviderInstanceHostedOn,
   ProviderInstanceId,
 } from "@t3tools/contracts/providerInstance";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { decodeRelayJwt, verifyRelayJwt } from "@t3tools/shared/relayJwt";
 import * as Context from "effect/Context";
-import type * as Effect from "effect/Effect";
-import type * as Option from "effect/Option";
-import type * as Redacted from "effect/Redacted";
+import * as Digest from "effect/crypto/Digest";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Signature from "effect/crypto/Signature";
+import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Base64Url from "effect/encoding/Base64Url";
+import * as Hex from "effect/encoding/Hex";
+import * as FileSystem from "effect/FileSystem";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
-import type * as Stream from "effect/Stream";
+import * as Semaphore from "effect/Semaphore";
+import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 
-import type { ManagedPolicyRefusedError } from "../policy/managedLimits.ts";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as EnvironmentKeys from "../cloud/environmentKeys.ts";
+import * as ManagedEndpointRuntime from "../cloud/ManagedEndpointRuntime.ts";
+import * as ServerConfig from "../config.ts";
+import * as DirectEndpoints from "../environment/DirectEndpoints.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { probeTimeout, usableOrigins } from "../peer/PeerLinks.ts";
+import {
+  allowsAgentPool,
+  type ManagedPolicyRefusedError,
+  refuseAgentPool,
+} from "../policy/managedLimits.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import { forkParked } from "../serverActivation.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { mcpSecretNames, resolveMcpTransport, splitMcpSecrets } from "./mcpSecrets.ts";
+
+export const POOL_REPLAY_MARKER_PREFIX = "agent-pool-proof-";
+const POOL_FILE = "agent-pool.json";
+const INVITE_LIFETIME = Duration.minutes(10);
+const PROOF_LIFETIME = Duration.minutes(1);
 
 export class PoolStorageError extends Schema.TaggedError<PoolStorageError>()("PoolStorageError", {
   operation: Schema.Literals(["read", "write"]),
@@ -47,13 +100,21 @@ export class PoolNotJoinedError extends Schema.TaggedError<PoolNotJoinedError>()
 }
 
 export class PoolJoinError extends Schema.TaggedError<PoolJoinError>()("PoolJoinError", {
-  reason: Schema.Literals(["already_joined", "code_rejected", "unreachable", "insecure_address"]),
+  reason: Schema.Literals([
+    "already_joined",
+    "platform",
+    "code_rejected",
+    "unreachable",
+    "insecure_address",
+  ]),
   cause: Schema.optional(Schema.Defect()),
 }) {
   override get message(): string {
     switch (this.reason) {
       case "already_joined":
         return "This machine is already in a pool. Leave it first.";
+      case "platform":
+        return "Agent pools need macOS or Linux. On Windows, run T3 Code in WSL.";
       case "code_rejected":
         return "This invite was used or has expired. Create a new one.";
       case "unreachable":
@@ -91,9 +152,6 @@ export class PoolNoMachineOnlineError extends Schema.TaggedError<PoolNoMachineOn
   }
 }
 
-type WithoutVersion<Entry> = Entry extends unknown ? Omit<Entry, "version"> : never;
-export type PoolSetupEdit = WithoutVersion<PoolSetupEntry>;
-
 type PoolProofType = typeof POOL_CONNECT_JWT_TYP | typeof POOL_WELCOME_JWT_TYP;
 
 /**
@@ -104,12 +162,14 @@ export class PoolMembership extends Context.Service<
   PoolMembership,
   {
     readonly status: Effect.Effect<PoolStatus>;
+    /** Starts with the current one. */
     readonly statusChanges: Stream.Stream<PoolStatus>;
     /** Without an invite, starts a new pool. */
     readonly join: (
       invite: PoolInvite | null,
     ) => Effect.Effect<void, PoolJoinError | PoolStorageError | ManagedPolicyRefusedError>;
-    readonly createInvite: Effect.Effect<PoolInvite, PoolNotJoinedError | PoolStorageError>;
+    /** Kept in memory only, so a restart withdraws it. */
+    readonly createInvite: Effect.Effect<PoolInvite, PoolNotJoinedError>;
     /** Uses the code up even when a later step fails. */
     readonly acceptJoin: (
       request: PoolJoinRequest,
@@ -125,6 +185,8 @@ export class PoolMembership extends Context.Service<
     readonly setSharedModels: (
       models: ReadonlyArray<PoolSharedModel>,
     ) => Effect.Effect<void, PoolNotJoinedError | PoolStorageError>;
+    readonly setup: Effect.Effect<ReadonlyArray<PoolSetupEntry>, PoolNotJoinedError>;
+    /** Keeps on this machine every MCP value the user didn't mark safe, and shares only its name. */
     readonly editSetup: (
       edit: PoolSetupEdit,
     ) => Effect.Effect<void, PoolNotJoinedError | PoolSetupTooLargeError | PoolStorageError>;
@@ -135,22 +197,37 @@ export class PoolMembership extends Context.Service<
     /** The setup's servers with this machine's secrets, leaving out any that still lacks one. */
     readonly mcpServers: Effect.Effect<ReadonlyArray<ResolvedMcpServer>, PoolStorageError>;
 
+    /** None while this machine is in no pool, or while managed policy rules the pool out. */
     readonly state: Effect.Effect<Option.Option<PoolState>>;
-    readonly stateChanges: Stream.Stream<PoolState>;
+    /** Starts with the current one. */
+    readonly stateChanges: Stream.Stream<Option.Option<PoolState>>;
     /** Merges only for the same pool. A machine that finds itself removed leaves. */
     readonly mergeState: (state: PoolState) => Effect.Effect<void, PoolStorageError>;
+    /** Checks this machine's label and addresses again, and tells the pool if they changed. */
+    readonly refreshSelf: Effect.Effect<void>;
     readonly signProof: (input: {
       readonly typ: PoolProofType;
+      /** The verified proof's own when answering one, else the current pool. */
+      readonly poolId?: AgentPoolId;
       readonly audience: EnvironmentId;
       readonly jti: string;
     }) => Effect.Effect<string, PoolNotJoinedError | PoolProofError>;
-    /** Accepts each connect proof once. `answers` is the `jti` a welcome proof has to repeat. */
+    /**
+     * Accepts each connect proof once. `answers` is the `jti` a welcome proof has to repeat.
+     * With a `farewell`, one of the two machines is out of the pool: the other side gets that
+     * state and nothing else, which is how a machine that was offline learns of it.
+     */
     readonly verifyProof: (input: {
       readonly typ: PoolProofType;
       readonly token: string;
       readonly answers?: string;
     }) => Effect.Effect<
-      { readonly member: PoolMember; readonly jti: string },
+      {
+        readonly member: PoolMember;
+        readonly poolId: AgentPoolId;
+        readonly jti: string;
+        readonly farewell?: PoolState;
+      },
       PoolNotJoinedError | PoolProofError
     >;
     /** Completes once the machine is out of the pool, or this one is. */
@@ -179,3 +256,723 @@ export class PoolMembership extends Context.Service<
     ) => Effect.Effect<ProviderInstanceId, PoolNoMachineOnlineError>;
   }
 >()("t3/agentPool/PoolMembership") {}
+
+export const toRequestError = (error: { readonly message: string }) =>
+  new PoolRequestError({ message: error.message });
+
+type SharedAgents = Readonly<Record<string, ReadonlyArray<PoolSharedAgent>>>;
+
+const StoredPool = Schema.Struct({
+  state: Schema.NullOr(PoolState),
+  /** The pool this machine last left, for members that were offline and still have to be told. */
+  left: Schema.NullOr(PoolState),
+  /** Last lists heard. Dropped when a new version can't read them: the next connection sends one. */
+  agents: Schema.Record(Schema.String, Schema.Array(PoolSharedAgent)).pipe(
+    Schema.catchDecoding(() => Effect.succeedSome({})),
+  ),
+});
+const StoredPoolJson = Schema.fromJsonString(Schema.toCodecJson(StoredPool));
+const decodeStored = Schema.decodeEffect(StoredPoolJson);
+const encodeStored = Schema.encodeEffect(StoredPoolJson);
+const decodeInstanceConfig = Schema.decodeUnknownOption(AgentPoolInstanceConfig);
+const encodeSetup = Schema.encodeEffect(
+  Schema.fromJsonString(Schema.toCodecJson(Schema.Array(PoolSetupEntry))),
+);
+const JoinRequestJson = Schema.toCodecJson(PoolJoinRequest);
+const StateJson = Schema.toCodecJson(PoolState);
+const sameStatus = Schema.toEquivalence(PoolStatus);
+const sameAgents = Schema.toEquivalence(Schema.Array(PoolSharedAgent));
+
+interface View {
+  readonly state: PoolState | null;
+  readonly left: PoolState | null;
+  readonly agents: SharedAgents;
+  readonly online: ReadonlySet<EnvironmentId>;
+  readonly shareable: PoolStatus["shareableAgents"];
+  readonly missingSecrets: ReadonlyArray<PoolSecretRef>;
+  /** The provider instance of each agent other members share. */
+  readonly instances: ReadonlyMap<ProviderInstanceId, ProviderInstanceHostedOn>;
+}
+
+const EMPTY: View = {
+  state: null,
+  left: null,
+  agents: {},
+  online: new Set(),
+  shareable: [],
+  missingSecrets: [],
+  instances: new Map(),
+};
+
+const activeMember = (state: PoolState | null, environmentId: EnvironmentId) =>
+  state?.members.find((member) => member.environmentId === environmentId && !member.removed);
+
+const entryKey = (entry: PoolSetupEdit) =>
+  entry.kind === "instructions" ? entry.kind : `${entry.kind}:${entry.name}`;
+
+/** `held` with every newer entry of `incoming`, or `held` itself when there is none. */
+const mergePoolStates = (held: PoolState, incoming: PoolState): PoolState => {
+  const merge = <Entry extends { readonly version: PoolVersion }>(
+    current: ReadonlyArray<Entry>,
+    others: ReadonlyArray<Entry>,
+    key: (entry: Entry) => string,
+  ) => {
+    const byKey = new Map(current.map((entry) => [key(entry), entry]));
+    let changed = false;
+    for (const other of others) {
+      const own = byKey.get(key(other));
+      if (own !== undefined && !isNewerPoolVersion(other.version, own.version)) continue;
+      byKey.set(key(other), other);
+      changed = true;
+    }
+    return changed ? [...byKey.values()] : current;
+  };
+  const members = merge(held.members, incoming.members, (member) => member.environmentId);
+  const setup = merge(held.setup, incoming.setup, entryKey);
+  return members === held.members && setup === held.setup ? held : { ...held, members, setup };
+};
+
+const secretRefs = (state: PoolState | null): ReadonlyArray<PoolSecretRef> =>
+  (state?.setup ?? []).flatMap((entry) =>
+    entry.kind === "mcp_server" && entry.server !== null
+      ? mcpSecretNames(entry.server).map((variable) => ({ server: entry.name, variable }))
+      : [],
+  );
+
+const refKey = (ref: PoolSecretRef) => JSON.stringify([ref.server, ref.variable]);
+
+const make = Effect.gen(function* () {
+  const config = yield* ServerConfig.ServerConfig;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const digest = yield* Digest.Digest;
+  const random = yield* SecureRandom.SecureRandom;
+  const signature = yield* Signature.Signature;
+  const secrets = yield* ServerSecretStore.ServerSecretStore;
+  const signingKey = yield* EnvironmentKeys.EnvironmentSigningKey;
+  const environment = yield* ServerEnvironment.ServerEnvironment;
+  const endpoints = yield* DirectEndpoints.DirectEndpoints;
+  const connect = yield* ManagedEndpointRuntime.CloudManagedEndpointRuntime;
+  const settings = yield* ServerSettings.ServerSettingsService;
+  const policy = yield* ManagedPolicy.ManagedPolicy;
+  const httpClient = yield* HttpClient.HttpClient;
+  const platform = yield* HostProcess.Platform;
+  const self = yield* environment.getEnvironmentId;
+  // As it comes back from another machine: `PoolMember` trims it.
+  const publicKey = signingKey.publicKey.trim();
+
+  const file = path.join(config.stateDir, POOL_FILE);
+  const allowed = allowsAgentPool(policy);
+  const view = yield* SubscriptionRef.make(EMPTY);
+  const lock = yield* Semaphore.make(1);
+  const invites = new Map<string, number>();
+
+  const hash = (text: string) =>
+    digest
+      .digest(Digest.sha256, new TextEncoder().encode(text))
+      .pipe(Effect.map(Hex.encode), Effect.orDie);
+
+  // ── Secrets ──────────────────────────────────────────────────────
+
+  const secretName = (ref: PoolSecretRef) =>
+    hash(refKey(ref)).pipe(Effect.map((id) => `agent-pool-mcp-${id}`));
+  const readSecret = (ref: PoolSecretRef) =>
+    secretName(ref).pipe(
+      Effect.flatMap(secrets.get),
+      Effect.map(Option.map((bytes) => new TextDecoder().decode(bytes))),
+      Effect.mapError((cause) => new PoolStorageError({ operation: "read", cause })),
+    );
+  const writeSecret = (ref: PoolSecretRef, value: string) =>
+    secretName(ref).pipe(
+      Effect.flatMap((name) => secrets.set(name, new TextEncoder().encode(value))),
+      Effect.mapError((cause) => new PoolStorageError({ operation: "write", cause })),
+    );
+  const missingSecrets = (state: PoolState | null) =>
+    Effect.filter(secretRefs(state), (ref) =>
+      readSecret(ref).pipe(
+        Effect.map(Option.isNone),
+        Effect.orElseSucceed(() => true),
+      ),
+    );
+
+  // ── Provider instances ───────────────────────────────────────────
+
+  const instanceIdOf = (environmentId: EnvironmentId, instanceId: ProviderInstanceId) =>
+    hash(JSON.stringify([environmentId, instanceId])).pipe(
+      Effect.map((id) => ProviderInstanceId.make(`pool-${id.slice(0, 20)}`)),
+    );
+
+  /** Agents whose driver isn't known yet are listed only by id, so a restart removes none. */
+  const sharedInstances = Effect.fnUntraced(function* (
+    state: PoolState | null,
+    agents: SharedAgents,
+  ) {
+    const shared = new Set<ProviderInstanceId>();
+    const instances = new Map<ProviderInstanceId, ProviderInstanceHostedOn>();
+    for (const member of state?.members ?? []) {
+      if (member.removed || member.environmentId === self) continue;
+      for (const instanceId of new Set(member.sharedModels.map((model) => model.instanceId))) {
+        const id = yield* instanceIdOf(member.environmentId, instanceId);
+        shared.add(id);
+        const agent = agents[member.environmentId]?.find((held) => held.instanceId === instanceId);
+        if (agent === undefined) continue;
+        const { driver } = agent;
+        instances.set(id, { environmentId: member.environmentId, instanceId, driver });
+      }
+    }
+    return { shared, instances };
+  });
+
+  const syncInstances = Effect.fn("PoolMembership.syncInstances")(
+    function* (wanted: Effect.Success<ReturnType<typeof sharedInstances>>) {
+      const { providerInstances } = yield* settings.getSettings;
+      for (const [id, instance] of Object.entries(providerInstances)) {
+        const instanceId = ProviderInstanceId.make(id);
+        if (instance.driver !== AGENT_POOL_DRIVER || wanted.shared.has(instanceId)) continue;
+        yield* settings.updateProviderInstance({ operation: "remove", instanceId });
+      }
+      for (const [instanceId, hostedOn] of wanted.instances) {
+        const existing = providerInstances[instanceId];
+        const held = Option.map(
+          decodeInstanceConfig(existing?.config),
+          (instanceConfig) => instanceConfig.hostedOn,
+        );
+        // The id already names the machine and its instance.
+        if (Option.isSome(held) && held.value.driver === hostedOn.driver) continue;
+        yield* settings.updateProviderInstance({
+          operation: "upsert",
+          instanceId,
+          instance: { ...existing, driver: AGENT_POOL_DRIVER, config: { hostedOn } },
+        });
+      }
+    },
+    Effect.catchCause((cause) =>
+      Effect.logWarning("Could not update the agent pool's provider instances", cause),
+    ),
+  );
+
+  // ── State ────────────────────────────────────────────────────────
+
+  /** The only writer of the pool. Callers hold `lock`. */
+  const save = Effect.fn("PoolMembership.save")(function* (
+    next: Pick<View, "state" | "left" | "agents">,
+  ) {
+    const before = yield* SubscriptionRef.get(view);
+    const contents = yield* encodeStored(next).pipe(
+      Effect.mapError((cause) => new PoolStorageError({ operation: "write", cause })),
+    );
+    yield* writeFileStringAtomically({ filePath: file, contents }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+      Effect.mapError((cause) => new PoolStorageError({ operation: "write", cause })),
+    );
+    const kept = new Set(secretRefs(next.state).map(refKey));
+    for (const ref of secretRefs(before.state)) {
+      if (kept.has(refKey(ref))) continue;
+      yield* secretName(ref).pipe(Effect.flatMap(secrets.remove), Effect.ignore({ log: true }));
+    }
+    const wanted = yield* sharedInstances(next.state, next.agents);
+    const missing = yield* missingSecrets(next.state);
+    yield* SubscriptionRef.update(view, (current) => ({
+      ...current,
+      ...next,
+      online: new Set([...current.online].filter((id) => activeMember(next.state, id))),
+      missingSecrets: missing,
+      instances: wanted.instances,
+    }));
+    yield* syncInstances(wanted);
+  }, Effect.uninterruptible);
+
+  const joined = SubscriptionRef.get(view).pipe(
+    Effect.flatMap(({ state, ...rest }) =>
+      state === null ? Effect.fail(new PoolNotJoinedError()) : Effect.succeed({ ...rest, state }),
+    ),
+  );
+
+  const nextVersion = (state: PoolState): PoolVersion => ({
+    counter:
+      1 +
+      [...state.members, ...state.setup].reduce(
+        (highest, entry) => Math.max(highest, entry.version.counter),
+        0,
+      ),
+    environmentId: self,
+  });
+
+  /** Saves `state`, or leaves the pool when it says this machine was removed. */
+  const adopt = Effect.fnUntraced(function* (state: PoolState) {
+    const { agents, left } = yield* SubscriptionRef.get(view);
+    if (activeMember(state, self) === undefined) {
+      return yield* save({ state: null, left: { ...state, setup: [] }, agents: {} });
+    }
+    const members = new Set(
+      state.members.flatMap((member) => (member.removed ? [] : [String(member.environmentId)])),
+    );
+    yield* save({
+      state,
+      left,
+      agents: Object.fromEntries(Object.entries(agents).filter(([id]) => members.has(id))),
+    });
+  });
+
+  const editMember = (
+    environmentId: EnvironmentId,
+    change: Partial<Omit<PoolMember, "environmentId" | "version">>,
+  ) =>
+    joined.pipe(
+      Effect.flatMap(({ state }) =>
+        activeMember(state, environmentId) === undefined
+          ? Effect.void
+          : adopt({
+              ...state,
+              members: state.members.map((member) =>
+                member.environmentId === environmentId
+                  ? { ...member, ...change, version: nextVersion(state) }
+                  : member,
+              ),
+            }),
+      ),
+      lock.withPermits(1),
+    );
+
+  const ownUrls = Effect.gen(function* () {
+    const direct = yield* endpoints.resolve();
+    const connector = yield* connect.inspectConnector;
+    return [
+      ...direct.map((endpoint) => endpoint.httpBaseUrl),
+      ...(connector?.hostname ? [`https://${connector.hostname}`] : []),
+    ];
+  });
+  const ownLabel = environment.getDescriptor.pipe(Effect.map((descriptor) => descriptor.label));
+
+  const refreshSelf: PoolMembership["Service"]["refreshSelf"] = Effect.gen(function* () {
+    const [label, urls] = yield* Effect.all([ownLabel, ownUrls]);
+    const member = activeMember((yield* SubscriptionRef.get(view)).state, self);
+    if (member === undefined) return;
+    if (member.label === label && member.urls.join("\n") === urls.join("\n")) return;
+    yield* editMember(self, { label, urls });
+  }).pipe(
+    Effect.catchCause((cause) =>
+      Effect.logWarning("Could not update this machine's agent pool addresses", cause),
+    ),
+    Effect.withSpan("PoolMembership.refreshSelf"),
+  );
+
+  // ── Joining ──────────────────────────────────────────────────────
+
+  const requestJoin = Effect.fn("PoolMembership.requestJoin")(function* (
+    invite: PoolInvite,
+    member: PoolMember,
+  ) {
+    const origins = yield* usableOrigins(invite.urls);
+    if (origins.length === 0) return yield* new PoolJoinError({ reason: "insecure_address" });
+    let cause: unknown;
+    for (const origin of origins) {
+      const answer = yield* HttpClientRequest.post(`${origin}${POOL_JOIN_ROUTE}`).pipe(
+        HttpClientRequest.schemaBodyJson(JoinRequestJson)({ code: invite.code, member }),
+        Effect.flatMap(httpClient.execute),
+        // A redirect could take the code to an address nobody checked.
+        Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
+        Effect.flatMap((response) =>
+          response.status === 403
+            ? Effect.succeedNone
+            : HttpClientResponse.filterStatusOk(response).pipe(
+                Effect.flatMap(HttpClientResponse.schemaBodyJson(StateJson)),
+                Effect.asSome,
+              ),
+        ),
+        Effect.scoped,
+        Effect.timeout(probeTimeout(origin)),
+        Effect.result,
+      );
+      if (answer._tag === "Failure") {
+        cause = answer.failure;
+        continue;
+      }
+      if (Option.isNone(answer.success))
+        return yield* new PoolJoinError({ reason: "code_rejected" });
+      return answer.success.value;
+    }
+    return yield* new PoolJoinError({ reason: "unreachable", cause });
+  });
+
+  const join: PoolMembership["Service"]["join"] = Effect.fn("PoolMembership.join")(function* (
+    invite,
+  ) {
+    if (!allowed) return yield* refuseAgentPool(policy);
+    if (platform !== "darwin" && platform !== "linux") {
+      return yield* new PoolJoinError({ reason: "platform" });
+    }
+    const { state: current, left } = yield* SubscriptionRef.get(view);
+    if (current !== null) return yield* new PoolJoinError({ reason: "already_joined" });
+    const member: PoolMember = {
+      environmentId: self,
+      label: yield* ownLabel,
+      publicKey,
+      urls: yield* ownUrls,
+      sharedModels: [],
+      removed: false,
+      version: { counter: 1, environmentId: self },
+    };
+    const state: PoolState =
+      invite === null
+        ? {
+            poolId: AgentPoolId.make(yield* random.uuidV4().pipe(Effect.orDie)),
+            members: [member],
+            setup: [],
+          }
+        : yield* requestJoin(invite, member);
+    if (activeMember(state, self)?.publicKey !== publicKey) {
+      return yield* new PoolJoinError({ reason: "code_rejected" });
+    }
+    yield* save({ state, left: left?.poolId === state.poolId ? null : left, agents: {} });
+  }, lock.withPermits(1));
+
+  const createInvite: PoolMembership["Service"]["createInvite"] = Effect.gen(function* () {
+    yield* joined;
+    const now = yield* DateTime.now;
+    for (const [code, expiresAt] of invites) {
+      if (expiresAt <= now.epochMilliseconds) invites.delete(code);
+    }
+    const code = Base64Url.encode(yield* random.randomBytes(32).pipe(Effect.orDie));
+    const expiresAt = DateTime.addDuration(now, INVITE_LIFETIME);
+    invites.set(code, expiresAt.epochMilliseconds);
+    return { urls: yield* ownUrls, code, expiresAt: DateTime.formatIso(expiresAt) };
+  }).pipe(Effect.withSpan("PoolMembership.createInvite"));
+
+  const acceptJoin: PoolMembership["Service"]["acceptJoin"] = Effect.fn(
+    "PoolMembership.acceptJoin",
+  )(function* ({ code, member }) {
+    if (!allowed) return yield* refuseAgentPool(policy);
+    const now = (yield* DateTime.now).epochMilliseconds;
+    const expiresAt = invites.get(code);
+    invites.delete(code);
+    const { state } = yield* joined;
+    if (expiresAt === undefined || expiresAt <= now || member.environmentId === self) {
+      return yield* new PoolJoinError({ reason: "code_rejected" });
+    }
+    const next: PoolState = {
+      ...state,
+      members: [
+        ...state.members.filter((held) => held.environmentId !== member.environmentId),
+        { ...member, sharedModels: [], removed: false, version: nextVersion(state) },
+      ],
+    };
+    yield* adopt(next);
+    return next;
+  }, lock.withPermits(1));
+
+  const leave: PoolMembership["Service"]["leave"] = editMember(self, {
+    removed: true,
+    sharedModels: [],
+  }).pipe(
+    Effect.catchTags({ PoolNotJoinedError: () => Effect.void }),
+    Effect.withSpan("PoolMembership.leave"),
+  );
+
+  const mergeState: PoolMembership["Service"]["mergeState"] = Effect.fn(
+    "PoolMembership.mergeState",
+  )(function* (incoming) {
+    const { state } = yield* SubscriptionRef.get(view);
+    if (state === null || state.poolId !== incoming.poolId) return;
+    const merged = mergePoolStates(state, incoming);
+    if (merged !== state) yield* adopt(merged);
+  }, lock.withPermits(1));
+
+  // ── Setup ────────────────────────────────────────────────────────
+
+  const editSetup: PoolMembership["Service"]["editSetup"] = Effect.fn("PoolMembership.editSetup")(
+    function* (edit) {
+      const { state } = yield* joined;
+      const split =
+        edit.kind === "mcp_server" && edit.server !== null ? splitMcpSecrets(edit.server) : null;
+      const entry = {
+        ...edit,
+        ...(split === null ? {} : { server: split.server }),
+        version: nextVersion(state),
+      } as PoolSetupEntry;
+      const setup = [...state.setup.filter((held) => entryKey(held) !== entryKey(entry)), entry];
+      const encoded = yield* encodeSetup(setup).pipe(
+        Effect.mapError((cause) => new PoolStorageError({ operation: "write", cause })),
+      );
+      const bytes = new TextEncoder().encode(encoded).byteLength;
+      if (bytes > MAX_POOL_SETUP_BYTES) {
+        return yield* new PoolSetupTooLargeError({ bytes, maxBytes: MAX_POOL_SETUP_BYTES });
+      }
+      if (edit.kind === "mcp_server") {
+        for (const [variable, value] of split?.secrets ?? []) {
+          yield* writeSecret({ server: edit.name, variable }, value);
+        }
+      }
+      yield* adopt({ ...state, setup });
+    },
+    lock.withPermits(1),
+  );
+
+  const saveSecret: PoolMembership["Service"]["saveSecret"] = Effect.fn(
+    "PoolMembership.saveSecret",
+  )(function* (ref, value) {
+    const { state } = yield* joined;
+    // A server changed on another machine meanwhile may not need it any more.
+    if (!secretRefs(state).some((known) => refKey(known) === refKey(ref))) return;
+    yield* writeSecret(ref, Redacted.value(value));
+    const missing = yield* missingSecrets(state);
+    yield* SubscriptionRef.update(view, (current) => ({ ...current, missingSecrets: missing }));
+  }, lock.withPermits(1));
+
+  const mcpServers: PoolMembership["Service"]["mcpServers"] = Effect.gen(function* () {
+    const { state } = yield* SubscriptionRef.get(view);
+    const servers: Array<ResolvedMcpServer> = [];
+    for (const entry of state?.setup ?? []) {
+      if (entry.kind !== "mcp_server" || entry.server?.enabled !== true) continue;
+      const values = new Map<string | null, string>();
+      for (const variable of mcpSecretNames(entry.server)) {
+        const value = yield* readSecret({ server: entry.name, variable });
+        if (Option.isSome(value)) values.set(variable, value.value);
+      }
+      const transport = resolveMcpTransport(entry.server, values);
+      if (transport !== undefined) servers.push({ name: entry.name, transport });
+    }
+    return servers;
+  }).pipe(Effect.withSpan("PoolMembership.mcpServers"));
+
+  // ── Proofs ───────────────────────────────────────────────────────
+
+  const signProof: PoolMembership["Service"]["signProof"] = Effect.fn("PoolMembership.signProof")(
+    function* ({ typ, audience, jti, poolId }) {
+      const pool = poolId ?? (yield* joined).state.poolId;
+      const iat = Math.floor((yield* DateTime.now).epochMilliseconds / 1_000);
+      return yield* signingKey
+        .sign({
+          typ,
+          payload: {
+            iss: self,
+            aud: audience,
+            iat,
+            exp: iat + Duration.toSeconds(PROOF_LIFETIME),
+            poolId: pool,
+            jti,
+          },
+        })
+        .pipe(Effect.mapError((cause) => new PoolProofError({ reason: "invalid", cause })));
+    },
+  );
+
+  const verifyProof: PoolMembership["Service"]["verifyProof"] = Effect.fn(
+    "PoolMembership.verifyProof",
+  )(function* ({ typ, token, answers }) {
+    const invalid = (cause: unknown) => new PoolProofError({ reason: "invalid", cause });
+    const { state, left } = yield* SubscriptionRef.get(view);
+    if (state === null && left === null) return yield* new PoolNotJoinedError();
+    const claimed = yield* decodeRelayJwt(token).pipe(Effect.mapError(invalid));
+    const pool = [state, left].find((held) => held !== null && held.poolId === claimed.poolId);
+    const member = pool?.members.find((held) => held.environmentId === claimed.iss);
+    if (pool == null || member === undefined) {
+      return yield* new PoolProofError({ reason: "not_a_member" });
+    }
+    const { jti } = yield* verifyRelayJwt(PoolProofClaims, {
+      publicKey: member.publicKey,
+      token,
+      typ,
+      issuer: member.environmentId,
+      audience: self,
+      maxTokenAge: PROOF_LIFETIME,
+    }).pipe(Effect.provideService(Signature.Signature, signature), Effect.mapError(invalid));
+    if (answers !== undefined && answers !== jti) return yield* invalid("answers another proof");
+    if (typ === POOL_CONNECT_JWT_TYP) {
+      const marker = `${POOL_REPLAY_MARKER_PREFIX}${yield* hash(`${member.environmentId}:${jti}`)}`;
+      yield* secrets
+        .create(marker, new Uint8Array([1]))
+        .pipe(
+          Effect.mapError((cause) =>
+            ServerSecretStore.isSecretAlreadyExistsError(cause)
+              ? new PoolProofError({ reason: "replayed", cause })
+              : invalid(cause),
+          ),
+        );
+    }
+    const verified = { member, poolId: pool.poolId, jti };
+    const gone = pool === state ? member : pool.members.find((held) => held.environmentId === self);
+    return gone?.removed === true
+      ? { ...verified, farewell: { poolId: pool.poolId, members: [gone], setup: [] } }
+      : verified;
+  });
+
+  // ── What the pool looks like now ─────────────────────────────────
+
+  const toStatus = (current: View): PoolStatus => ({
+    poolId: current.state?.poolId ?? null,
+    members: (current.state?.members ?? []).flatMap((member) =>
+      member.removed
+        ? []
+        : [
+            {
+              environmentId: member.environmentId,
+              label: member.label,
+              self: member.environmentId === self,
+              online: member.environmentId === self || current.online.has(member.environmentId),
+              sharedModels: member.sharedModels,
+            },
+          ],
+    ),
+    shareableAgents: current.shareable,
+    missingSecrets: current.missingSecrets,
+  });
+
+  const reportPeer: PoolMembership["Service"]["reportPeer"] = Effect.fn(
+    "PoolMembership.reportPeer",
+  )(
+    function* ({ environmentId, online, agents }) {
+      const current = yield* SubscriptionRef.get(view);
+      if (activeMember(current.state, environmentId) === undefined) return;
+      if (current.online.has(environmentId) !== online) {
+        const next = new Set(current.online);
+        if (online) next.add(environmentId);
+        else next.delete(environmentId);
+        yield* SubscriptionRef.update(view, (held) => ({ ...held, online: next }));
+      }
+      const known = current.agents[environmentId];
+      if (agents === undefined || (known !== undefined && sameAgents(known, agents))) return;
+      yield* save({ ...current, agents: { ...current.agents, [environmentId]: agents } });
+    },
+    Effect.catch((error) => Effect.logWarning(error.message, error)),
+    lock.withPermits(1),
+  );
+
+  const pickOnlineInstance: PoolMembership["Service"]["pickOnlineInstance"] = Effect.fn(
+    "PoolMembership.pickOnlineInstance",
+  )(function* ({ instanceId, model }) {
+    const { instances, online, agents } = yield* SubscriptionRef.get(view);
+    const chosen = instances.get(instanceId);
+    if (chosen === undefined || online.has(chosen.environmentId)) return instanceId;
+    const sharing = [...instances].filter(
+      ([, hostedOn]) =>
+        hostedOn.driver === chosen.driver &&
+        agents[hostedOn.environmentId]
+          ?.find((agent) => agent.instanceId === hostedOn.instanceId)
+          ?.provider.models.some((offered) => offered.slug === model),
+    );
+    const found = sharing.find(([, hostedOn]) => online.has(hostedOn.environmentId));
+    if (found !== undefined) return found[0];
+    return yield* new PoolNoMachineOnlineError({
+      environmentIds: [
+        ...new Set(
+          [chosen, ...sharing.map(([, hostedOn]) => hostedOn)].map((on) => on.environmentId),
+        ),
+      ],
+    });
+  });
+
+  // ── Startup ──────────────────────────────────────────────────────
+
+  const stored = yield* fileSystem.readFileString(file).pipe(
+    Effect.flatMap(decodeStored),
+    Effect.asSome,
+    Effect.catch((error) =>
+      Predicate.isTagged(error, "PlatformError") && error.reason._tag === "NotFound"
+        ? Effect.succeedNone
+        : Effect.logError("Could not read this machine's agent pool; it is left out", error).pipe(
+            Effect.as(Option.none<typeof StoredPool.Type>()),
+          ),
+    ),
+  );
+  // A policy that rules the pool out leaves the file and the user's instances for when it changes.
+  if (allowed && Option.isSome(stored)) {
+    const { state, agents } = stored.value;
+    const wanted = yield* sharedInstances(state, agents);
+    yield* SubscriptionRef.set(view, {
+      ...EMPTY,
+      ...stored.value,
+      instances: wanted.instances,
+      missingSecrets: yield* missingSecrets(state),
+    });
+    yield* forkParked(
+      lock
+        .withPermits(1)(syncInstances(wanted))
+        .pipe(Effect.andThen(state === null ? Effect.void : refreshSelf)),
+    );
+  }
+
+  return PoolMembership.of({
+    status: SubscriptionRef.get(view).pipe(Effect.map(toStatus)),
+    statusChanges: SubscriptionRef.changes(view).pipe(
+      Stream.map(toStatus),
+      Stream.changesWith(sameStatus),
+    ),
+    join,
+    createInvite,
+    acceptJoin,
+    leave,
+    removeMember: Effect.fn("PoolMembership.removeMember")(function* (environmentId) {
+      yield* editMember(environmentId, { removed: true, sharedModels: [] });
+    }),
+    setSharedModels: Effect.fn("PoolMembership.setSharedModels")(function* (sharedModels) {
+      yield* editMember(self, { sharedModels });
+    }),
+    setup: joined.pipe(Effect.map(({ state }) => state.setup)),
+    editSetup,
+    saveSecret,
+    mcpServers,
+    state: SubscriptionRef.get(view).pipe(Effect.map(({ state }) => Option.fromNullOr(state))),
+    stateChanges: SubscriptionRef.changes(view).pipe(
+      Stream.map(({ state }) => state),
+      Stream.changesWith((before, after) => before === after),
+      Stream.map(Option.fromNullOr),
+    ),
+    mergeState,
+    refreshSelf,
+    signProof,
+    verifyProof,
+    awaitRemoved: Effect.fn("PoolMembership.awaitRemoved")(function* (environmentId) {
+      yield* SubscriptionRef.changes(view).pipe(
+        Stream.filter(({ state }) => activeMember(state, environmentId) === undefined),
+        Stream.runHead,
+      );
+    }),
+    reportPeer,
+    reportShareableAgents: Effect.fn("PoolMembership.reportShareableAgents")(function* (shareable) {
+      yield* SubscriptionRef.update(view, (current) => ({ ...current, shareable }));
+    }),
+    peerAgent: Effect.fn("PoolMembership.peerAgent")(function* ({ environmentId, instanceId }) {
+      const { state, agents, online } = yield* SubscriptionRef.get(view);
+      const member = activeMember(state, environmentId);
+      const agent = agents[environmentId]?.find((held) => held.instanceId === instanceId);
+      return member === undefined || agent === undefined
+        ? Option.none()
+        : Option.some({ label: member.label, online: online.has(environmentId), agent });
+    }),
+    pickOnlineInstance,
+  });
+});
+
+export const layer = Layer.effect(PoolMembership, make);
+
+const NO_STORE = { "cache-control": "no-store" };
+const refusal = (status: number, error: string) =>
+  HttpServerResponse.jsonUnsafe({ error }, { status, headers: NO_STORE });
+
+/** Where a machine with an invite joins. The code is its only credential, so browsers are refused. */
+export const joinRoute = HttpRouter.add(
+  "POST",
+  POOL_JOIN_ROUTE,
+  Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    if (request.headers.origin !== undefined) return refusal(403, "origin_not_allowed");
+    const membership = yield* PoolMembership;
+    const joining = yield* HttpServerRequest.schemaBodyJson(JoinRequestJson).pipe(Effect.option);
+    if (Option.isNone(joining)) return refusal(400, "invalid_request");
+    return yield* membership.acceptJoin(joining.value).pipe(
+      Effect.flatMap((state) =>
+        HttpServerResponse.schemaJson(StateJson)(state, { headers: NO_STORE }),
+      ),
+      Effect.catchTags({
+        PoolStorageError: (error) =>
+          Effect.logError(error.message, error).pipe(Effect.as(refusal(500, "storage"))),
+        PoolJoinError: () => Effect.succeed(refusal(403, "code_rejected")),
+        PoolNotJoinedError: () => Effect.succeed(refusal(403, "code_rejected")),
+        ManagedPolicyRefusedError: () => Effect.succeed(refusal(403, "code_rejected")),
+      }),
+      Effect.catchTags({ HttpBodyError: Effect.die }),
+    );
+  }),
+);

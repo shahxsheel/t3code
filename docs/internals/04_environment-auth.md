@@ -68,6 +68,13 @@ model.
   picks its own modes, so only a caller at the broadest mode a thread may run in here (full access,
   or an administrator's ceiling below it) can start or change runs, change what workflows store, or
   read webhook paths. Narrower callers can still read runs.
+- **Agent pool members are not sessions.** A machine's own signing key, listed in the pool's roster, is
+  its whole authority, and only the pool's connect route accepts it: no RPC, `/mcp` or file route
+  does. Each connection carries a single-use signed proof, and the answering machine signs one back.
+  A machine that is out of the pool still gets an answer to its proof, holding nothing but its own
+  removal, because that is the only way a machine that was offline learns of it. MCP values in the
+  shared setup are secret unless the user marked that exact value safe, so
+  [`mcpSecrets`](../../apps/server/src/agentPool/mcpSecrets.ts) errs towards asking again.
 - **Local MCP commands belong to one provider session.** Only its current credential can use its
   gateway routes. Worktrees of the same project share discovery replies on disk. Keep credentials,
   command arguments and environment settings out of those files.

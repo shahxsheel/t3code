@@ -39,4 +39,18 @@ describe("saving a shared MCP server", () => {
 
     expect(server.safe).not.toContain("sk-1");
   });
+
+  it("stops sharing the arguments once sharing is switched off", () => {
+    const shared: PoolMcpServer = {
+      enabled: true,
+      safe: ["sk-1"],
+      transport: { type: "stdio", command: "npx", args: [["sk-1"]], env: [] },
+    };
+    const { server } = poolMcpServer(poolMcpDraft("docs", shared), {
+      saved: shared,
+      shareArguments: false,
+    });
+
+    expect(server.safe).not.toContain("sk-1");
+  });
 });

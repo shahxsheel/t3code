@@ -131,7 +131,10 @@ export function poolMcpServer(
         };
   const server: PoolMcpServer = { enabled: options.saved?.enabled ?? true, safe: [], transport };
   const plain = plainParts(textsOf(server));
-  const kept = new Set(options.saved?.safe);
+  // Switching sharing off takes back what it shared.
+  const kept = new Set(
+    options.saved !== null && poolMcpSharesArguments(options.saved) ? [] : options.saved?.safe,
+  );
   return {
     server: {
       ...server,

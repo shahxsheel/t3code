@@ -1,4 +1,4 @@
-import { extensionStatusLine } from "@t3tools/client-runtime/agent-pool";
+import { extensionStatusLine, type PoolContinueOffer } from "@t3tools/client-runtime/agent-pool";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2PendingBackgroundTask,
@@ -31,6 +31,7 @@ import {
   TargetIcon,
   TerminalIcon,
   TriangleAlertIcon,
+  UnplugIcon,
 } from "lucide-react";
 import { Fragment } from "react";
 import type { MessageResolver } from "~/i18n/messages";
@@ -53,6 +54,39 @@ export function extensionStatusBannerItem(
     variant: "default",
     icon: <span>▸</span>,
     title: <output>{extensionStatusLine(statuses)}</output>,
+  };
+}
+
+/** A pooled turn that stopped because its machine was gone. */
+export function poolContinueBannerItem(
+  input: {
+    readonly offer: PoolContinueOffer;
+    /** Why a send can't start now, apart from the machine being away. */
+    readonly blockedReason: string | null;
+    readonly disabled: boolean;
+    readonly onContinue: () => void;
+  },
+  resolve: MessageResolver = mSource,
+): ComposerBannerStackItem {
+  const { offer, blockedReason } = input;
+  const machine = offer.machineLabel;
+  return {
+    id: `pool-continue:${offer.runId}`,
+    variant: "default",
+    icon: <UnplugIcon />,
+    title: resolve(msg`The connection to ${{ machine }} dropped this turn`),
+    description: offer.offline
+      ? resolve(msg`${{ machine }} is offline. You can continue when it's back.`)
+      : (blockedReason ?? undefined),
+    actions: (
+      <Button
+        size="xs"
+        disabled={offer.offline || blockedReason !== null || input.disabled}
+        onClick={input.onContinue}
+      >
+        <T context="verb, continues a stopped turn">Continue</T>
+      </Button>
+    ),
   };
 }
 

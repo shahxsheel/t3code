@@ -11,10 +11,11 @@ import {
   type ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
-import type {
-  OrchestrationV2ProviderCapabilities,
-  OrchestrationV2ProviderSession,
-  OrchestrationV2TurnItem,
+import {
+  ORCHESTRATION_V2_POOL_DISCONNECTED_CODE,
+  type OrchestrationV2ProviderCapabilities,
+  type OrchestrationV2ProviderSession,
+  type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import {
   AGENT_POOL_DRIVER,
@@ -223,9 +224,16 @@ const make = Effect.gen(function* () {
 
       const explain = Effect.fnUntraced(function* (error: PoolSessionEndedError) {
         const { reason } = error;
-        if (reason === "disconnected") {
+        // The host has the turn, so the agent can be asked to continue it.
+        const midTurn = turn?.active === true && turn.providerTurnId !== undefined;
+        // A host that quits says only that the session ended.
+        if (
+          reason === "disconnected" ||
+          (reason === "ended" && midTurn && error.detail === undefined)
+        ) {
           return new PoolSessionEndedError({
             reason,
+            ...(midTurn ? { code: ORCHESTRATION_V2_POOL_DISCONNECTED_CODE } : {}),
             detail: `The connection to ${peer} was lost, so this turn stopped. Its edits so far are in the project. Continue when ${peer} is back online.`,
           });
         }

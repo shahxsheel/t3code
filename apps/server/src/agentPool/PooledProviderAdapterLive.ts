@@ -4,7 +4,12 @@ import {
   type PoolRunPolicy,
 } from "@t3tools/contracts/agentPoolWire";
 import type { PoolRelativePath } from "@t3tools/contracts/agentPool";
-import type { MessageId, ProviderTurnId, RunId } from "@t3tools/contracts/baseSchemas";
+import {
+  type MessageId,
+  type ProviderTurnId,
+  type RunId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2ProviderCapabilities,
   OrchestrationV2ProviderSession,
@@ -538,6 +543,38 @@ const make = Effect.gen(function* () {
         capabilities: pooledCapabilities(opened.providerSession.capabilities),
       };
 
+      /** A row of the pool's own in the thread, under the running turn or the last one. */
+      const notice = Effect.fnUntraced(function* (level: "warning" | "error", message: string) {
+        if (turn === undefined) return;
+        const { threadId, runId, rootNodeId: nodeId, providerThread } = turn.input;
+        const now = yield* DateTime.now;
+        const id = yield* random.uuidV4().pipe(Effect.orDie);
+        emit({
+          type: "turn_item.updated",
+          driver,
+          ...(turn.active ? {} : { sessionScoped: true }),
+          turnItem: {
+            type: "system_notice",
+            id: TurnItemId.make(`turn-item:pool-notice:${id}`),
+            threadId,
+            runId,
+            nodeId,
+            providerThreadId: providerThread.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: turn.ordinal,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            level,
+            message,
+          },
+        });
+      });
+
       /** Ends the events, which makes the orchestrator end the run and close the session. */
       const lose = Effect.fnUntraced(function* (error: PoolSessionEndedError) {
         if (closing) return;
@@ -549,6 +586,8 @@ const make = Effect.gen(function* () {
             ),
           );
         }
+        // With no run to fail, only a row of its own tells the user why the agent stopped.
+        if (error.reason === "failed") yield* notice("error", error.message);
         emit({
           type: "provider_session.updated",
           driver,

@@ -63,6 +63,8 @@ export function ComposerControlsBar(props: {
   restingHiddenBlockCount: number;
   iconOnlyBlockCount: number;
   showProviderUnavailable: boolean;
+  /** Nothing is selected until the user picks another machine's agent. */
+  needsModelPick: boolean;
   providerSetupInstanceId: ProviderInstanceId | undefined;
   onOpenProviderSetup: ChatComposerProps["onOpenProviderSetup"];
   onAddProvider: (() => void) | undefined;
@@ -108,6 +110,7 @@ export function ComposerControlsBar(props: {
     restingHiddenBlockCount: measuredHiddenBlockCount,
     iconOnlyBlockCount,
     showProviderUnavailable,
+    needsModelPick,
     providerSetupInstanceId,
     onOpenProviderSetup,
     onAddProvider,
@@ -192,8 +195,10 @@ export function ComposerControlsBar(props: {
       // The trigger grows away from this edge when its model or effort label changes.
       popupAlign={composerControlsCollapsed ? "start" : "end"}
       disabled={providerCatalogPending || isSendBusy}
-      multipleModelsEnabled={multipleModelsEnabled}
+      // With nothing selected there is no first model to add another to.
+      multipleModelsEnabled={multipleModelsEnabled && !needsModelPick}
       multipleModelSelections={multipleModelSelections}
+      {...(needsModelPick ? { triggerLabel: gt`Pick a model` } : {})}
       onMultipleModelSelectionsChange={onMultipleModelSelectionsChange}
       selectedModelSelection={selectedModelSelection}
       onProviderModelSelect={onProviderModelSelect}
@@ -205,7 +210,9 @@ export function ComposerControlsBar(props: {
       model={
         providerCatalogPending
           ? (activeThreadModelSelection?.model ?? selectedModelForPickerWithCustomFallback)
-          : selectedModelForPickerWithCustomFallback
+          : needsModelPick
+            ? ""
+            : selectedModelForPickerWithCustomFallback
       }
       lockedProvider={lockedProvider}
       lockedContinuationGroupKey={lockedContinuationGroupKey}

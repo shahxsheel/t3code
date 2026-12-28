@@ -1,4 +1,5 @@
 import { copySnapshot } from "./copySnapshot";
+import { hasSharedAgent } from "@t3tools/client-runtime/agent-pool";
 import { composerRequiresModifier } from "@t3tools/client-runtime/composer-shortcut-context";
 import { voiceMessageDuration } from "@t3tools/shared/speech";
 import { recordingFile } from "../files/voiceWaveform";
@@ -1323,7 +1324,16 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const noProviderAvailable =
     selectedProviderEntry === undefined && multipleModelSelections === null;
   const providerCatalogPending = noProviderAvailable && !providerCatalogKnown;
-  const showProviderUnavailable = noProviderAvailable && !providerCatalogPending;
+  // Nothing is usable here but another machine's agent is listed, which only the user picks.
+  const needsModelPick =
+    noProviderAvailable &&
+    !providerCatalogPending &&
+    hasSharedAgent(
+      providerInstanceEntries
+        .filter((entry) => lockedProvider === null || entry.driverKind === lockedProvider)
+        .map((entry) => ({ hostedOn: entry.snapshot.hostedOn, enabled: entry.enabled })),
+    );
+  const showProviderUnavailable = noProviderAvailable && !providerCatalogPending && !needsModelPick;
   const providerSetupInstanceId = noProviderAvailable
     ? (unavailableProviderInstanceId ??
       (lockedProvider === null
@@ -3526,6 +3536,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         restingHiddenBlockCount={restingHiddenBlockCount}
         iconOnlyBlockCount={iconOnlyBlockCount}
         showProviderUnavailable={showProviderUnavailable}
+        needsModelPick={needsModelPick}
         providerSetupInstanceId={providerSetupInstanceId}
         onOpenProviderSetup={onOpenProviderSetup}
         onAddProvider={canAddProvider ? openAddProvider : undefined}
@@ -5225,6 +5236,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     />
                   ) : showProviderUnavailable ? (
                     gt`Enable a provider in Settings`
+                  ) : needsModelPick ? (
+                    gt`Pick a model to send a message`
                   ) : prompt.length === 0 && offeredPromptSuggestion !== null ? (
                     <span dir="auto" className="block truncate text-start">
                       {offeredPromptSuggestion}
@@ -5434,7 +5447,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                             ? gt`Choose a project above to start a thread`
                             : showProviderUnavailable
                               ? gt`Enable a provider in Settings to send a message`
-                              : (offeredPromptSuggestion ?? m(DEFAULT_COMPOSER_PLACEHOLDER))
+                              : needsModelPick
+                                ? gt`Pick a model to send a message`
+                                : (offeredPromptSuggestion ?? m(DEFAULT_COMPOSER_PLACEHOLDER))
                     }
                     placeholderSuffix={
                       offeredPromptSuggestion !== null ? (

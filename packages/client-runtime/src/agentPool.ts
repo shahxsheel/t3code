@@ -155,6 +155,17 @@ export function extensionStatusLine(
 export const isOnThisMachine = (provider: Pick<ServerProvider, "hostedOn">) =>
   provider.hostedOn === undefined;
 
+/**
+ * Whether another machine's agent is listed, online or not. A machine with none of its own then
+ * has something to pick, so it isn't one without an agent.
+ */
+export const hasSharedAgent = (
+  providers: ReadonlyArray<{
+    readonly enabled: boolean;
+    readonly hostedOn?: ServerProvider["hostedOn"] | undefined;
+  }>,
+) => providers.some((provider) => provider.hostedOn !== undefined && provider.enabled);
+
 /** Picker order: this machine's agents, then other machines', each in the order given. */
 export const thisMachineFirst = <T>(
   items: ReadonlyArray<T>,

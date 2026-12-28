@@ -492,6 +492,10 @@ const make = Effect.gen(function* () {
             }
           : {}),
         ...(driver === "codex" ? { CODEX_HOME: state, CODEX_SQLITE_HOME: temp } : {}),
+        // Codex otherwise checks certificates through the keychain service, which stays closed.
+        ...(driver === "codex" && platform === "darwin"
+          ? { SSL_CERT_FILE: "/private/etc/ssl/cert.pem" }
+          : {}),
         // Google can switch on AGY's tool for Python scripts at any time, and no setting refuses it.
         ...(driver === "antigravity" ? { ANTIGRAVITY_PYTHON: "/dev/null" } : {}),
         DISABLE_TELEMETRY: "1",

@@ -710,7 +710,7 @@ export function useComposerSend(input: ComposerSendInput) {
       sideChatCommand &&
       sideChatDisabledReason === null &&
       !sendCtx.poolPickBlocked &&
-      sendCtx.steerOnlyReason === null
+      !sendCtx.steerOnlyReason
     ) {
       const replyTo =
         useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.replyTo ?? null;
@@ -854,7 +854,7 @@ export function useComposerSend(input: ComposerSendInput) {
       return;
     }
     // A model about to be taken away only takes guidance for the task it is running.
-    if (sendCtx.steerOnlyReason !== null && dispatchMode !== "steer") {
+    if (sendCtx.steerOnlyReason && dispatchMode !== "steer") {
       notifyDirectAnnotationAttached();
       if (!directAnnotation) {
         toastManager.add(

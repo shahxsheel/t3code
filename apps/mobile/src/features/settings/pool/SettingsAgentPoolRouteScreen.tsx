@@ -132,6 +132,11 @@ function PoolLinks({ environmentId }: { readonly environmentId: EnvironmentId })
         label={gt`Shared from this machine`}
         onPress={() => pushSettingsPage(navigation, "SettingsAgentPoolShare", { environmentId })}
       />
+      <ListRow
+        icon="text.alignleft"
+        label={gt`Shared setup`}
+        onPress={() => pushSettingsPage(navigation, "SettingsAgentPoolSetup", { environmentId })}
+      />
     </SettingsSection>
   );
 }

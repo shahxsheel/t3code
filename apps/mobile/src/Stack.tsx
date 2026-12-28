@@ -123,6 +123,12 @@ import {
   SettingsAgentPoolRouteScreen,
 } from "./features/settings/pool/SettingsAgentPoolRouteScreen";
 import { SettingsAgentPoolShareRouteScreen } from "./features/settings/pool/SettingsAgentPoolShareRouteScreen";
+import { SettingsAgentPoolMcpRouteScreen } from "./features/settings/pool/SettingsAgentPoolMcpRouteScreen";
+import {
+  SettingsAgentPoolInstructionsRouteScreen,
+  SettingsAgentPoolSetupRouteScreen,
+  SettingsAgentPoolSkillRouteScreen,
+} from "./features/settings/pool/SettingsAgentPoolSetupRouteScreen";
 import { SettingsAccessClientRouteScreen } from "./features/settings/access/SettingsAccessClientRouteScreen";
 import {
   SettingsAccessPermissionsRouteScreen,
@@ -220,6 +226,10 @@ const ROUTE_TITLES: Readonly<Record<string, string | Msg>> = {
   SettingsAgentPool: msg("Agent pool"),
   SettingsAgentPoolJoin: msg("Join an agent pool"),
   SettingsAgentPoolShare: msg("Shared from this machine"),
+  SettingsAgentPoolSetup: msg("Shared setup"),
+  SettingsAgentPoolInstructions: msg("Instructions"),
+  SettingsAgentPoolSkill: msg("Add skill"),
+  SettingsAgentPoolMcpServer: msg("MCP server"),
   SettingsProviderEnvironments: msg("Account"),
   SettingsUsageSource: msg("Usage source"),
   SettingsTextGenerator: msg("Text generator"),
@@ -334,6 +344,22 @@ const SETTINGS_SCREENS = {
   }),
   SettingsAgentPoolShare: createNativeStackScreen({
     screen: SettingsAgentPoolShareRouteScreen,
+    options: settingsPage(),
+  }),
+  SettingsAgentPoolSetup: createNativeStackScreen({
+    screen: SettingsAgentPoolSetupRouteScreen,
+    options: settingsPage(),
+  }),
+  SettingsAgentPoolInstructions: createNativeStackScreen({
+    screen: SettingsAgentPoolInstructionsRouteScreen,
+    options: settingsPage(),
+  }),
+  SettingsAgentPoolSkill: createNativeStackScreen({
+    screen: SettingsAgentPoolSkillRouteScreen,
+    options: settingsPage(),
+  }),
+  SettingsAgentPoolMcpServer: createNativeStackScreen({
+    screen: SettingsAgentPoolMcpRouteScreen,
     options: settingsPage(),
   }),
   // Old links to New threads and Agent behavior open Threads, which absorbed them.

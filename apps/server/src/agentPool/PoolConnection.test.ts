@@ -394,6 +394,22 @@ it.live("machines on different versions say which one needs the update", () =>
       ownVersion: POOL_PROTOCOL_VERSION + 1,
       peerVersion: POOL_PROTOCOL_VERSION,
     });
+
+    // One that is updated under a running session can't resume it, so it doesn't wait.
+    const c = yield* startMachine("c");
+    yield* joinPool(a, c);
+    yield* hostAgents(c);
+    const session = yield* openSession(a, c);
+    const updated = yield* startMachine("c", {
+      stateFolder: c.stateFolder,
+      protocolVersion: POOL_PROTOCOL_VERSION + 1,
+    });
+    c.network.target = updated.network.target;
+    c.cut();
+    expect(yield* session.ended).toMatchObject({
+      reason: "failed",
+      detail: "Update T3 Code on this machine to use this agent.",
+    });
   }),
 );
 

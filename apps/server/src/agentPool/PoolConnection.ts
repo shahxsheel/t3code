@@ -70,21 +70,29 @@ const LAST_RETRY_MS = 60_000;
 
 export class PoolHostUnreachableError extends Schema.TaggedError<PoolHostUnreachableError>()(
   "PoolHostUnreachableError",
-  { environmentId: EnvironmentId, cause: Schema.optional(Schema.Defect()) },
+  {
+    environmentId: EnvironmentId,
+    label: Schema.optionalKey(Schema.String),
+    cause: Schema.optional(Schema.Defect()),
+  },
 ) {
   override get message(): string {
-    return "The machine this agent runs on is offline.";
+    return `${this.label ?? "The machine this agent runs on"} is offline.`;
   }
 }
 
 export class PoolVersionMismatchError extends Schema.TaggedError<PoolVersionMismatchError>()(
   "PoolVersionMismatchError",
-  { ownVersion: Schema.Number, peerVersion: Schema.Number },
+  {
+    ownVersion: Schema.Number,
+    peerVersion: Schema.Number,
+    label: Schema.optionalKey(Schema.String),
+  },
 ) {
   override get message(): string {
     return this.ownVersion < this.peerVersion
       ? "Update T3 Code on this machine to use this agent."
-      : "Update T3 Code on the machine this agent runs on.";
+      : `Update T3 Code on ${this.label ?? "the machine this agent runs on"}.`;
   }
 }
 
@@ -414,7 +422,8 @@ interface Host extends Peer<ProjectCore> {
   readonly wake: Queue.Queue<void>;
   readonly progress: SubscriptionRef.SubscriptionRef<{
     readonly linked: boolean;
-    /** Tries that ended, and the host's version when the last one met another version. */
+    /** Tries begun and ended, and the host's version when the last one met another version. */
+    readonly started: number;
     readonly attempts: number;
     readonly peerVersion: number | null;
   }>;
@@ -450,6 +459,11 @@ const make = Effect.gen(function* () {
       Effect.map((state) => PoolMembership.activeMember(state, environmentId)),
     );
 
+  const labelOf = (environmentId: EnvironmentId) =>
+    memberNow(environmentId).pipe(
+      Effect.map((member) => (member === undefined ? {} : { label: member.label })),
+    );
+
   const endAll = (
     peer: Peer<ProjectCore> | Peer<HostCore>,
     reason: PoolSessionEndReason,
@@ -480,6 +494,7 @@ const make = Effect.gen(function* () {
       wake: yield* Queue.sliding<void>(1),
       progress: yield* SubscriptionRef.make({
         linked: false,
+        started: 0,
         attempts: 0,
         peerVersion: null as number | null,
       }),
@@ -679,6 +694,13 @@ const make = Effect.gen(function* () {
       Effect.timeout(HANDSHAKE_TIMEOUT),
     );
     if (answered.type === "refused") {
+      // It restarted on another version, so what ran there is gone and nothing can resume.
+      const mismatch = new PoolVersionMismatchError({
+        ownVersion: protocolVersion,
+        peerVersion: answered.protocolVersion,
+        ...(yield* labelOf(environmentId)),
+      });
+      endAll(host, "failed", mismatch.message);
       yield* SubscriptionRef.update(host.progress, (held) => ({
         ...held,
         peerVersion: answered.protocolVersion,
@@ -745,7 +767,11 @@ const make = Effect.gen(function* () {
       const member = yield* memberNow(environmentId);
       if (member === undefined) return;
       yield* Queue.clear(host.wake);
-      yield* SubscriptionRef.update(host.progress, (held) => ({ ...held, peerVersion: null }));
+      yield* SubscriptionRef.update(host.progress, (held) => ({
+        ...held,
+        started: held.started + 1,
+        peerVersion: null,
+      }));
       for (const address of (yield* poolOrigins(member.urls)).origins) {
         const linked = yield* dial(host, environmentId, address).pipe(
           Effect.catch((cause) =>
@@ -853,6 +879,9 @@ const make = Effect.gen(function* () {
         Effect.timeout(HANDSHAKE_TIMEOUT),
       );
       if (hello.protocolVersion !== protocolVersion) {
+        // Frees the places its sessions held.
+        const stale = projects.get(environmentId);
+        if (stale !== undefined) endAll(stale, "ended");
         link.send(encodeToProject({ type: "refused", protocolVersion }));
         link.finish();
         return yield* flush;
@@ -913,23 +942,26 @@ const make = Effect.gen(function* () {
 
   const linkTo = Effect.fnUntraced(function* (environmentId: EnvironmentId) {
     const host = yield* hostOf(environmentId);
-    const { attempts } = yield* SubscriptionRef.get(host.progress);
+    // A try already under way says nothing about now: the network may only just be back.
+    const { started } = yield* SubscriptionRef.get(host.progress);
     wake(environmentId);
     const outcome = yield* SubscriptionRef.changes(host.progress).pipe(
-      Stream.filter((progress) => progress.linked || progress.attempts > attempts),
+      Stream.filter((progress) => progress.linked || progress.attempts > started),
       Stream.runHead,
       Effect.timeoutOption(OPEN_TIMEOUT),
       Effect.map(Option.flatten),
       Effect.map(Option.getOrNull),
     );
     if (outcome?.linked) return host;
+    const named = yield* labelOf(environmentId);
     if (outcome?.peerVersion != null) {
       return yield* new PoolVersionMismatchError({
         ownVersion: protocolVersion,
         peerVersion: outcome.peerVersion,
+        ...named,
       });
     }
-    return yield* new PoolHostUnreachableError({ environmentId });
+    return yield* new PoolHostUnreachableError({ environmentId, ...named });
   });
 
   const openSession: PoolConnection["Service"]["openSession"] = Effect.fn(

@@ -89,6 +89,8 @@ export const POOL_REPLAY_MARKER_PREFIX = "agent-pool-proof-";
 const POOL_FILE = "agent-pool.json";
 const INVITE_LIFETIME = Duration.minutes(10);
 const PROOF_LIFETIME = Duration.minutes(1);
+/** Two home machines, such as WSL after the PC slept, are often minutes apart. */
+const PROOF_CLOCK_TOLERANCE = Duration.minutes(5);
 const ADDRESS_CHECK = Duration.minutes(1);
 const MAX_FORMER_AGENTS = 50;
 
@@ -160,7 +162,7 @@ export class PoolJoinError extends Schema.TaggedError<PoolJoinError>()("PoolJoin
       case "key_changed":
         return "The pool still lists this machine with another key. Remove it there first, then join with a new invite.";
       case "unreachable":
-        return "The machine that made this invite did not answer.";
+        return "The machine that made this invite did not answer. Check that this one can reach it over your network, Tailscale or T3 Connect.";
       case "no_address":
         return "This invite has no address to join at. Let other devices reach the machine that made it, then create a new one.";
       case "insecure_address":
@@ -991,6 +993,7 @@ const make = Effect.gen(function* () {
     const origins = yield* inviteOrigins(invite.urls);
     if (origins.length === 0) return yield* new PoolJoinError({ reason: "insecure_address" });
     let cause: unknown;
+    let rejected: PoolJoinError | undefined;
     for (const { origin } of origins) {
       const answer = yield* HttpClientRequest.post(`${origin}${POOL_JOIN_ROUTE}`).pipe(
         HttpClientRequest.schemaBodyJson(JoinRequestJson)({ code: invite.code, member }),
@@ -1011,10 +1014,12 @@ const make = Effect.gen(function* () {
         Effect.result,
       );
       if (answer._tag === "Success") return answer.success;
-      if (answer.failure._tag === "PoolJoinError") return yield* answer.failure;
-      cause = answer.failure;
+      if (answer.failure._tag !== "PoolJoinError") cause = answer.failure;
+      // On another network the same private address can be a different machine's server.
+      else if (answer.failure.reason === "code_rejected") rejected = answer.failure;
+      else return yield* answer.failure;
     }
-    return yield* new PoolJoinError({ reason: "unreachable", cause });
+    return yield* rejected ?? new PoolJoinError({ reason: "unreachable", cause });
   });
 
   const join: PoolMembership["Service"]["join"] = Effect.fn("PoolMembership.join")(function* (
@@ -1245,6 +1250,7 @@ const make = Effect.gen(function* () {
       issuer: member.environmentId,
       audience: self,
       maxTokenAge: PROOF_LIFETIME,
+      clockTolerance: PROOF_CLOCK_TOLERANCE,
     }).pipe(Effect.provideService(Signature.Signature, signature), Effect.mapError(invalid));
     if (answers !== undefined && answers !== jti) return yield* invalid("answers another proof");
     if (typ === POOL_CONNECT_JWT_TYP) {

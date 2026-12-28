@@ -17,6 +17,8 @@ Open **Settings → Agent pool** and choose the machine you are setting up.
 2. Under **Invite another machine**, choose **Create invite**, then **Copy invite**. An invite works once, for 10 minutes. Treat it like a password.
 3. On the second machine, choose **Join with invite**, paste it, and choose **Join**.
 
+A machine is in one pool at a time. If you started a pool on two machines, choose **Leave pool** on one of them, then join it to the other with an invite. Leaving removes the pool sign-ins on that machine.
+
 If the page says other machines can't reach this one, turn on network access or T3 Connect in **Settings → Sharing & access**, or set up Tailscale. A machine marked **Not encrypted** is reached over a connection that others on the network could read.
 
 ## Share an agent

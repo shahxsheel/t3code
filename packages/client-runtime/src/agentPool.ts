@@ -143,12 +143,27 @@ const decodeInvite = Schema.decodeUnknownOption(InviteJson);
 export const formatPoolInvite = (invite: PoolInvite) =>
   `${INVITE_PREFIX}${Base64Url.encode(encodeInvite(invite))}`;
 
-/** Null when the text isn't an invite. Pasting often brings spaces and line breaks along. */
+/** Far more than any invite, so a huge paste isn't decoded over and over. */
+const MAX_INVITE_CHARS = 8_000;
+
+/**
+ * Null when the text holds no invite. Chat apps break the line, and people copy the quotes or
+ * words around it too.
+ */
 export function parsePoolInvite(text: string): PoolInvite | null {
-  const compact = text.replace(/\s+/g, "");
-  if (!compact.startsWith(INVITE_PREFIX)) return null;
-  const json = Base64Url.decodeString(compact.slice(INVITE_PREFIX.length));
-  return Result.isFailure(json) ? null : Option.getOrNull(decodeInvite(json.success));
+  const start = text.indexOf(INVITE_PREFIX);
+  if (start === -1) return null;
+  let encoded = "";
+  for (const part of text.slice(start + INVITE_PREFIX.length).split(/\s+/)) {
+    const chars = /^[\w-]*/.exec(part)?.[0] ?? "";
+    encoded += chars;
+    if (encoded.length > MAX_INVITE_CHARS) break;
+    const json = Base64Url.decodeString(encoded);
+    const invite = Result.isFailure(json) ? null : Option.getOrNull(decodeInvite(json.success));
+    if (invite !== null) return invite;
+    if (chars !== part) break;
+  }
+  return null;
 }
 
 /**

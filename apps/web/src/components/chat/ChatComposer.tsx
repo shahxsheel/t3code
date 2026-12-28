@@ -1,3 +1,4 @@
+import { runsOnAnotherMachine } from "@t3tools/client-runtime/agent-pool";
 import { copySnapshot } from "./copySnapshot";
 import { composerRequiresModifier } from "@t3tools/client-runtime/composer-shortcut-context";
 import { voiceMessageDuration } from "@t3tools/shared/speech";
@@ -1173,7 +1174,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   });
   const [savingKeys, setSavingKeys] = useState(false);
   const savingRef = useRef(false);
-  const attachmentBlockReason =
+  const draftAttachmentBlockReason =
     (keys.length
       ? duplicateNames
         ? gt`Resolve duplicate key names before sending.`
@@ -1320,6 +1321,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     lockedInstanceId:
       activeThreadModelSelection?.instanceId ?? activeThread?.runtime?.providerInstanceId,
   });
+  const agentRunsElsewhere = runsOnAnotherMachine(
+    providerStatuses,
+    multipleModelSelections?.map((selection) => selection.instanceId) ?? [selectedInstanceId],
+  );
+  const attachmentBlockReason =
+    (agentRunsElsewhere && composerImages.length + composerFiles.length > 0
+      ? gt`Agents on other machines can't receive attachments yet. Remove them to send.`
+      : null) ?? draftAttachmentBlockReason;
   const noProviderAvailable =
     selectedProviderEntry === undefined && multipleModelSelections === null;
   const providerCatalogPending = noProviderAvailable && !providerCatalogKnown;
@@ -3937,6 +3946,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       attachmentTargetKey,
       attachmentDraftTarget,
       fileStagingLimit,
+      attachmentRefusal: agentRunsElsewhere
+        ? gt`Agents on other machines can't receive attachments yet.`
+        : null,
       indirectUploadRoute,
       existingAttachmentNames: activeEditingQueuedAttachments?.map(
         ({ attachment }) => attachment.name,

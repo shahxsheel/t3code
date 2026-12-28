@@ -83,6 +83,7 @@ import { subagentResumedSince } from "./V2LifecycleRow.logic";
 import { Button, InlineButton } from "../ui/button";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
 import { T3Wordmark } from "../T3Wordmark";
+import { providerBrandDriver } from "@t3tools/client-runtime/state/provider-instance-display";
 
 export type { HandoffTimelineRun } from "@t3tools/client-runtime/handoff";
 
@@ -347,10 +348,10 @@ export function EnvironmentSubagentAvatar({
     const derived = deriveProviderInstanceEntries(providers);
     return settings ? brandProviderInstanceEntries(derived, settings) : derived;
   };
-  const providerDriver = useAtomValue(
-    providersAtom,
-    (providers) => providers.find((provider) => provider.instanceId === providerInstanceId)?.driver,
-  );
+  const providerDriver = useAtomValue(providersAtom, (providers) => {
+    const provider = providers.find((candidate) => candidate.instanceId === providerInstanceId);
+    return provider && providerBrandDriver(provider);
+  });
   const displayName = useAtomValue(
     providersAtom,
     (providers) =>
@@ -918,7 +919,7 @@ function HandoffEndpoint(props: {
         ? model
         : (entry?.displayName ?? props.instanceId);
   const labelColor = providerTextColor(
-    entry?.driverKind ?? ProviderDriverKind.make(props.instanceId),
+    entry?.brandDriverKind ?? entry?.driverKind ?? ProviderDriverKind.make(props.instanceId),
   );
   return (
     <SharedTooltipTrigger
@@ -928,7 +929,11 @@ function HandoffEndpoint(props: {
           className="inline-flex min-w-0 items-center gap-1.5 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
           <ProviderInstanceIcon
-            driverKind={entry?.driverKind ?? ProviderDriverKind.make(props.instanceId)}
+            driverKind={
+              entry?.brandDriverKind ??
+              entry?.driverKind ??
+              ProviderDriverKind.make(props.instanceId)
+            }
             displayName={entry?.displayName ?? props.instanceId}
             accentColor={entry?.accentColor}
             acpRegistryAgentId={entry?.acpRegistryAgentId}

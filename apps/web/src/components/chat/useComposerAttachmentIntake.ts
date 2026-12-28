@@ -99,6 +99,8 @@ export function useComposerAttachmentIntake(input: {
   readonly attachmentTargetKey: string;
   readonly attachmentDraftTarget: ChatComposerProps["composerDraftTarget"];
   readonly fileStagingLimit: number | null;
+  /** Why the selected agent takes no attachments at all. */
+  readonly attachmentRefusal: string | null;
   readonly indirectUploadRoute: IndirectUploadRoute | null;
   /** Attachments the message keeps outside the draft, such as a queued message's while it is edited. */
   readonly existingAttachmentNames?: ReadonlyArray<string> | undefined;
@@ -163,6 +165,7 @@ export function useComposerAttachmentIntake(input: {
     attachmentTargetKey,
     attachmentDraftTarget,
     fileStagingLimit,
+    attachmentRefusal,
     indirectUploadRoute,
     existingAttachmentNames,
     promptRef,
@@ -206,6 +209,10 @@ export function useComposerAttachmentIntake(input: {
         type: "error",
         title: m(msg("This question cannot accept attachments.")),
       });
+      return notStaged;
+    }
+    if (attachmentRefusal !== null) {
+      toastManager.add({ type: "error", title: attachmentRefusal });
       return notStaged;
     }
     // Captured before the awaits below: the user may switch threads while a
@@ -773,7 +780,8 @@ export function useComposerAttachmentIntake(input: {
       Boolean(activeThreadId) &&
       !isRevertingCheckpointRef.current &&
       questionCanAttach &&
-      hasAttachmentSlot;
+      hasAttachmentSlot &&
+      attachmentRefusal === null;
     if (!canStageAttachment || fileStagingLimit === null) {
       if (!wouldExceedInputLimit) {
         return false;

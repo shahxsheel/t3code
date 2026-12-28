@@ -1,7 +1,7 @@
 import type { PoolMcpServer } from "@t3tools/contracts/agentPool";
 import { describe, expect, it } from "vite-plus/test";
 
-import { poolMcpDraft, poolMcpServer } from "./agentPoolMcpForm.ts";
+import { poolMcpDraft, poolMcpProblem, poolMcpServer } from "./agentPoolMcpForm.ts";
 import { newVariableDraft } from "./mcpServerForm.ts";
 
 // Whatever a save lists in `safe` or writes as text is sent to every machine of the pool.
@@ -68,5 +68,14 @@ describe("saving a shared MCP server", () => {
     );
 
     expect(server.safe).not.toContain("admin");
+  });
+
+  it("refuses a command line in the command field, which is shared as written", () => {
+    const problem = (command: string) =>
+      poolMcpProblem({ ...poolMcpDraft("docs", null), command }, new Set());
+
+    expect(problem("npx -y docs --api-key sk-1")?.field).toBe("command");
+    expect(problem("/usr/bin/node server.js --token=sk-1")?.field).toBe("command");
+    expect(problem("/Applications/My Tools/bin/docs")).toBeUndefined();
   });
 });

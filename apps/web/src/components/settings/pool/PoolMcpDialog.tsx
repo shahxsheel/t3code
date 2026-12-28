@@ -1,9 +1,10 @@
 import {
   poolMcpDraft,
+  poolMcpProblem,
   poolMcpServer,
   poolMcpSharesArguments,
 } from "@t3tools/client-runtime/agent-pool-mcp-form";
-import { draftProblem, type McpServerDraft } from "@t3tools/client-runtime/mcp-server-form";
+import type { McpServerDraft } from "@t3tools/client-runtime/mcp-server-form";
 import type { PoolMcpServer } from "@t3tools/contracts/agentPool";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { T, useGT } from "gt-react";
@@ -48,11 +49,11 @@ export function PoolMcpDialog({
   );
   const [attempted, setAttempted] = useState(false);
   const [saving, setSaving] = useState(false);
-  const problem = attempted ? draftProblem(draft, takenNames) : undefined;
+  const problem = attempted ? poolMcpProblem(draft, takenNames) : undefined;
 
   const submit = async () => {
     setAttempted(true);
-    if (draftProblem(draft, takenNames) !== undefined) return;
+    if (poolMcpProblem(draft, takenNames) !== undefined) return;
     setSaving(true);
     const serverName = draft.name.trim();
     const { server, clientSecret } = poolMcpServer(draft, { saved, shareArguments });

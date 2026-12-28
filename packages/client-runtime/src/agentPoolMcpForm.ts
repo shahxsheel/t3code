@@ -1,7 +1,13 @@
 import type { PoolMcpServer, PoolMcpText } from "@t3tools/contracts/agentPool";
 
 import { newArgumentRow } from "./argumentRows.ts";
-import { draftOf, newVariableDraft, type McpServerDraft } from "./mcpServerForm.ts";
+import {
+  draftOf,
+  draftProblem,
+  newVariableDraft,
+  type McpServerDraft,
+  type McpServerDraftProblem,
+} from "./mcpServerForm.ts";
 
 /** How a form shows a part of an argument or URL that each machine keeps to itself. */
 const placeholder = (name: string) => `<secret: ${name}>`;
@@ -44,6 +50,26 @@ export const poolMcpSharesArguments = (server: PoolMcpServer) => {
   const plain = plainParts(textsOf(server));
   return plain.length > 0 && plain.every((part) => server.safe.includes(part));
 };
+
+/** The pool's own tools server, which hides a shared server of the same name from agents. */
+const PROJECT_SERVER_NAME = "t3-project";
+
+/**
+ * `draftProblem`, and what only matters for a shared server: the command is sent to every machine
+ * as written, so a command line pasted into it would take its keys along.
+ */
+export function poolMcpProblem(
+  draft: McpServerDraft,
+  taken: ReadonlySet<string>,
+): McpServerDraftProblem | undefined {
+  const problem = draftProblem(draft, new Set([...taken, PROJECT_SERVER_NAME]));
+  if (problem !== undefined || draft.kind !== "stdio") return problem;
+  const command = draft.command.trim();
+  // A path can hold spaces; a program looked up by name can't usefully.
+  return /\s-/.test(command) || (/\s/.test(command) && !/^[/~.$]/.test(command))
+    ? { field: "command", reason: "arguments" }
+    : undefined;
+}
 
 /** The shared server form's starting draft: the same one as for a machine's own servers. */
 export function poolMcpDraft(name: string, server: PoolMcpServer | null): McpServerDraft {

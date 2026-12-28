@@ -196,13 +196,22 @@ const make = Effect.gen(function* () {
       let closing = false;
       let providerSession: OrchestrationV2ProviderSession | undefined;
 
-      const explain = (error: PoolSessionEndedError) =>
-        error.reason === "disconnected"
-          ? new PoolSessionEndedError({
-              reason: error.reason,
-              detail: `The connection to ${peer} was lost, so this turn stopped. Its edits so far are in the project. Continue when ${peer} is back online.`,
-            })
-          : error;
+      const explain = Effect.fnUntraced(function* (error: PoolSessionEndedError) {
+        const { reason } = error;
+        if (reason === "disconnected") {
+          return new PoolSessionEndedError({
+            reason,
+            detail: `The connection to ${peer} was lost, so this turn stopped. Its edits so far are in the project. Continue when ${peer} is back online.`,
+          });
+        }
+        // Not when this machine is the one that left.
+        if (reason !== "member_removed" || Option.isNone(yield* membership.state)) return error;
+        const { model } = turn?.input.modelSelection ?? input.modelSelection;
+        return new PoolSessionEndedError({
+          reason,
+          detail: `${peer} no longer shares ${model} with the pool.`,
+        });
+      });
 
       // ── Commands, conflicts and MCP servers ────────────────────────
 
@@ -398,7 +407,8 @@ const make = Effect.gen(function* () {
         answer.pipe(
           Effect.map(fromHost),
           Effect.catchTags({
-            PoolSessionEndedError: (error) => Effect.fail(wrap(explain(error))),
+            PoolSessionEndedError: (error) =>
+              Effect.flatMap(explain(error), (explained) => Effect.fail(wrap(explained))),
             PoolCallError: (error) =>
               error.providerError === undefined
                 ? Effect.fail(wrap(error))
@@ -551,10 +561,7 @@ const make = Effect.gen(function* () {
         });
         Queue.endUnsafe(events);
       });
-      yield* session.ended.pipe(
-        Effect.flatMap((error) => lose(explain(error))),
-        Effect.forkScoped,
-      );
+      yield* session.ended.pipe(Effect.flatMap(explain), Effect.flatMap(lose), Effect.forkScoped);
       yield* session.connected.pipe(
         Stream.changes,
         Stream.runForEach((now) =>
@@ -601,9 +608,10 @@ const make = Effect.gen(function* () {
           turn = started;
           offers.set(runId, start);
           yield* side.beforeTurn.pipe(
-            Effect.mapError((error) =>
-              failed(error._tag === "PoolSessionEndedError" ? explain(error) : error),
-            ),
+            Effect.catchTags({
+              PoolSessionEndedError: (error) => Effect.flatMap(explain(error), Effect.fail),
+            }),
+            Effect.mapError(failed),
             Effect.andThen(
               call(
                 session.call.startTurn(
@@ -861,12 +869,13 @@ const make = Effect.gen(function* () {
 
 export const layer = Layer.effect(PooledProviderAdapter, make);
 
-/** While in a pool, has the other machines drop their copies for threads nobody will reopen soon. */
+/** While in a pool, has the other machines drop their copies of archived and deleted threads. */
 export const layerCopyCleanup = Layer.effectDiscard(
   Effect.gen(function* () {
     const connection = yield* PoolConnection.PoolConnection;
     const membership = yield* PoolMembership.PoolMembership;
     const events = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
     const discardFrom = Effect.fnUntraced(function* (
       eventType: "thread.archived" | "thread.deleted",
     ) {
@@ -875,13 +884,36 @@ export const layerCopyCleanup = Layer.effectDiscard(
         .stream({ eventType, afterSequence })
         .pipe(Stream.runForEach(({ event }) => connection.discardCopies(event.threadId)));
     });
-    const discarding = Effect.all([discardFrom("thread.archived"), discardFrom("thread.deleted")], {
-      concurrency: "unbounded",
-      discard: true,
-    }).pipe(
-      Effect.catch((error) =>
-        Effect.logWarning("agent pool copies are left to expire", { cause: error }),
+    const logged = Effect.catch((error: { readonly message: string }) =>
+      Effect.logWarning("Some agent pool copies stay until their machine links up again", {
+        cause: error,
+      }),
+    );
+    /** For what happened while the host was offline. A thread that was reopened keeps its copy. */
+    const answerHosts = connection.heldCopies.pipe(
+      Stream.runForEach(({ host, threadIds }) =>
+        Effect.forEach(
+          threadIds,
+          (threadId) =>
+            projections.findThread(threadId).pipe(
+              Effect.flatMap((thread) =>
+                thread !== null && thread.archivedAt === null && thread.deletedAt === null
+                  ? Effect.void
+                  : connection.discardUnusedCopy({ host, threadId }),
+              ),
+              logged,
+            ),
+          { discard: true },
+        ),
       ),
+    );
+    const discarding = Effect.all(
+      [
+        discardFrom("thread.archived").pipe(logged),
+        discardFrom("thread.deleted").pipe(logged),
+        answerHosts,
+      ],
+      { concurrency: "unbounded", discard: true },
     );
     yield* forkParked(
       membership.stateChanges.pipe(

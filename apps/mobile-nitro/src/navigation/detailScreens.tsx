@@ -20,6 +20,7 @@ import { NewChatEnvironmentScreen } from "../features/newChat/NewChatEnvironment
 import { NewChatProjectScreen } from "../features/newChat/NewChatProjectScreen.tsx";
 import { NewChatRepositoriesScreen } from "../features/newChat/NewChatRepositoriesScreen.tsx";
 import { NewChatScreen } from "../features/newChat/NewChatScreen.tsx";
+import { AgentPoolIgnoredFilesScreen } from "../features/settings/AgentPoolIgnoredFilesScreen.tsx";
 import { ThreadWorkspaceFolderScreen } from "../features/projects/AddProjectScreens.tsx";
 import { addProjectScreens } from "../features/projects/addProjectStack.tsx";
 import { PullRequestDiffScreen } from "../features/pull-requests/PullRequestDiffScreen.tsx";
@@ -96,6 +97,11 @@ export function detailScreens(m: MessageResolver) {
         name="NewChatEnvironment"
         component={NewChatEnvironmentScreen}
         options={{ title: m(msg("Environment")) }}
+      />
+      <DetailStack.Screen
+        name="AgentPoolIgnoredFiles"
+        component={AgentPoolIgnoredFilesScreen}
+        options={{ title: m(msg("Files Git ignores")) }}
       />
       <DetailStack.Screen
         name="Wrapped"

@@ -1,7 +1,6 @@
 import {
   PoolRelativePath,
   type PoolSharedModel,
-  type PoolState,
   type PoolStatus,
 } from "@t3tools/contracts/agentPool";
 import {
@@ -10,7 +9,6 @@ import {
   type PoolSessionEndReason,
   type PoolSharedAgent,
 } from "@t3tools/contracts/agentPoolWire";
-import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationV2ProviderCapabilities } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -33,6 +31,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import { ServerConfig } from "../config.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -388,12 +387,23 @@ const make = Effect.gen(function* () {
           Effect.map(paths.toProject),
         );
 
+      const noLongerShares = (model: string) =>
+        `${member.label} no longer shares ${model} with the pool.`;
+      const using = yield* SubscriptionRef.make<string | undefined>(undefined);
+      yield* Stream.zipLatest(membership.stateChanges, SubscriptionRef.changes(using)).pipe(
+        Stream.runForEach(([, model]) =>
+          Effect.gen(function* () {
+            if (model === undefined || (yield* sharesModel({ instanceId, model }))) return;
+            yield* session.end(ended("not_shared", noLongerShares(model)));
+          }),
+        ),
+        Effect.forkIn(scope),
+      );
       const selection = Effect.fnUntraced(function* (requested: ModelSelection) {
         if (!(yield* sharesModel({ instanceId, model: requested.model }))) {
-          return yield* new PoolCallError({
-            detail: `${member.label} no longer shares ${requested.model} with the pool.`,
-          });
+          return yield* new PoolCallError({ detail: noLongerShares(requested.model) });
         }
+        yield* SubscriptionRef.set(using, requested.model);
         return { ...requested, instanceId };
       });
       const runtimePolicy = Effect.fnUntraced(function* (policy: PoolRunPolicy) {
@@ -818,27 +828,26 @@ const make = Effect.gen(function* () {
     ),
   );
 
-  /** Copies of a machine's projects don't outlive its membership. */
-  const discardLeftCopies = Effect.suspend(() => {
-    let members = new Set<EnvironmentId>();
-    const discard = (project: EnvironmentId) =>
-      sync
-        .discardCopiesOf(project)
-        .pipe(Effect.catch((error) => Effect.logWarning(error.message, error)));
-    const follow = Effect.fnUntraced(function* (state: PoolState | null) {
-      const active = (state?.members ?? []).filter((member) => !member.removed);
-      const next = new Set(active.map(({ environmentId }) => environmentId));
-      const gone = new Set(
-        (state?.members ?? []).flatMap((member) => (member.removed ? [member.environmentId] : [])),
-      );
-      for (const held of members) if (!next.has(held)) gone.add(held);
-      members = next;
-      yield* Effect.forEach(gone, discard, { discard: true });
-    });
-    return membership.stateChanges.pipe(
-      Stream.runForEach((state) => follow(Option.getOrNull(state))),
-    );
-  });
+  /** Copies of a machine's projects don't outlive its membership, or this machine's. */
+  const discardLeftCopies = Stream.merge(
+    membership.stateChanges.pipe(
+      Stream.map((state) =>
+        (Option.getOrNull(state)?.members ?? []).filter(({ removed }) => removed),
+      ),
+    ),
+    membership.departures.pipe(Stream.map(({ members }) => members)),
+  ).pipe(
+    Stream.runForEach((gone) =>
+      Effect.forEach(
+        gone,
+        ({ environmentId }) =>
+          sync
+            .discardCopiesOf(environmentId)
+            .pipe(Effect.catch((error) => Effect.logWarning(error.message, error))),
+        { discard: true },
+      ),
+    ),
+  );
 
   const hosting = Effect.gen(function* () {
     yield* Effect.addFinalizer(() => membership.reportShareableAgents([]));
@@ -849,6 +858,12 @@ const make = Effect.gen(function* () {
         sync
           .discardCopy(copy)
           .pipe(Effect.catch((error) => Effect.logWarning(error.message, error))),
+      heldCopies: (project) =>
+        sync
+          .heldCopies(project)
+          .pipe(
+            Effect.catch((error) => Effect.logWarning(error.message, error).pipe(Effect.as([]))),
+          ),
     });
   }).pipe(Effect.scoped);
 

@@ -25,6 +25,17 @@ import {
 } from "./AboutScreens.tsx";
 import { AccessClientScreen } from "./AccessClientScreen.tsx";
 import { AccessPermissionsScreen, AccessScreen } from "./AccessScreen.tsx";
+import { AgentPoolJoinScreen, AgentPoolScreen } from "./AgentPoolScreen.tsx";
+import { AgentPoolIgnoredFilesSettingsScreen } from "./AgentPoolIgnoredFilesScreen.tsx";
+import { AgentPoolShareScreen } from "./AgentPoolShareScreen.tsx";
+import {
+  AgentPoolApproveScreen,
+  AgentPoolInstructionsScreen,
+  AgentPoolMcpScreen,
+  AgentPoolSecretScreen,
+  AgentPoolSetupScreen,
+  AgentPoolSkillScreen,
+} from "./AgentPoolSetupScreens.tsx";
 import { AddEnvironmentScreen } from "./AddEnvironmentScreen.tsx";
 import { AppearanceScreen } from "./AppearanceScreen.tsx";
 import { ArchiveScreen } from "./ArchiveScreen.tsx";
@@ -168,6 +179,56 @@ export function SettingsTab() {
         name="PairingLink"
         component={PairingLinkScreen}
         options={{ title: m(msg("New pairing link")) }}
+      />
+      <SettingsStack.Screen
+        name="AgentPool"
+        component={AgentPoolScreen}
+        options={{ title: m(msg("Agent pool")) }}
+      />
+      <SettingsStack.Screen
+        name="AgentPoolJoin"
+        component={AgentPoolJoinScreen}
+        options={{ title: m(msg("Join an agent pool")) }}
+      />
+      <SettingsStack.Screen
+        name="AgentPoolShare"
+        component={AgentPoolShareScreen}
+        options={{ title: m(msg("Shared from this machine")) }}
+      />
+      <SettingsStack.Screen
+        name="AgentPoolSetup"
+        component={AgentPoolSetupScreen}
+        options={{ title: m(msg("Shared setup")) }}
+      />
+      <SettingsStack.Screen
+        name="AgentPoolInstructions"
+        component={AgentPoolInstructionsScreen}
+        options={{ title: m(msg("Shared instructions")) }}
+      />
+      <SettingsStack.Screen
+        name="AgentPoolSkill"
+        component={AgentPoolSkillScreen}
+        options={{ title: m(msg("Add skill")) }}
+      />
+      <SettingsStack.Screen
+        name="AgentPoolMcp"
+        component={AgentPoolMcpScreen}
+        options={{ title: m(msg("Shared MCP servers")) }}
+      />
+      <SettingsStack.Screen
+        name="AgentPoolSecret"
+        component={AgentPoolSecretScreen}
+        options={{ title: m(msg("Secret")) }}
+      />
+      <SettingsStack.Screen
+        name="AgentPoolApprove"
+        component={AgentPoolApproveScreen}
+        options={{ title: m(msg("Allow")) }}
+      />
+      <SettingsStack.Screen
+        name="AgentPoolIgnoredFilesSettings"
+        component={AgentPoolIgnoredFilesSettingsScreen}
+        options={{ title: m(msg("Files Git ignores")) }}
       />
       <SettingsStack.Screen
         name="AddEnvironment"

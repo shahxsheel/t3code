@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { resolveV2ItemSupport } from "@t3tools/client-runtime/state/item-support";
 import { isAtomCommandInterrupted, runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { canForkProjectedAssistantItem } from "@t3tools/client-runtime/state/thread-workflows";
+import { runsOnAnotherMachine } from "@t3tools/client-runtime/agent-pool";
 import { type RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
@@ -13,6 +14,7 @@ import { m as mNow, useMessages } from "../../i18n/messages.ts";
 import { randomUUID } from "../../platform/native.ts";
 import type { DetailRoutes } from "../../routes.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
+import { serverEnvironment } from "../../state/server.ts";
 import {
   environmentThreadDetails,
   environmentThreadShells,
@@ -87,7 +89,16 @@ function SubscribedForkButton(props: {
               ?.capabilities,
     }),
   );
-  if (!canFork || projectedItem.item.runId === null) return null;
+  const providers =
+    useAtomValue(serverEnvironment.providersValueAtom(threadRef.environmentId)) ?? [];
+  const shell = useAtomValue(environmentThreadShells.threadShellAtom(threadRef));
+  const runsElsewhere = runsOnAnotherMachine(
+    providers,
+    [shell?.runtime?.providerInstanceId ?? shell?.modelSelection.instanceId].filter(
+      (instanceId) => instanceId != null,
+    ),
+  );
+  if (!canFork || runsElsewhere || projectedItem.item.runId === null) return null;
   return <ForkButtonAction threadRef={threadRef} projectedItem={projectedItem} />;
 }
 

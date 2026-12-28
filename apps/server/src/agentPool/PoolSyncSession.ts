@@ -16,12 +16,14 @@ import type { PoolRelativePath } from "@t3tools/contracts/agentPool";
 import {
   closeEntry,
   fileChunks,
+  hasCode,
   isGitName,
   isStagingName,
+  pacer,
   poolPath,
   type PoolTree,
 } from "./PoolFilesystem.ts";
-import type { BlobChunk, PoolSnapshot } from "./PoolSnapshot.ts";
+import type { BlobChunk, LeftOutReason, PoolSnapshot } from "./PoolSnapshot.ts";
 import type { ProjectSyncError } from "./ProjectSync.ts";
 import { PoolSessionEndedError } from "./PoolConnection.ts";
 
@@ -61,7 +63,9 @@ export const makeOutbox = Effect.fn("ProjectSync.outbox")(function* (
     yield* offer(Deferred.succeed(ticket, undefined).pipe(Effect.asVoid));
     yield* Effect.raceFirst(Deferred.await(ticket), failure);
   });
-  return { offer, drain, fail, failure };
+  /** Nothing may be applied once something was refused, though more is on its way. */
+  const open = Effect.suspend(() => (Deferred.isDoneUnsafe(failed) ? failure : Effect.void));
+  return { offer, drain, fail, failure, open };
 });
 
 export const makeSender = <Message>(
@@ -109,41 +113,114 @@ export const syncLock = Semaphore.make(1);
 export async function* walk(
   tree: PoolTree,
   root?: PoolRelativePath,
+  options: {
+    readonly signal?: AbortSignal;
+    readonly pace?: () => Promise<void>;
+    readonly leaveOut?: (path: PoolRelativePath, reason: LeftOutReason) => void;
+  } = {},
 ): AsyncGenerator<PoolRelativePath> {
+  const pace = options.pace ?? pacer(options.signal);
   const path = root ?? "";
-  for (const name of tree.list(path)) {
+  const names = tree.list(path);
+  while (true) {
+    await pace();
+    let name: string;
+    try {
+      const next = names.next();
+      if (next.done) return;
+      name = next.value;
+    } catch (error) {
+      if (!root || !hasCode(error, "EACCES", "EPERM")) throw error;
+      options.leaveOut?.(root, "unreadable");
+      return;
+    }
     const child = poolPath(path ? `${path}/${name}` : name);
     const node = tree.entry(child);
-    if (node?.kind === "directory") yield* walk(tree, child);
-    else if (node) {
-      closeEntry(node);
-      yield child;
-    }
+    closeEntry(node);
+    if (node?.kind === "directory") yield* walk(tree, child, { ...options, pace });
+    else if (node?.kind === "special")
+      options.leaveOut?.(child, node.unreadable ? "unreadable" : "not_a_file");
+    else if (node) yield child;
   }
 }
 
+const MAX_CHANGED_PATHS = 200;
+
+/** What the watcher saw since the last scan, or that it can't say and everything is to be read. */
+class ChangedPaths {
+  #paths = new Set<string>();
+  #all = false;
+  readonly wake: Queue.Queue<void>;
+  /** Paths whose changes don't matter until the next turn: ignored folders, such as logs. */
+  readonly quiet = new Set<string>();
+
+  constructor(wake: Queue.Queue<void>) {
+    this.wake = wake;
+  }
+
+  add(name: string | null) {
+    if (name !== null) {
+      for (const part of name.split("/")) if (isGitName(part) || isStagingName(part)) return;
+      if (this.quiet.size > 0) {
+        for (let end = name.length; end > 0; end = name.lastIndexOf("/", end - 1))
+          if (this.quiet.has(name.slice(0, end))) return;
+      }
+    }
+    // The paths kept after an overflow still show which ignored folder caused it.
+    if (name === null || this.#paths.size >= MAX_CHANGED_PATHS) this.#all = true;
+    else this.#paths.add(name);
+    Queue.offerUnsafe(this.wake, undefined);
+  }
+
+  take() {
+    const names = this.#paths;
+    const incomplete = this.#all;
+    this.#paths = new Set();
+    this.#all = false;
+    const paths = [...names].flatMap((path) => {
+      try {
+        return [poolPath(path)];
+      } catch {
+        return [];
+      }
+    });
+    return { paths, incomplete };
+  }
+}
+
+export const makeChangedPaths = Queue.sliding<void>(1).pipe(
+  Effect.map((wake) => new ChangedPaths(wake)),
+);
+
+/**
+ * Scans what the watcher names soon after it changes. The watcher can miss things, so everything
+ * is read again now and then, and always before a command and between turns.
+ */
 export const watchAttached = Effect.fn("ProjectSync.watchAttached")(function* (
   root: string,
-  scan: SyncOperation,
+  changes: ChangedPaths,
+  /** With `everything`, the paths are only some of what changed. */
+  scan: (
+    paths: ReadonlyArray<PoolRelativePath>,
+    everything: boolean,
+  ) => Effect.Effect<ReadonlyArray<PoolRelativePath>, SyncError>,
   fail: (error: SyncError) => Effect.Effect<void>,
 ) {
-  const hints = yield* Queue.sliding<void>(1);
-  const observer = yield* Effect.acquireRelease(
+  let healthy = false;
+  yield* Effect.acquireRelease(
     Effect.sync(() => {
       try {
         const observer = NodeFS.watch(
           root,
           { recursive: true, persistent: false },
-          (_event, name) => {
-            if (
-              !name ||
-              !name.split("/").some((segment) => isGitName(segment) || isStagingName(segment))
-            ) {
-              Queue.offerUnsafe(hints, undefined);
-            }
-          },
+          (_event, name) => changes.add(name),
         );
-        observer.on("error", () => observer.close());
+        healthy = true;
+        observer.on("error", () => {
+          healthy = false;
+          observer.close();
+          changes.add(null);
+        });
         return observer;
       } catch {
         return undefined;
@@ -151,10 +228,16 @@ export const watchAttached = Effect.fn("ProjectSync.watchAttached")(function* (
     }),
     (observer) => Effect.sync(() => observer?.close()),
   );
+  let again: ReadonlyArray<PoolRelativePath> = [];
   yield* Effect.gen(function* () {
-    yield* Queue.take(hints).pipe(Effect.timeoutOption("20 seconds"));
-    if (observer) yield* Effect.sleep("400 millis");
-    yield* Queue.clear(hints);
-    yield* scan;
+    const woken = yield* Queue.take(changes.wake).pipe(
+      Effect.timeoutOption(again.length > 0 ? "2 seconds" : healthy ? "1 minute" : "20 seconds"),
+    );
+    if (woken._tag === "Some") yield* Effect.sleep("80 millis");
+    yield* Queue.clear(changes.wake);
+    const { paths, incomplete } = changes.take();
+    const overdue = woken._tag === "None" && again.length === 0;
+    again = yield* scan([...paths, ...again], incomplete || overdue);
   }).pipe(Effect.forever, Effect.catch(fail), Effect.forkScoped);
 });
+export type { ChangedPaths };

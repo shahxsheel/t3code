@@ -3,6 +3,7 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeUtil from "node:util";
+import * as NodeTimersPromises from "node:timers/promises";
 import * as Schema from "effect/Schema";
 import * as NodeOS from "node:os";
 import type { PoolRelativePath } from "@t3tools/contracts/agentPool";
@@ -11,10 +12,13 @@ import koffi from "koffi";
 
 const read = NodeUtil.promisify(NodeFS.read);
 const write = NodeUtil.promisify(NodeFS.write);
+const fsync = NodeUtil.promisify(NodeFS.fsync);
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const noFollow = NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK;
 const directoryFlags = NodeFS.constants.O_RDONLY | NodeFS.constants.O_DIRECTORY | noFollow;
 const stagingPrefix = ".t3-pool-stage-";
+// Tells this process's writes in progress from what a crash left behind.
+const ownStagingPrefix = `${stagingPrefix}${NodeCrypto.randomBytes(6).toString("hex")}-`;
 
 function bindFilesystem() {
   // oxlint-disable-next-line t3code/no-global-process-runtime -- the libc ABI must use the actual host regardless of injected runtime metadata
@@ -26,6 +30,9 @@ function bindFilesystem() {
     ? libc.func("int renameatx_np(int, const char *, int, const char *, unsigned int)")
     : libc.func("int renameat2(int, const char *, int, const char *, unsigned int)");
   const open = libc.func("int openat(int, const char *, int, ...)");
+  // On Intel Macs the plain names are the old calls, whose records have another layout.
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- the loaded libc has the process's own architecture
+  const inode64 = mac && NodeOS.arch() === "x64" ? "$INODE64" : "";
   return {
     open: (dir: number, name: string, flags: number, mode: number) =>
       open(dir, name, flags | (mac ? 0x1000000 : 0x80000), "int", mode),
@@ -35,9 +42,12 @@ function bindFilesystem() {
     symlink: libc.func("int symlinkat(const char *, int, const char *)"),
     move: (dir: number, from: string, to: string, exchange: boolean) =>
       rename(dir, from, dir, to, exchange ? 2 : mac ? 4 : 1),
-    opendir: libc.func("void *fdopendir(int)"),
-    readdir: libc.func("void *readdir(void *)"),
+    opendir: libc.func(`fdopendir${inode64}`, "void *", ["int"]),
+    readdir: libc.func(`readdir${inode64}`, "void *", ["void *"]),
     closedir: libc.func("int closedir(void *)"),
+    flush: mac
+      ? { call: libc.func("int fsync_volume_np(int, int)"), args: [3] }
+      : { call: libc.func("int syncfs(int)"), args: [] },
     nameOffset: mac ? 21 : 19,
     isDirectory: mac ? 0x80 : 0x200,
   };
@@ -58,12 +68,19 @@ export function hasCode(error: unknown, ...codes: string[]) {
   return error instanceof Error && "code" in error && codes.some((code) => error.code === code);
 }
 
+const isAscii = /^[\x20-\x7e]*$/;
+
 export function nameKey(name: string) {
+  if (isAscii.test(name)) return name.toLowerCase();
   return name.normalize("NFD").toUpperCase().toLowerCase().normalize("NFD");
 }
 
+/** Also NTFS's other spellings of `.git`, which reach it in a project under `/mnt/c` in WSL. */
 export function isGitName(name: string) {
-  return nameKey(name).replace(/\p{Default_Ignorable_Code_Point}/gu, "") === ".git";
+  const key = nameKey(name);
+  return /^(?:\.git[. ]*(?::.*)?|git~\d+)$/s.test(
+    isAscii.test(key) ? key : key.replace(/\p{Default_Ignorable_Code_Point}/gu, ""),
+  );
 }
 
 export function isStagingName(name: string) {
@@ -93,10 +110,25 @@ export class UnsafePoolPath extends Schema.TaggedError<UnsafePoolPath>()("Unsafe
 
 export class ChangedPoolPath extends Schema.TaggedError<ChangedPoolPath>()("ChangedPoolPath", {}) {}
 export class BlockedPoolPath extends Schema.TaggedError<BlockedPoolPath>()("BlockedPoolPath", {}) {}
+export class CorruptPoolBlob extends Schema.TaggedError<CorruptPoolBlob>()("CorruptPoolBlob", {
+  hash: Schema.String,
+}) {}
 
 export const isUnsafePoolPath = Schema.is(UnsafePoolPath);
 export const isChangedPoolPath = Schema.is(ChangedPoolPath);
 export const isBlockedPoolPath = Schema.is(BlockedPoolPath);
+export const isCorruptPoolBlob = Schema.is(CorruptPoolBlob);
+
+/** Keeps a long loop from holding up the server. */
+export function pacer(signal?: AbortSignal) {
+  let started = performance.now();
+  return async () => {
+    signal?.throwIfAborted();
+    if (performance.now() - started < 8) return;
+    await NodeTimersPromises.setImmediate();
+    started = performance.now();
+  };
+}
 
 type Signature = ReturnType<typeof stat>;
 function stat(fd: number) {
@@ -124,8 +156,13 @@ type NodeEntry =
   | { readonly kind: "file"; readonly fd: number; readonly stat: Signature }
   | { readonly kind: "link"; readonly target: string }
   | { readonly kind: "directory" }
-  | { readonly kind: "special" };
+  | { readonly kind: "special"; readonly unreadable: boolean };
 type Leaf = Exclude<NodeEntry, { readonly kind: "directory" | "special" }> | null;
+
+const isUnreadable = (error: unknown) => hasCode(error, "EACCES", "EPERM");
+// Opening a socket fails: ENXIO on Linux, EOPNOTSUPP on macOS, which Node has no name for.
+const isSocket = (error: unknown) =>
+  hasCode(error, "ENXIO", "ENOTSUP", "EOPNOTSUPP", "Unknown system error -102");
 
 function closeEntry(entry: NodeEntry | null) {
   if (entry?.kind === "file") NodeFS.closeSync(entry.fd);
@@ -151,6 +188,9 @@ function openEntry(dir: number, name: string): NodeEntry | null {
     fd = check(native().open(dir, name, NodeFS.constants.O_RDONLY | noFollow, 0));
   } catch (error) {
     if (hasCode(error, "ENOENT")) return null;
+    if (isUnreadable(error) || isSocket(error)) {
+      return { kind: "special", unreadable: isUnreadable(error) };
+    }
     if (!hasCode(error, "ELOOP", "EMLINK")) throw error;
     const bytes = Buffer.allocUnsafe(16_385);
     try {
@@ -158,6 +198,9 @@ function openEntry(dir: number, name: string): NodeEntry | null {
       return { kind: "link", target: decoder.decode(bytes.subarray(0, length)) };
     } catch (error) {
       if (hasCode(error, "ENOENT", "EINVAL")) throw new ChangedPoolPath();
+      if (hasCode(error, "ERR_ENCODING_INVALID_ENCODED_DATA")) {
+        return { kind: "special", unreadable: false };
+      }
       throw error;
     }
   }
@@ -165,7 +208,7 @@ function openEntry(dir: number, name: string): NodeEntry | null {
     const info = stat(fd);
     if (info.isFile()) return { kind: "file", fd, stat: info };
     NodeFS.closeSync(fd);
-    return { kind: info.isDirectory() ? "directory" : "special" };
+    return info.isDirectory() ? { kind: "directory" } : { kind: "special", unreadable: false };
   } catch (error) {
     NodeFS.closeSync(fd);
     throw error;
@@ -195,7 +238,13 @@ function* namesAt(fd: number): Generator<string> {
           ? koffi.decode(entry, 21, "uint8_t", koffi.decode(entry, 18, "uint16_t"))
           : koffi.decode(entry, 19, "uint8_t", length - 19);
       const nul = bytes.indexOf(0);
-      const name = decoder.decode(nul === -1 ? bytes : bytes.subarray(0, nul));
+      let name: string;
+      try {
+        name = decoder.decode(nul === -1 ? bytes : bytes.subarray(0, nul));
+      } catch {
+        // Git's listing reports names that aren't UTF-8.
+        continue;
+      }
       if (name !== "." && name !== "..") yield name;
     }
   } finally {
@@ -235,12 +284,47 @@ function equalLeaf(left: Leaf, right: Leaf, afterMove = false) {
   return left === null && right === null;
 }
 
-function assertSpelling(names: Map<string, string>, name: string, path: string) {
-  const key = nameKey(name);
-  const existing = names.get(key);
-  if (existing !== undefined && existing !== name)
-    throw new UnsafePoolPath({ path, other: existing });
-  return key;
+class FolderNames {
+  readonly #exact = new Set<string>();
+  readonly #byKey = new Map<string, string>();
+
+  constructor(names: Iterable<string>) {
+    for (const name of names) this.add(name);
+  }
+
+  has(name: string) {
+    return this.#exact.has(name);
+  }
+
+  /** The name on disk that this one is, or would collide with where names ignore case. */
+  spelling(name: string) {
+    return this.#exact.has(name) ? name : this.#byKey.get(nameKey(name));
+  }
+
+  add(name: string) {
+    this.#exact.add(name);
+    const key = nameKey(name);
+    if (!this.#byKey.has(key)) this.#byKey.set(key, name);
+  }
+
+  delete(name: string) {
+    this.#exact.delete(name);
+    const key = nameKey(name);
+    if (this.#byKey.get(key) === name) this.#byKey.delete(key);
+  }
+
+  assert(name: string, path: string) {
+    const existing = this.spelling(name);
+    if (existing !== undefined && existing !== name) {
+      throw new UnsafePoolPath({ path, other: existing });
+    }
+  }
+}
+/** Folder listings by path, for the length of one operation. */
+export type NameCache = Map<string, FolderNames>;
+
+function isRegular(entry: NodeEntry | null): entry is Leaf {
+  return entry?.kind !== "directory" && entry?.kind !== "special";
 }
 
 export class PoolTree {
@@ -257,17 +341,26 @@ export class PoolTree {
     NodeFS.closeSync(this.#fd);
   }
 
-  #directory(path: string, create: boolean, names?: Map<string, Map<string, string>>) {
+  /** Everything written to this disk so far survives a power loss once this completes. */
+  flush() {
+    const { call, args } = native().flush;
+    return new Promise<void>((resolve, reject) => {
+      call.async(this.#fd, ...args, (error: unknown, result: number) => {
+        if (error || result !== 0) reject(error ?? new Error("Could not flush the copy to disk"));
+        else resolve();
+      });
+    });
+  }
+
+  #directory(path: string, create: boolean, names?: NameCache) {
     let fd = this.#fd;
     let prefix = "";
     try {
       for (const name of path ? poolPath(path).split("/") : []) {
-        const siblings = names && this.#names(names, prefix, fd);
-        const key = siblings && assertSpelling(siblings, name, path);
-        const next = childDirectory(fd, name, create);
+        if (names) this.#checkFolder(names, prefix, fd, name, create, path);
+        const next = childDirectory(fd, name, create && !names);
         if (fd !== this.#fd) NodeFS.closeSync(fd);
         fd = next;
-        if (key !== undefined) siblings?.set(key, name);
         prefix = prefix ? `${prefix}/${name}` : name;
       }
       return fd;
@@ -277,14 +370,39 @@ export class PoolTree {
     }
   }
 
-  #names(cache: Map<string, Map<string, string>>, path: string, fd: number) {
+  // A name that opens but isn't listed is another spelling of a folder we must not enter.
+  #checkFolder(
+    names: NameCache,
+    parent: string,
+    fd: number,
+    name: string,
+    create: boolean,
+    path: string,
+  ) {
+    let siblings = this.#names(names, parent, fd);
+    siblings.assert(name, path);
+    if (siblings.has(name)) return;
+    if (create) {
+      try {
+        check(native().mkdir(fd, name, 0o755));
+        siblings.add(name);
+        return;
+      } catch (error) {
+        if (!hasCode(error, "EEXIST")) throw error;
+      }
+    }
+    names.delete(parent);
+    siblings = this.#names(names, parent, fd);
+    siblings.assert(name, path);
+    if (siblings.has(name)) return;
+    if (create) throw new UnsafePoolPath({ path });
+    throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+  }
+
+  #names(cache: NameCache, path: string, fd: number) {
     const cached = cache.get(path);
     if (cached) return cached;
-    const names = new Map<string, string>();
-    for (const name of namesAt(fd)) {
-      const key = assertSpelling(names, name, path ? `${path}/${name}` : name);
-      names.set(key, name);
-    }
+    const names = new FolderNames(namesAt(fd));
     cache.set(path, names);
     return names;
   }
@@ -313,19 +431,83 @@ export class PoolTree {
     }
   }
 
-  spelling(path: PoolRelativePath, names: Map<string, Map<string, string>>) {
+  /** The path as the disk spells it, or undefined when nothing is there. */
+  spelling(path: PoolRelativePath, names: NameCache) {
     let parent = "";
     for (const name of path.split("/")) {
-      const fd = this.#directory(parent, false);
-      try {
-        const actual = this.#names(names, parent, fd).get(nameKey(name));
-        if (!actual) return undefined;
-        parent = parent ? `${parent}/${actual}` : actual;
-      } finally {
-        if (fd !== this.#fd) NodeFS.closeSync(fd);
+      let listed = names.get(parent);
+      if (!listed) {
+        let fd: number;
+        try {
+          fd = this.#directory(parent, false);
+        } catch (error) {
+          if (hasCode(error, "ENOENT", "ENOTDIR", "ELOOP") || isUnreadable(error)) return undefined;
+          throw error;
+        }
+        try {
+          listed = this.#names(names, parent, fd);
+        } finally {
+          if (fd !== this.#fd) NodeFS.closeSync(fd);
+        }
       }
+      const actual = listed.spelling(name);
+      if (actual === undefined) return undefined;
+      parent = parent ? `${parent}/${actual}` : actual;
     }
     return poolPath(parent);
+  }
+
+  /** Whether the path is spelled as the disk spells it. Names that are free also pass. */
+  exact(path: PoolRelativePath, names: NameCache) {
+    const spelling = this.spelling(path, names);
+    if (spelling === path) return true;
+    const current: NameCache = new Map();
+    const latest = this.spelling(path, current);
+    if (latest !== undefined) return latest === path;
+    const entry = this.#openAt(path);
+    closeEntry(entry);
+    return entry === null;
+  }
+
+  #openAt(path: PoolRelativePath) {
+    try {
+      return this.entry(path);
+    } catch (error) {
+      if (isBlockedPoolPath(error)) return null;
+      throw error;
+    }
+  }
+
+  /** Opens one folder for many reads. Null when it is gone or no longer a folder. */
+  folder(path: string) {
+    let fd: number;
+    try {
+      fd = path ? this.#directory(path, false) : childDirectory(this.#fd, ".", false);
+    } catch (error) {
+      if (isUnreadable(error)) return "unreadable" as const;
+      if (hasCode(error, "ENOENT", "ENOTDIR", "ELOOP")) return null;
+      throw error;
+    }
+    return { entry: (name: string) => openEntry(fd, name), close: () => NodeFS.closeSync(fd) };
+  }
+
+  /** Deletes what a write left behind when an earlier server stopped in the middle of it. */
+  removeStray(path: string) {
+    const parts = path.split("/");
+    const name = parts.pop()!;
+    if (!isStagingName(name) || name.startsWith(ownStagingPrefix)) return;
+    let fd: number;
+    try {
+      fd = this.#directory(parts.join("/"), false);
+    } catch (error) {
+      if (hasCode(error, "ENOENT", "ENOTDIR", "ELOOP") || isUnreadable(error)) return;
+      throw error;
+    }
+    try {
+      native().unlink(fd, name, 0);
+    } finally {
+      if (fd !== this.#fd) NodeFS.closeSync(fd);
+    }
   }
 
   entry(path: PoolRelativePath) {
@@ -337,6 +519,7 @@ export class PoolTree {
     } catch (error) {
       if (hasCode(error, "ENOENT")) return null;
       if (hasCode(error, "ENOTDIR", "ELOOP")) throw new BlockedPoolPath();
+      if (isUnreadable(error)) return { kind: "special", unreadable: true } as const;
       throw error;
     }
     try {
@@ -346,12 +529,20 @@ export class PoolTree {
     }
   }
 
+  /**
+   * Swaps a file only if it still is `expected`, and puts back whatever else it displaced.
+   *
+   * One gap remains: a program that opened the file earlier and writes to that handle after the
+   * swap writes to the replaced file, and its change is lost. Editors that save by rename or
+   * truncate the file first are caught.
+   */
   async replace(
     path: PoolRelativePath,
     expected: Leaf,
     file: PoolFile | null,
     blob: string | undefined,
-    names: Map<string, Map<string, string>>,
+    names: NameCache,
+    durable = false,
   ) {
     const parts = poolPath(path).split("/");
     const name = parts.pop()!;
@@ -360,15 +551,18 @@ export class PoolTree {
     try {
       fd = this.#directory(parent, file !== null, names);
     } catch (error) {
-      if (hasCode(error, "ENOENT") && file === null && expected === null) return;
+      if (hasCode(error, "ENOENT")) {
+        if (file === null && expected === null) return;
+        throw new ChangedPoolPath();
+      }
       if (hasCode(error, "ENOTDIR", "ELOOP")) throw new BlockedPoolPath();
       throw error;
     }
-    const stage = stagingPrefix + NodeCrypto.randomUUID();
+    const stage = ownStagingPrefix + NodeCrypto.randomUUID();
     let cleanup = false;
     try {
       const siblings = this.#names(names, parent, fd);
-      const key = assertSpelling(siblings, name, path);
+      siblings.assert(name, path);
       if (file?.type === "link") {
         if (file.target.includes("\0") || !file.target.isWellFormed())
           throw new UnsafePoolPath({ path });
@@ -385,12 +579,19 @@ export class PoolTree {
         );
         cleanup = true;
         try {
-          for await (const chunk of fileChunks(blob!)) await writeAll(output, chunk);
+          const digest = NodeCrypto.createHash("sha256");
+          for await (const chunk of fileChunks(blob!)) {
+            digest.update(chunk);
+            await writeAll(output, chunk);
+          }
+          // The store survives restarts, so a crash may have damaged what it holds.
+          if (digest.digest("hex") !== file.hash) throw new CorruptPoolBlob({ hash: file.hash });
           if (expected?.kind === "file") {
             const mode = Number(expected.stat.mode & 0o777n);
             const executable = file.executable ? mode & 0o111 || (mode & 0o444) >> 2 || 0o100 : 0;
             NodeFS.fchmodSync(output, (mode & ~0o111) | executable);
           }
+          if (durable) await fsync(output);
         } finally {
           NodeFS.closeSync(output);
         }
@@ -434,12 +635,15 @@ export class PoolTree {
         } catch (error) {
           if (!hasCode(error, "EEXIST")) throw error;
           names.delete(parent);
-          assertSpelling(this.#names(names, parent, fd), name, path);
+          this.#names(names, parent, fd).assert(name, path);
           throw new ChangedPoolPath();
         }
         cleanup = false;
       } else {
-        if (siblings.get(key) !== name) throw new ChangedPoolPath();
+        if (!siblings.has(name)) {
+          names.delete(parent);
+          throw new ChangedPoolPath();
+        }
         check(
           file === null
             ? native().move(fd, name, stage, false)
@@ -447,46 +651,59 @@ export class PoolTree {
         );
         cleanup = false;
         const displaced = openEntry(fd, stage);
-        try {
-          if (
-            displaced?.kind === "directory" ||
-            displaced?.kind === "special" ||
-            !equalLeaf(displaced, expected, true)
-          ) {
-            check(
-              file === null
-                ? native().move(fd, stage, name, false)
-                : native().move(fd, stage, name, true),
-            );
-            if (file !== null) {
-              const restoredStage = openEntry(fd, stage);
-              try {
-                cleanup =
-                  restoredStage?.kind !== "directory" &&
-                  restoredStage?.kind !== "special" &&
-                  intended?.kind !== "directory" &&
-                  intended?.kind !== "special" &&
-                  equalLeaf(restoredStage, intended, true);
-              } finally {
-                closeEntry(restoredStage);
-              }
-            }
-            throw new ChangedPoolPath();
-          }
-          cleanup = true;
-        } finally {
-          closeEntry(displaced);
+        closeEntry(displaced);
+        if (!isRegular(displaced) || !equalLeaf(displaced, expected, true)) {
+          this.#putBack(fd, stage, name, displaced, intended);
+          throw new ChangedPoolPath();
         }
+        cleanup = true;
       }
-      if (file === null) siblings.delete(key);
-      else siblings.set(key, name);
+      if (file === null) siblings.delete(name);
+      else siblings.add(name);
+    } catch (error) {
+      // Someone removed the folder or the file meanwhile.
+      if (hasCode(error, "ENOENT")) throw new ChangedPoolPath();
+      throw error;
     } finally {
       try {
-        if (cleanup) check(native().unlink(fd, stage, 0));
+        if (cleanup) native().unlink(fd, stage, 0);
       } finally {
         if (fd !== this.#fd) NodeFS.closeSync(fd);
       }
     }
+  }
+
+  /**
+   * Returns a save that landed between the comparison and the swap. If another save lands while
+   * it does, the newest one keeps the name.
+   */
+  #putBack(
+    fd: number,
+    stage: string,
+    name: string,
+    displaced: NodeEntry | null,
+    ours: NodeEntry | null,
+  ) {
+    if (ours === null) {
+      if (native().move(fd, stage, name, false) === 0) return;
+    } else {
+      let staged = displaced;
+      let expected: NodeEntry | null = ours;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (native().move(fd, stage, name, true) < 0) break;
+        const out = openEntry(fd, stage);
+        closeEntry(out);
+        if (isRegular(out) && isRegular(expected) && equalLeaf(out, expected, true)) {
+          native().unlink(fd, stage, 0);
+          return;
+        }
+        expected = staged;
+        staged = out;
+      }
+    }
+    // Neither version may be dropped, so the one that lost its name gets a visible one.
+    const kept = `${name.slice(0, 60)}.kept-${NodeCrypto.randomUUID().slice(0, 8)}`;
+    check(native().move(fd, stage, kept, false));
   }
 }
 
@@ -506,7 +723,7 @@ export async function* fileChunks(file: string, chunkSize = 256 * 1024) {
   yield* fdChunks(handle.fd, (await handle.stat()).size, chunkSize);
 }
 
-export async function writeAll(fd: number, bytes: Uint8Array) {
+async function writeAll(fd: number, bytes: Uint8Array) {
   let offset = 0;
   while (offset < bytes.length) {
     const { bytesWritten } = await write(fd, bytes, offset, bytes.length - offset, null);
@@ -517,13 +734,13 @@ export async function writeAll(fd: number, bytes: Uint8Array) {
 
 export function entryUnchanged(tree: PoolTree, path: PoolRelativePath, entry: Leaf) {
   const current = tree.entry(path);
-  try {
-    return (
-      current?.kind !== "directory" && current?.kind !== "special" && equalLeaf(entry, current)
-    );
-  } finally {
-    closeEntry(current);
-  }
+  closeEntry(current);
+  return isRegular(current) && equalLeaf(entry, current);
+}
+
+/** Whether an open file was written to since it was opened. */
+export function stillSame(entry: Extract<Leaf, { kind: "file" }>) {
+  return sameGeneration(entry.stat, stat(entry.fd));
 }
 
 export { closeEntry };

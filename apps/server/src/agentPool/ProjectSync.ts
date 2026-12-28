@@ -23,28 +23,40 @@ import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Semaphore from "effect/Semaphore";
 import {
+  MAX_POOL_BLOB_BYTES,
   PoolFile,
   type PoolContentHash,
+  type PoolCopyRules,
   type PoolFileChange,
   type PoolMergedFile,
 } from "@t3tools/contracts/agentPoolWire";
-import { attachmentRelativePath } from "../attachmentStore.ts";
+import {
+  attachmentFileExtension,
+  attachmentRelativePath,
+  createAttachmentId,
+} from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
-import { poolGit, type PoolGit } from "./PoolGit.ts";
+import { isPoolGitError, poolGit, type PoolGit, type PoolRepository } from "./PoolGit.ts";
+import { isIgnoreFile, LeftOut, learnQuiet, PathScope, projectFiles } from "./PoolProjectFiles.ts";
 import {
   isBlockedPoolPath,
   isChangedPoolPath,
+  isCorruptPoolBlob,
   closeEntry,
   hasCode,
+  type NameCache,
+  pacer,
   PoolTree,
   poolPath,
   isUnsafePoolPath,
 } from "./PoolFilesystem.ts";
 import {
   locateChanges,
+  isLeftOutPath,
+  isLoss,
+  type LeftOutReason,
   type Manifest,
-  isOversizePoolFile,
   PathSpellings,
   PoolBlobs,
   PoolSnapshot,
@@ -54,6 +66,7 @@ import {
 } from "./PoolSnapshot.ts";
 import {
   batches,
+  makeChangedPaths,
   makeOutbox,
   makeSender,
   syncLock,
@@ -75,11 +88,14 @@ export class ProjectSyncError extends Schema.TaggedError<ProjectSyncError>()("Pr
     "unsupported_name",
     "name_collision",
     "file_changed",
-    "file_too_large",
     "disk_full",
+    "mass_deletion",
     "file_system",
   ]),
   path: Schema.optional(PoolRelativePath),
+  /** For `mass_deletion`: the files the copy lost, of how many. */
+  lost: Schema.optional(Schema.Number),
+  total: Schema.optional(Schema.Number),
   collidesWith: Schema.optional(PoolRelativePath),
   cause: Schema.optional(Schema.Defect()),
 }) {
@@ -94,8 +110,8 @@ export class ProjectSyncError extends Schema.TaggedError<ProjectSyncError>()("Pr
         return `${file} conflicts with ${this.collidesWith ?? "another file"} on a case- or Unicode-insensitive filesystem.`;
       case "file_changed":
         return `${file} changed while it was being synced. Retry when it stops changing.`;
-      case "file_too_large":
-        return `${file} is too large to send to the other machine.`;
+      case "mass_deletion":
+        return `The agent's copy of the project lost ${this.lost ?? "many"} of ${this.total ?? "its"} files, so syncing stopped before removing them here. The copy starts over next time.`;
       case "disk_full":
         return "The machine this agent runs on has no room for a copy of the project.";
       case "file_system":
@@ -108,6 +124,12 @@ export interface ProjectSyncConflict {
   readonly path: PoolRelativePath;
   /** What the agent wrote, kept for the thread. Null when it deleted the file. */
   readonly agentVersion: ChatAttachment | null;
+}
+
+/** A path that isn't synced, and why. */
+export interface ProjectSyncLeftOut {
+  readonly path: string;
+  readonly reason: LeftOutReason;
 }
 
 type FileMessage = "manifest" | "blob_chunk" | "blobs_needed" | "files" | "files_merged";
@@ -124,6 +146,8 @@ export interface ProjectSide {
   /** Sends pending changes to files Git doesn't ignore, so the agent sees what a command did. */
   readonly flush: Effect.Effect<void, ProjectSyncError | PoolSessionEndedError>;
   readonly conflicts: Stream.Stream<ProjectSyncConflict>;
+  /** What the agent doesn't see, as of the last scan. */
+  readonly leftOut: Effect.Effect<ReadonlyArray<ProjectSyncLeftOut>>;
 }
 
 /** The agent's temporary copy. */
@@ -138,6 +162,8 @@ export interface CopySide {
   readonly beforeTurn: Effect.Effect<void, ProjectSyncError | PoolSessionEndedError>;
   /** Sends the agent's edits so far. Run before a command and before a turn is reported over. */
   readonly flush: Effect.Effect<void, ProjectSyncError | PoolSessionEndedError>;
+  /** What the agent wrote that the project can't receive. */
+  readonly leftOut: Effect.Effect<ReadonlyArray<ProjectSyncLeftOut>>;
 }
 
 /**
@@ -156,6 +182,8 @@ export class ProjectSync extends Context.Service<
       {
         readonly entries: ReadonlyArray<PoolIgnoredEntry>;
         readonly choice: Option.Option<PoolIgnoredFilesChoice>;
+        /** Their size and content can't be read, so they are never sent. */
+        readonly leftOut: ReadonlyArray<ProjectSyncLeftOut>;
       },
       ProjectSyncError
     >;
@@ -186,21 +214,31 @@ const leaseDuration = 7 * 24 * 60 * 60 * 1_000;
 const GiB = 1024 ** 3;
 // A change can include two 4096-character link targets plus a path, with JSON escaping.
 const fileBatchSize = 180;
+// Two blobs per change, and one large file with its base on top of a full batch.
+const maxUnusedBlobs = 2 * fileBatchSize;
+const maxUnusedBlobBytes = 4 * MAX_POOL_BLOB_BYTES;
+// Agents have no shell on the host, so they delete files one at a time.
+const freeLosses = 50;
+const lossShare = 0.1;
 const journalEntry = Schema.Struct({
   path: PoolRelativePath,
   file: Schema.NullOr(PoolFile),
   editBase: Schema.optionalKey(Schema.NullOr(PoolFile)),
   blocked: Schema.optionalKey(Schema.Boolean),
+  /** What was about to be written when the entry was saved. The disk may hold either. */
+  next: Schema.optionalKey(Schema.NullOr(PoolFile)),
 });
 type JournalEntry = typeof journalEntry.Type;
 const parseJournal = Schema.decodeUnknownSync(Schema.fromJsonString(journalEntry));
+const parsePaths = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(PoolRelativePath)));
 const parseChoice = Schema.decodeUnknownSync(Schema.fromJsonString(PoolIgnoredFilesChoice));
 const validPath = Schema.is(PoolRelativePath);
 
 const isSyncError = Schema.is(ProjectSyncError);
 
-function syncError(cause: unknown, path?: PoolRelativePath) {
+function syncError(cause: unknown, path?: PoolRelativePath): ProjectSyncError {
   if (isSyncError(cause)) return cause;
+  if (isPoolGitError(cause) && cause.cause !== undefined) return syncError(cause.cause, path);
   if (isUnsafePoolPath(cause)) {
     return new ProjectSyncError({
       reason: cause.other ? "name_collision" : "unsupported_name",
@@ -208,9 +246,6 @@ function syncError(cause: unknown, path?: PoolRelativePath) {
       ...(validPath(cause.other) ? { collidesWith: cause.other } : {}),
       cause,
     });
-  }
-  if (isOversizePoolFile(cause)) {
-    return new ProjectSyncError({ reason: "file_too_large", path: cause.path, cause });
   }
   return new ProjectSyncError({
     reason: hasCode(cause, "ENOSPC", "EDQUOT")
@@ -228,6 +263,22 @@ function io<A>(work: (signal: AbortSignal) => Promise<A>, path?: PoolRelativePat
   return Effect.tryPromise({ try: work, catch: (cause) => syncError(cause, path) }).pipe(
     Effect.uninterruptible,
   );
+}
+
+/** For long reads. A stop ends them early, but still waits until they let go of their files. */
+function longIo<A>(work: (signal: AbortSignal) => Promise<A>) {
+  return Effect.suspend(() => {
+    const stop = new AbortController();
+    const running = work(stop.signal);
+    return Effect.tryPromise({ try: () => running, catch: (cause) => syncError(cause) }).pipe(
+      Effect.onInterrupt(() =>
+        Effect.promise(async () => {
+          stop.abort();
+          await running.catch(() => undefined);
+        }),
+      ),
+    );
+  });
 }
 
 function key(value: string) {
@@ -259,17 +310,12 @@ async function optionalText(path: string) {
   }
 }
 
-function selectedPaths(choice: PoolIgnoredFilesChoice | undefined) {
+function answers(choice: PoolIgnoredFilesChoice | undefined) {
   const entries = new Map(choice?.entries.map(({ path, send }) => [path, send]));
   return (path: PoolRelativePath) => {
-    let selected = false;
-    withParents(path, (path) => {
-      const answer = entries.get(path);
-      if (answer === undefined) return false;
-      selected = answer;
-      return true;
-    });
-    return selected;
+    let answer: boolean | undefined;
+    withParents(path, (path) => (answer = entries.get(path)) !== undefined);
+    return answer;
   };
 }
 
@@ -280,68 +326,9 @@ const openTree = Effect.fnUntraced(function* (root: string) {
   );
 });
 
-const listedPaths = Effect.fnUntraced(function* (
-  git: PoolGit,
-  tree: PoolTree,
-  mode: "visible" | "ignored",
-  include: (path: PoolRelativePath) => boolean,
-  gitDir?: string,
-  pathspecs?: ReadonlyArray<PoolRelativePath>,
-) {
-  const listed = yield* git
-    .paths(tree.root, mode, gitDir, pathspecs)
-    .pipe(Effect.mapError(syncError));
-  return yield* io(async () => {
-    const paths = new Set<PoolRelativePath>();
-    for (const entry of listed) {
-      if (!include(entry.path)) continue;
-      if (entry.directory) {
-        for await (const path of walk(tree, entry.path)) if (include(path)) paths.add(path);
-      } else paths.add(entry.path);
-    }
-    return paths;
-  });
-});
-
-const scanFiles = Effect.fnUntraced(function* (input: {
-  git: PoolGit;
-  snapshot: PoolSnapshot;
-  previous: Manifest;
-  includeIgnored: boolean;
-  selected: (path: PoolRelativePath) => boolean;
-  gitDir?: string;
-  ignoredPaths?: ReadonlyArray<PoolRelativePath>;
-}) {
-  const { git, snapshot, previous, includeIgnored, selected, gitDir, ignoredPaths } = input;
-  const root = snapshot.tree.root;
-  const paths = yield* listedPaths(git, snapshot.tree, "visible", () => true, gitDir);
-  if (includeIgnored) {
-    for (const pathspecs of ignoredPaths ? batches(ignoredPaths, 100) : [undefined]) {
-      const ignored = yield* listedPaths(
-        git,
-        snapshot.tree,
-        "ignored",
-        selected,
-        gitDir,
-        pathspecs,
-      );
-      for (const path of ignored) paths.add(path);
-    }
-  }
-  const current = yield* io((signal) => snapshot.scan(paths, signal));
-  // Git's index lists tracked paths even after their file's removal.
-  const addedToIgnore = includeIgnored
-    ? []
-    : [...previous.keys()].filter((path) => !paths.has(path));
-  const eligible = yield* io(async () =>
-    addedToIgnore.filter((path) => !snapshot.tree.parentBlocked(path)),
-  );
-  const preserve = yield* git.ignored(root, eligible, gitDir).pipe(Effect.mapError(syncError));
-  return { current, preserve };
-});
-
 const saveConflict = Effect.fn("ProjectSync.saveConflict")(function* (
   attachmentsDir: string,
+  threadId: ThreadId,
   snapshot: PoolSnapshot,
   path: PoolRelativePath,
   file: PoolFile | null,
@@ -355,10 +342,13 @@ const saveConflict = Effect.fn("ProjectSync.saveConflict")(function* (
           ? "The agent's version is an empty file.\n"
           : undefined;
     const name = (NodePath.basename(path).trim() || "conflict").slice(0, 230);
+    const fileName = descriptor ? `${name}.txt` : name;
+    const id = createAttachmentId(threadId, attachmentFileExtension(fileName));
+    if (id === null) throw new Error("The thread can't own an attachment");
     const attachment = {
       type: "file" as const,
-      id: NodeCrypto.randomUUID(),
-      name: descriptor ? `${name}.txt` : name,
+      id,
+      name: fileName,
       mimeType: descriptor ? "text/plain" : "application/octet-stream",
       sizeBytes: descriptor ? Buffer.byteLength(descriptor) : file.type === "file" ? file.size : 0,
     };
@@ -374,67 +364,132 @@ const saveConflict = Effect.fn("ProjectSync.saveConflict")(function* (
   }, path);
 });
 
-function recoverChangingFile<A>(
-  effect: Effect.Effect<A, ProjectSyncError | PoolSessionEndedError>,
+/** Reads only what changed, or everything when Git can't tell what a changed path means. */
+function scanChanged<A, E>(
+  scan: (scope?: PathScope) => Effect.Effect<A, E>,
+  scope: PathScope | undefined,
 ) {
-  return effect.pipe(
-    Effect.catchIf(
-      (error) => isSyncError(error) && error.reason === "file_changed",
-      () => Effect.void,
-    ),
-  );
+  return scope ? scan(scope).pipe(Effect.catch(() => scan())) : scan();
 }
 
 const projectSession = Effect.fn("ProjectSync.projectSession")(function* (input: {
   session: PoolProjectSession;
   snapshot: PoolSnapshot;
   git: PoolGit;
+  rulesDir: string;
   loadChoice: Effect.Effect<PoolIgnoredFilesChoice | undefined, ProjectSyncError>;
+  withheld: Set<PoolRelativePath>;
+  saveWithheld: Effect.Effect<void, ProjectSyncError>;
+  rebuild: string | null;
+  /** Makes the next session start the copy over. */
+  requestRebuild: Effect.Effect<void, ProjectSyncError>;
   attachmentsDir: string;
 }) {
   const { session, snapshot, git } = input;
-  const root = snapshot.tree.root;
+  const { tree } = snapshot;
   const outbox = yield* makeOutbox(session.ended);
   const lock = yield* syncLock;
   const conflicts = yield* Queue.unbounded<ProjectSyncConflict>();
   const sender = makeSender<ProjectFilesToHost>(snapshot, session.send, io);
   const offered = new Set<PoolContentHash>();
   const advertised: Manifest = new Map();
-  let selected = selectedPaths(undefined);
-  let ignoredPaths: ReadonlyArray<PoolRelativePath> = [];
+  /** Ignored files that were sent. They sync between turns. */
+  const late = new Set<PoolRelativePath>();
+  const leftOut = new LeftOut();
+  const changes = yield* makeChangedPaths;
+  let answer = answers(undefined);
+  let chosen: ReadonlyArray<PoolRelativePath> = [];
+  const files = projectFiles({
+    git,
+    tree,
+    leftOut,
+    rulesDir: input.rulesDir,
+    answer: (path) => answer(path),
+    withheld: input.withheld,
+  });
+  let losses = 0;
+  let filesAtTurnStart = 0;
 
-  const scan = Effect.fnUntraced(function* (includeIgnored: boolean, first: boolean) {
+  const read = Effect.fnUntraced(function* (includeIgnored: boolean, scope?: PathScope) {
     if (includeIgnored) {
       const choice = yield* input.loadChoice;
-      selected = selectedPaths(choice);
-      ignoredPaths = choice?.entries.filter(({ send }) => send).map(({ path }) => path) ?? [];
+      answer = answers(choice);
+      chosen = choice?.entries.filter(({ send }) => send).map(({ path }) => path) ?? [];
     }
-    const { current, preserve } = yield* scanFiles({
-      git,
-      snapshot,
-      previous: advertised,
-      includeIgnored,
-      selected,
-      ignoredPaths,
-    });
-    if (first) {
-      for (const batch of batches(current, fileBatchSize)) {
-        const files = batch.map(([path, file]) => {
-          advertised.set(path, file);
-          if (file.type === "file") offered.add(file.hash);
-          return { path, file };
-        });
-        yield* outbox.offer(session.send({ type: "manifest", files, complete: false }));
-      }
-      yield* outbox.offer(session.send({ type: "manifest", files: [], complete: true }));
-      return;
+    leftOut.forget(
+      (path) =>
+        includeIgnored ||
+        ((!scope || scope.has(path)) && answer(path as PoolRelativePath) !== true),
+    );
+    const visible = yield* files.visible(scope).pipe(Effect.mapError((cause) => syncError(cause)));
+    const ignored = includeIgnored
+      ? yield* files.ignored(chosen).pipe(Effect.mapError((cause) => syncError(cause)))
+      : undefined;
+    const known = scope
+      ? [...advertised.keys()].filter((path) => scope.has(path))
+      : [...advertised.keys()];
+    const paths = new Set([...visible, ...(ignored ?? [])]);
+    for (const path of known) if (includeIgnored || !late.has(path)) paths.add(path);
+    const { current, kept, asked } = yield* longIo((signal) =>
+      snapshot.scan(paths, signal, leftOut.add),
+    );
+    const listed = (listing: ReadonlySet<PoolRelativePath>, path: PoolRelativePath) =>
+      listing.has(path) || listing.has(asked.get(path) ?? path);
+    if (ignored) late.clear();
+    for (const path of current.keys()) {
+      if (listed(visible, path)) continue;
+      if (!ignored) kept.add(path);
+      else if (listed(ignored, path)) late.add(path);
+      // Ignored since it was sent, and not chosen: the copy gives it up.
+      else current.delete(path);
     }
-    const changes = locateChanges(advertised, current, (path) => preserve.has(path));
-    for (const batch of batches(changes, fileBatchSize)) {
+    if (!scope) {
+      yield* io(async () => {
+        const spellings = new PathSpellings();
+        for (const path of current.keys()) spellings.add(path);
+      });
+      if (includeIgnored) snapshot.retain(current, kept);
+      changes.quiet.clear();
+    }
+    return { visible, current, kept, known };
+  });
+
+  const start = Effect.gen(function* () {
+    const { visible, current } = yield* read(true);
+    const excludes = yield* files
+      .freeze(visible)
+      .pipe(Effect.mapError((cause) => syncError(cause)));
+    for (const batch of batches(current, fileBatchSize)) {
+      const files = batch.map(([path, file]) => {
+        advertised.set(path, file);
+        if (file.type === "file") offered.add(file.hash);
+        return { path, file, ...(late.has(path) ? { ignored: true } : {}) };
+      });
+      yield* outbox.offer(session.send({ type: "manifest", files, complete: false }));
+    }
+    filesAtTurnStart = advertised.size;
+    const rules: PoolCopyRules = {
+      excludes: excludes.length > 1024 * 1024 ? "" : excludes,
+      ignored: chosen,
+      rebuild: input.rebuild,
+    };
+    yield* outbox.offer(session.send({ type: "manifest", files: [], complete: true, rules }));
+  });
+
+  const scan = Effect.fnUntraced(function* (includeIgnored: boolean, scope?: PathScope) {
+    const { visible, current, kept, known } = yield* read(includeIgnored, scope);
+    const changed = locateChanges(
+      advertised,
+      current,
+      (path) => kept.has(path) || (!includeIgnored && late.has(path)),
+      known,
+    );
+    for (const batch of batches(changed, fileBatchSize)) {
       const edits = batch.map((path) => {
         const base = advertised.get(path) ?? null;
         const file = current.get(path) ?? null;
         setFile(advertised, path, file);
+        if (file === null) late.delete(path);
         return { path, base, file };
       });
       yield* outbox.offer(
@@ -444,47 +499,84 @@ const projectSession = Effect.fn("ProjectSync.projectSession")(function* (input:
         ),
       );
     }
+    return visible;
   });
-  yield* lock.withPermit(scan(true, true));
+  yield* lock.withPermit(start);
 
-  const mergeFile = Effect.fnUntraced(function* (
-    change: PoolFileChange,
-    allowed: boolean,
-    names: Map<string, Map<string, string>>,
-  ) {
+  const mergeFile = Effect.fnUntraced(function* (change: PoolFileChange, names: NameCache) {
     const { path, base, file: agent } = change;
+    const refused: PoolMergedFile = { path, file: null, conflict: true };
     for (let attempt = 0; attempt < 4; attempt++) {
-      const local = yield* io(() => snapshot.inspect(path, true), path);
-      const { file: project, entry } = local;
+      // Another spelling of a name can open a file the agent may not have.
+      if (!(yield* io(async () => tree.exact(path, names), path))) return refused;
+      const inspected = yield* io(() => snapshot.inspect(path, { hold: true }), path).pipe(
+        Effect.result,
+      );
+      if (inspected._tag === "Failure") {
+        if (isLeftOutPath(inspected.failure.cause)) return refused;
+        if (inspected.failure.reason === "file_changed") break;
+        return yield* inspected.failure;
+      }
+      const { file: project, entry } = inspected.success;
       const result = yield* Effect.gen(function* () {
-        if (!allowed) return { path, file: null, conflict: true };
         if (sameFile(project, agent)) return { path, file: project, conflict: false };
         const basedOnProject = sameFile(project, base);
         const merged = basedOnProject
           ? agent
           : yield* git
-              .merge(root, snapshot.blobs, base, project, agent)
-              .pipe(Effect.mapError(syncError));
+              .merge(snapshot.blobs, base, project, agent)
+              .pipe(Effect.mapError((cause) => syncError(cause)));
         if (!basedOnProject && merged === null) return { path, file: project, conflict: true };
-        const applied = yield* io(() => snapshot.apply(path, entry, merged, names), path).pipe(
-          Effect.result,
-        );
+        const applied = yield* io(
+          () => snapshot.apply(path, entry, merged, names, true),
+          path,
+        ).pipe(Effect.result);
         if (applied._tag === "Success") return { path, file: merged, conflict: false };
-        if (isBlockedPoolPath(applied.failure.cause))
+        const { cause, reason } = applied.failure;
+        if (isUnsafePoolPath(cause)) return refused;
+        if (isBlockedPoolPath(cause) || hasCode(cause, "EACCES", "EPERM", "ENAMETOOLONG"))
           return { path, file: project, conflict: true };
-        if (applied.failure.reason === "file_changed") return undefined;
+        if (reason === "file_changed") return undefined;
         return yield* applied.failure;
       }).pipe(Effect.ensuring(Effect.sync(() => closeEntry(entry))));
       if (result) return result;
     }
-    const local = yield* io(() => snapshot.inspect(path), path);
-    return { path, file: local.file, conflict: true };
+    // The user keeps changing it. The copy goes back to what it was last sent.
+    return { path, file: advertised.get(path) ?? null, conflict: true };
   });
 
+  const refuseLosses = Effect.fnUntraced(function* (
+    message: Extract<ProjectFilesToProject, { readonly type: "files" }>,
+  ) {
+    const found = message.changes.filter(({ path, file }) =>
+      isLoss(advertised.get(path), file),
+    ).length;
+    const lost = losses + Math.max(found, message.losses ?? 0);
+    if (lost > freeLosses && lost > filesAtTurnStart * lossShare) {
+      yield* input.requestRebuild;
+      return yield* new ProjectSyncError({
+        reason: "mass_deletion",
+        lost,
+        total: filesAtTurnStart,
+      });
+    }
+    losses += found;
+  });
+
+  const unused = new Set<PoolContentHash>();
+  let unusedBytes = 0;
   const receive = Effect.fn("ProjectSync.projectReceive")(
     function* (message: ProjectFilesToProject) {
+      yield* outbox.open;
       switch (message.type) {
         case "blob_chunk":
+          if (message.offset === 0) {
+            unused.add(message.hash);
+            unusedBytes += message.size;
+          }
+          if (unused.size > maxUnusedBlobs || unusedBytes > maxUnusedBlobBytes) {
+            return yield* new ProjectSyncError({ reason: "file_system" });
+          }
           yield* io(() => snapshot.blobs.receive(message));
           return;
         case "blobs_needed":
@@ -498,33 +590,33 @@ const projectSession = Effect.fn("ProjectSync.projectSession")(function* (input:
           );
           return;
         case "files": {
-          const files: PoolMergedFile[] = [];
-          const names = new Map<string, Map<string, string>>();
+          unused.clear();
+          unusedBytes = 0;
           for (const change of message.changes) yield* io(async () => poolPath(change.path));
-          const paths = yield* io(async () =>
-            message.changes
-              .map(({ path }) => path)
-              .filter((path) => !snapshot.tree.parentBlocked(path)),
+          yield* refuseLosses(message);
+          const merged: PoolMergedFile[] = [];
+          const names: NameCache = new Map();
+          const reachable = yield* io(async () =>
+            message.changes.map(({ path }) => path).filter((path) => !tree.parentBlocked(path)),
           );
-          const checked = new Set(paths);
-          const ignored = yield* git.ignored(root, paths).pipe(Effect.mapError(syncError));
+          const accepted = yield* files
+            .accepted(reachable)
+            .pipe(Effect.mapError((cause) => syncError(cause)));
+          if (message.changes.some(({ path }) => accepted.has(path) && isIgnoreFile(path))) {
+            const entries = yield* files
+              .ignoredEntries()
+              .pipe(Effect.mapError((cause) => syncError(cause)));
+            for (const { path } of entries) input.withheld.add(path);
+            yield* input.saveWithheld;
+          }
           for (const change of message.changes) {
-            const blocked = yield* io(
-              async () => snapshot.tree.parentBlocked(change.path),
-              change.path,
-            );
-            const excluded =
-              blocked ||
-              (checked.has(change.path)
-                ? ignored.has(change.path)
-                : (yield* git.ignored(root, [change.path]).pipe(Effect.mapError(syncError))).has(
-                    change.path,
-                  ));
-            const allowed = !blocked && (!excluded || selected(change.path));
-            const result = yield* mergeFile(change, allowed, names);
+            const result = accepted.has(change.path)
+              ? yield* mergeFile(change, names)
+              : { path: change.path, file: null, conflict: true };
             if (result.conflict) {
               const conflict = yield* saveConflict(
                 input.attachmentsDir,
+                session.threadId,
                 snapshot,
                 change.path,
                 change.file,
@@ -532,9 +624,9 @@ const projectSession = Effect.fn("ProjectSync.projectSession")(function* (input:
               yield* Queue.offer(conflicts, conflict);
             }
             setFile(advertised, change.path, result.file);
-            files.push(result);
+            merged.push(result);
           }
-          for (const batch of batches(files, fileBatchSize)) {
+          for (const batch of batches(merged, fileBatchSize)) {
             yield* outbox.offer(
               sender.withFiles(
                 { type: "files_merged", files: batch },
@@ -549,28 +641,90 @@ const projectSession = Effect.fn("ProjectSync.projectSession")(function* (input:
     Effect.tapError(outbox.fail),
   );
 
-  const flush = (includeIgnored: boolean) =>
-    lock.withPermit(scan(includeIgnored, false)).pipe(Effect.andThen(outbox.drain()));
-  yield* watchAttached(root, recoverChangingFile(flush(false)), outbox.fail);
+  const flush = Effect.fnUntraced(function* (includeIgnored: boolean) {
+    yield* lock.withPermit(
+      Effect.suspend(() => {
+        changes.take();
+        return scan(includeIgnored);
+      }),
+    );
+    yield* outbox.drain();
+  });
+  yield* watchAttached(
+    tree.root,
+    changes,
+    Effect.fnUntraced(function* (paths, everything) {
+      const look = Effect.gen(function* () {
+        const visible = yield* scanChanged(
+          (scope) => scan(false, scope),
+          everything ? undefined : files.scope(paths),
+        );
+        const live = new Set(visible);
+        for (const path of advertised.keys()) if (!late.has(path)) live.add(path);
+        yield* learnQuiet(
+          git,
+          files.repositories(),
+          tree,
+          changes,
+          new PathScope(paths),
+          live,
+        ).pipe(Effect.mapError((cause) => syncError(cause)));
+      });
+      if (everything || paths.length > 0) yield* lock.withPermit(look);
+      yield* outbox.drain();
+      return snapshot.changing();
+    }),
+    outbox.fail,
+  );
   return {
     receive,
-    beforeTurn: flush(true),
+    beforeTurn: Effect.gen(function* () {
+      losses = 0;
+      yield* flush(true);
+      filesAtTurnStart = advertised.size;
+    }),
     flush: flush(false),
     conflicts: Stream.fromQueue(conflicts),
+    leftOut: Effect.sync(() => leftOut.list()),
   } satisfies ProjectSide;
 });
+
+/** What a copy knew before, or undefined when that can't be trusted. */
+async function loadJournal(path: string) {
+  const raw = await optionalText(path);
+  if (raw === undefined) return undefined;
+  const entries = new Map<PoolRelativePath, JournalEntry>();
+  const complete = raw.lastIndexOf("\n") + 1;
+  try {
+    for (const line of raw.slice(0, complete).split("\n")) {
+      if (!line) continue;
+      const entry = parseJournal(line);
+      entries.set(entry.path, entry);
+    }
+  } catch {
+    return undefined;
+  }
+  if (complete < raw.length)
+    await NodeFSP.truncate(path, Buffer.byteLength(raw.slice(0, complete)));
+  return [...entries.values()];
+}
 
 const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
   session: PoolHostSession;
   snapshot: PoolSnapshot;
   git: PoolGit;
-  gitDir: string;
+  repository: PoolRepository & { readonly gitDir: string };
+  directory: string;
   journal: string;
+  known: ReadonlyArray<JournalEntry>;
+  discard: (path: string) => Promise<void>;
 }) {
-  const { session, snapshot, git, gitDir, journal } = input;
-  const root = snapshot.tree.root;
+  const { session, snapshot, git, repository, journal } = input;
+  const { tree } = snapshot;
   const outbox = yield* makeOutbox(session.ended);
   const lock = yield* syncLock;
+  const changes = yield* makeChangedPaths;
+  const leftOut = new LeftOut();
   const ready = yield* Deferred.make<void>();
   const baseline: Manifest = new Map();
   const editBases = new Map<PoolRelativePath, PoolFile | null>();
@@ -580,10 +734,21 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
   const manifest: Manifest = new Map();
   const spellings = new PathSpellings();
   const needed = new Map<PoolContentHash, number>();
+  const refetched = new Set<PoolContentHash>();
   const projectBlobs = new Set<PoolContentHash>();
+  /** Files the project's Git tracks or doesn't ignore, whatever the rules here say. */
+  const live = new Set<PoolRelativePath>();
+  const chosen = new Set<PoolRelativePath>();
+  /** Ignored files the agent made where the user chose to send nothing. */
+  const unsent = new Set<PoolRelativePath>();
+  let rebuild: string | null = null;
   let manifestComplete = false;
   let initialized = false;
   const sender = makeSender<ProjectFilesToProject>(snapshot, session.send, io);
+
+  /** Ignored files the user chose to send. They sync between turns. */
+  const isLate = (path: PoolRelativePath) =>
+    !live.has(path) && withParents(path, (path) => chosen.has(path));
 
   const update = (entry: JournalEntry) => {
     setFile(baseline, entry.path, entry.file);
@@ -592,41 +757,55 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
     if (entry.blocked) blocked.add(entry.path);
     else blocked.delete(entry.path);
   };
-  yield* io(async () => {
-    const raw = await optionalText(journal);
-    if (raw === undefined) return;
-    const complete = raw.lastIndexOf("\n") + 1;
-    for (const line of raw.slice(0, complete).split("\n")) if (line) update(parseJournal(line));
-    if (complete < raw.length)
-      await NodeFSP.truncate(journal, Buffer.byteLength(raw.slice(0, complete)));
-  });
+  for (const entry of input.known) {
+    update(entry);
+    const { path, next } = entry;
+    if (next === undefined) continue;
+    const local = yield* io(() => snapshot.inspect(path), path).pipe(Effect.option);
+    if (local._tag === "Some" && sameFile(local.value.file, next)) update({ path, file: next });
+  }
 
-  const save = (entries: ReadonlyArray<JournalEntry>, compact = false) =>
+  const journaled = (path: PoolRelativePath): JournalEntry => {
+    const editBase = editBases.get(path);
+    return {
+      path,
+      file: baseline.get(path) ?? null,
+      ...(editBase === undefined ? {} : { editBase }),
+      ...(blocked.has(path) ? { blocked: true } : {}),
+    };
+  };
+  const append = (entries: ReadonlyArray<JournalEntry>) =>
+    io(() =>
+      NodeFSP.appendFile(journal, entries.map((entry) => `${JSON.stringify(entry)}\n`).join(""), {
+        mode: 0o600,
+      }),
+    );
+  // The journal must not claim files that a power loss would take back.
+  const save = Effect.fnUntraced(function* (entries: ReadonlyArray<JournalEntry>) {
+    if (entries.length === 0) return;
+    yield* io(() => tree.flush());
+    yield* append(entries);
+  });
+  const saveAll = (next: ReadonlyMap<PoolRelativePath, PoolFile | null>) =>
     io(async () => {
-      if (compact) {
-        const paths = new Set([...baseline.keys(), ...editBases.keys()]);
-        const lines = Array.from(paths, (path) =>
+      const paths = new Set([...baseline.keys(), ...editBases.keys(), ...next.keys()]);
+      const lines: string[] = [];
+      for (const path of paths) {
+        const intended = next.get(path);
+        lines.push(
           JSON.stringify({
-            path,
-            file: baseline.get(path) ?? null,
-            editBase: editBases.get(path),
-            ...(blocked.has(path) ? { blocked: true } : {}),
+            ...journaled(path),
+            ...(intended === undefined ? {} : { next: intended }),
           }),
         );
-        await atomicText(journal, lines.map((line) => `${line}\n`).join(""));
-      } else if (entries.length) {
-        await NodeFSP.appendFile(
-          journal,
-          entries.map((entry) => `${JSON.stringify(entry)}\n`).join(""),
-          { mode: 0o600 },
-        );
       }
+      await atomicText(journal, lines.map((line) => `${line}\n`).join(""));
     });
 
   const reconcile = Effect.fnUntraced(function* (
     path: PoolRelativePath,
     file: PoolFile | null,
-    names: Map<string, Map<string, string>>,
+    names: NameCache,
     ack: boolean,
   ) {
     const previous = baseline.get(path) ?? null;
@@ -638,19 +817,32 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
           ? null
           : previous
         : edited;
-    let entry: JournalEntry = { path, file };
+    // Whatever can't be replaced now is taken for the agent's edit, which the project judges.
+    let entry: JournalEntry = { path, file, editBase: expected ?? null };
     for (let attempt = 0; attempt < 4; attempt++) {
-      const local = yield* io(() => snapshot.inspect(path, true), path);
+      const inspected = yield* io(() => snapshot.inspect(path, { hold: true }), path).pipe(
+        Effect.result,
+      );
+      if (inspected._tag === "Failure") {
+        if (inspected.failure.reason === "file_changed") break;
+        if (!isLeftOutPath(inspected.failure.cause)) return yield* inspected.failure;
+        entry = { path, file, blocked: true };
+        break;
+      }
+      const local = inspected.success;
       const reconciled = yield* Effect.gen(function* () {
-        if (sameFile(local.file, file)) return true;
-        if ((!ack && pending.has(path)) || !sameFile(local.file, expected)) {
-          entry = { path, file, editBase: expected ?? null };
+        if (sameFile(local.file, file)) {
+          entry = { path, file };
           return true;
         }
+        if ((!ack && pending.has(path)) || !sameFile(local.file, expected)) return true;
         const result = yield* io(() => snapshot.apply(path, local.entry, file, names), path).pipe(
           Effect.result,
         );
-        if (result._tag === "Success") return true;
+        if (result._tag === "Success") {
+          entry = { path, file };
+          return true;
+        }
         if (result.failure.reason === "file_changed") return false;
         if (isBlockedPoolPath(result.failure.cause)) {
           // Send the blocking local files first, then retry applying the project's path.
@@ -659,16 +851,16 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
         }
         return yield* result.failure;
       }).pipe(Effect.ensuring(Effect.sync(() => closeEntry(local.entry))));
-      if (reconciled) {
-        update(entry);
-        if (ack) pending.delete(path);
-        return entry;
-      }
+      if (reconciled) break;
     }
-    return yield* new ProjectSyncError({ reason: "file_changed", path });
+    update(entry);
+    if (ack) pending.delete(path);
+    // An edit made while the project was answering has no event of its own left.
+    if (entry.editBase !== undefined) changes.add(path);
+    return entry;
   });
 
-  const retryBlocked = Effect.fnUntraced(function* (names: Map<string, Map<string, string>>) {
+  const retryBlocked = Effect.fnUntraced(function* (names: NameCache) {
     const entries: JournalEntry[] = [];
     for (const path of blocked) {
       const entry = yield* reconcile(path, baseline.get(path) ?? null, names, false);
@@ -677,64 +869,190 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
     return entries;
   });
 
-  const scan = Effect.fnUntraced(function* (includeIgnored: boolean) {
+  const scan = Effect.fnUntraced(function* (includeIgnored: boolean, scope?: PathScope) {
     yield* save(yield* retryBlocked(new Map()));
-    const { current, preserve } = yield* scanFiles({
-      git,
-      snapshot,
-      previous: baseline,
-      gitDir,
-      includeIgnored,
-      selected: (path) => baseline.has(path) || editBases.has(path),
+    leftOut.forget(
+      (path) =>
+        includeIgnored ||
+        ((!scope || scope.has(path)) &&
+          !isLate(path as PoolRelativePath) &&
+          !unsent.has(path as PoolRelativePath)),
+    );
+    const list = Effect.fnUntraced(function* (
+      mode: "untracked" | "ignored",
+      specs?: ReadonlyArray<string>,
+    ) {
+      const listing = yield* git
+        .paths(repository, mode, specs)
+        .pipe(Effect.mapError((cause) => syncError(cause)));
+      for (const path of listing.unsupported) leftOut.add(path, "unsupported_name");
+      return yield* longIo(async (signal) => {
+        const paths: PoolRelativePath[] = [];
+        for (const { path, directory } of listing.paths) {
+          if (!directory) paths.push(path);
+          else
+            for await (const child of walk(tree, path, { signal, leaveOut: leftOut.add }))
+              paths.push(child);
+        }
+        return paths;
+      });
     });
+    const known = [...new Set([...baseline.keys(), ...editBases.keys()])].filter(
+      (path) => !scope || scope.has(path),
+    );
+    const paths = new Set(yield* list("untracked", scope?.paths));
+    if (includeIgnored) {
+      unsent.clear();
+      for (const path of yield* list("ignored")) {
+        if (isLate(path)) paths.add(path);
+        else if (!baseline.has(path)) {
+          unsent.add(path);
+          leftOut.add(path, "withheld");
+        }
+      }
+    }
+    for (const path of known) paths.add(path);
+    if (!includeIgnored) for (const path of paths) if (isLate(path)) paths.delete(path);
+    const { current, kept } = yield* longIo((signal) => snapshot.scan(paths, signal, leftOut.add));
+    if (includeIgnored && !scope) snapshot.retain(current, kept);
+    const skip = (path: PoolRelativePath) =>
+      kept.has(path) || blocked.has(path) || (!includeIgnored && isLate(path));
+
     const needsAcknowledgement = Array.from(pending).some(
-      ([path, file]) => !preserve.has(path) && !sameFile(current.get(path), file),
+      ([path, file]) => !skip(path) && !sameFile(current.get(path), file),
     );
-    const changes = locateChanges(
-      baseline,
-      current,
-      (path) => preserve.has(path) || blocked.has(path),
-    );
-    for (const batch of batches(
-      changes.filter((path) => !pending.has(path)),
-      fileBatchSize,
-    )) {
-      const edits: PoolFileChange[] = [];
+    const edits: PoolFileChange[] = [];
+    for (const path of locateChanges(baseline, current, skip, known)) {
+      if (pending.has(path)) continue;
+      const edited = editBases.get(path);
+      const base = edited === undefined ? (baseline.get(path) ?? null) : edited;
+      const file = current.get(path) ?? null;
+      if (sameFile(base, file) && sameFile(baseline.get(path), file)) continue;
+      edits.push({ path, base, file });
+    }
+    let losses = edits.filter(({ base, file }) => isLoss(base, file)).length;
+    const send = Effect.fnUntraced(function* (changes: ReadonlyArray<PoolFileChange>) {
       const bases: PoolFile[] = [];
-      for (const path of batch) {
-        const edited = editBases.get(path);
-        const base = edited === undefined ? (baseline.get(path) ?? null) : edited;
-        const file = current.get(path) ?? null;
-        if (sameFile(base, file) && sameFile(baseline.get(path), file)) continue;
+      for (const { path, base, file } of changes) {
+        pending.set(path, file);
         if (
           base?.type === "file" &&
           !projectBlobs.has(base.hash) &&
           (yield* io(() => snapshot.blobs.has(base.hash, base.size)))
         )
           bases.push(base);
-        edits.push({ path, base, file });
-        pending.set(path, file);
       }
-      if (edits.length > 0) {
-        yield* outbox.offer(
-          sender.withFiles({ type: "files", changes: edits }, [
-            ...edits.map(({ file }) => file),
-            ...bases,
-          ]),
-        );
-      }
+      yield* outbox.offer(
+        sender.withFiles({ type: "files", changes, losses }, [
+          ...changes.map(({ file }) => file),
+          ...bases,
+        ]),
+      );
+      losses -= changes.filter(({ base, file }) => isLoss(base, file)).length;
+    });
+    let batch: PoolFileChange[] = [];
+    let bytes = 0;
+    for (const edit of edits) {
+      batch.push(edit);
+      for (const file of [edit.base, edit.file]) if (file?.type === "file") bytes += file.size;
+      if (batch.length < fileBatchSize && bytes < MAX_POOL_BLOB_BYTES) continue;
+      yield* send(batch);
+      batch = [];
+      bytes = 0;
     }
-    return needsAcknowledgement ? received : undefined;
+    if (batch.length > 0) yield* send(batch);
+
+    if (!scope) changes.quiet.clear();
+    return { live: paths, wait: needsAcknowledgement ? received : undefined };
+  });
+
+  const request = Effect.fnUntraced(function* (blobs: ReadonlyMap<PoolContentHash, number>) {
+    for (const [hash, size] of blobs) needed.set(hash, size);
+    for (const hashes of batches(blobs.keys())) {
+      yield* outbox.offer(session.send({ type: "blobs_needed", hashes }));
+    }
+  });
+
+  const startOver = Effect.fnUntraced(function* () {
+    yield* io(async () => {
+      for (const name of await NodeFSP.readdir(tree.root)) {
+        if (name !== ".git") await input.discard(NodePath.join(tree.root, name));
+      }
+    });
+    baseline.clear();
+    editBases.clear();
+    blocked.clear();
+    yield* saveAll(new Map());
+  });
+
+  const prepare = Effect.fnUntraced(function* (rules: PoolCopyRules | undefined) {
+    const seen = NodePath.join(input.directory, "rebuilt");
+    yield* io(async () => {
+      const info = NodePath.join(repository.gitDir, "info");
+      await NodeFSP.mkdir(info, { recursive: true });
+      await atomicText(NodePath.join(info, "exclude"), rules?.excludes ?? "");
+    });
+    for (const path of rules?.ignored ?? []) chosen.add(path);
+    if (rules?.rebuild && rules.rebuild !== (yield* io(() => optionalText(seen)))) {
+      yield* startOver();
+      rebuild = rules.rebuild;
+      yield* io(() => atomicText(seen, rebuild!));
+    }
+    // The agent hasn't run since the copy was opened. Whatever is missing or empty was more
+    // likely lost by the disk than deleted by a last edit, so the project's version comes back.
+    for (const path of yield* longIo((signal) => snapshot.lost(baseline, signal))) {
+      if (!manifest.has(path) || blocked.has(path)) continue;
+      const { file } = yield* io(() => snapshot.inspect(path), path);
+      if (isLoss(baseline.get(path), file)) update({ path, file });
+    }
+    const wanted = new Map<PoolContentHash, number>();
+    for (const path of locateChanges(baseline, manifest, () => false)) {
+      const file = manifest.get(path);
+      if (file?.type === "file") wanted.set(file.hash, file.size);
+    }
+    yield* io(async () => {
+      const retained = new Set<string>();
+      for (const file of [...manifest.values(), ...baseline.values(), ...editBases.values()]) {
+        if (file?.type === "file") retained.add(file.hash);
+      }
+      for (const name of await NodeFSP.readdir(snapshot.blobs.root)) {
+        if (!retained.has(name))
+          await NodeFSP.rm(NodePath.join(snapshot.blobs.root, name), { force: true });
+      }
+      for (const [hash, size] of wanted)
+        if (await snapshot.blobs.has(hash, size)) wanted.delete(hash);
+    });
+    yield* request(wanted);
   });
 
   const finishManifest = Effect.fnUntraced(function* () {
     if (!manifestComplete || needed.size > 0 || initialized) return;
-    const names = new Map<string, Map<string, string>>();
-    for (const path of locateChanges(baseline, manifest, () => false)) {
-      yield* reconcile(path, manifest.get(path) ?? null, names, false);
+    const names: NameCache = new Map();
+    const next = new Map<PoolRelativePath, PoolFile | null>();
+    for (const path of locateChanges(baseline, manifest, () => false))
+      next.set(path, manifest.get(path) ?? null);
+    if (next.size > 0) yield* saveAll(next);
+    const damaged = new Map<PoolContentHash, number>();
+    for (const [path, file] of next) {
+      yield* reconcile(path, file, names, false).pipe(
+        Effect.catchIf(
+          (error) =>
+            isCorruptPoolBlob(error.cause) && file?.type === "file" && !refetched.has(file.hash),
+          () =>
+            Effect.sync(() => {
+              if (file?.type === "file") damaged.set(file.hash, file.size);
+            }),
+        ),
+      );
+    }
+    if (damaged.size > 0) {
+      for (const hash of damaged.keys()) refetched.add(hash);
+      yield* request(damaged);
+      return;
     }
     yield* retryBlocked(names);
-    yield* save([], true);
+    if (next.size > 0) yield* io(() => tree.flush());
+    yield* saveAll(new Map());
     manifest.clear();
     initialized = true;
     yield* Deferred.succeed(ready, undefined);
@@ -742,39 +1060,22 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
 
   const receive = Effect.fn("ProjectSync.copyReceive")(
     function* (message: ProjectFilesToHost) {
+      yield* outbox.open;
       switch (message.type) {
         case "manifest":
           if (manifestComplete) return yield* new ProjectSyncError({ reason: "file_system" });
           yield* io(async () => {
-            for (const { path, file } of message.files) {
+            for (const { path, file, ignored } of message.files) {
               spellings.add(path);
               if (manifest.has(path)) throw new Error("Duplicate pool manifest path");
               manifest.set(path, file);
+              if (!ignored) live.add(path);
               if (file.type === "file") projectBlobs.add(file.hash);
             }
           });
           if (message.complete) {
             manifestComplete = true;
-            const unique = new Map<PoolContentHash, number>();
-            for (const file of manifest.values())
-              if (file.type === "file") unique.set(file.hash, file.size);
-            const cached = yield* io(async () => {
-              const cached = new Set(await NodeFSP.readdir(snapshot.blobs.root));
-              const retained = new Set<string>(unique.keys());
-              for (const file of [...baseline.values(), ...editBases.values()]) {
-                if (file?.type === "file") retained.add(file.hash);
-              }
-              for (const name of cached) {
-                if (retained.has(name)) continue;
-                await NodeFSP.rm(NodePath.join(snapshot.blobs.root, name), { force: true });
-                cached.delete(name);
-              }
-              return cached;
-            });
-            for (const [hash, size] of unique) if (!cached.has(hash)) needed.set(hash, size);
-            for (const hashes of batches(needed.keys())) {
-              yield* outbox.offer(session.send({ type: "blobs_needed", hashes }));
-            }
+            yield* prepare(message.rules);
             yield* finishManifest();
           }
           return;
@@ -808,16 +1109,22 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
             yield* finishManifest();
             return;
           }
-          const entries: JournalEntry[] = [];
-          const names = new Map<string, Map<string, string>>();
           const ack = message.type === "files_merged";
-          for (const { path, file } of ack ? message.files : message.changes) {
+          const incoming = ack ? message.files : message.changes;
+          const writes: JournalEntry[] = [];
+          for (const { path, file } of incoming) {
+            yield* io(async () => poolPath(path));
             if (ack && !pending.has(path))
               return yield* new ProjectSyncError({ reason: "file_system" });
-            entries.push(yield* reconcile(path, file, names, ack));
+            if (!ack || !sameFile(pending.get(path), file))
+              writes.push({ ...journaled(path), next: file });
           }
-          for (const entry of yield* retryBlocked(names)) entries.push(entry);
-          yield* save(entries);
+          if (writes.length > 0) yield* append(writes);
+          const names: NameCache = new Map();
+          const entries = yield* Effect.forEach(incoming, ({ path, file }) =>
+            reconcile(path, file, names, ack),
+          );
+          yield* save([...entries, ...(yield* retryBlocked(names))]);
           if (ack) {
             yield* Deferred.succeed(received, undefined);
             received = yield* Deferred.make<void>();
@@ -833,25 +1140,45 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
   const flush = Effect.fnUntraced(function* (includeIgnored: boolean) {
     yield* readyEffect;
     while (true) {
-      const wait = yield* lock.withPermit(scan(includeIgnored));
+      const { wait } = yield* lock.withPermit(
+        Effect.suspend(() => {
+          changes.take();
+          return scan(includeIgnored);
+        }),
+      );
       if (wait === undefined) break;
       yield* Effect.raceFirst(Deferred.await(wait), outbox.failure);
     }
     yield* outbox.drain();
   });
   yield* watchAttached(
-    root,
-    readyEffect.pipe(
-      Effect.andThen(recoverChangingFile(lock.withPermit(scan(false)).pipe(Effect.asVoid))),
-    ),
+    tree.root,
+    changes,
+    Effect.fnUntraced(function* (paths, everything) {
+      yield* readyEffect;
+      const look = Effect.gen(function* () {
+        const scope = new PathScope(paths);
+        const { live } = yield* scanChanged(
+          (scope) => scan(false, scope),
+          everything || paths.some(isIgnoreFile) ? undefined : scope,
+        );
+        for (const path of baseline.keys()) if (!isLate(path)) live.add(path);
+        yield* learnQuiet(git, [repository], tree, changes, scope, live).pipe(
+          Effect.mapError((cause) => syncError(cause)),
+        );
+      });
+      if (everything || paths.length > 0) yield* lock.withPermit(look);
+      return snapshot.changing();
+    }),
     outbox.fail,
   );
   return {
-    root,
+    root: tree.root,
     ready: readyEffect,
     receive,
     beforeTurn: flush(true),
     flush: flush(false),
+    leftOut: Effect.sync(() => leftOut.list()),
   } satisfies CopySide;
 });
 
@@ -861,14 +1188,34 @@ const make = Effect.gen(function* () {
   const state = NodePath.join(stateDir, "agent-pool");
   const copies = NodePath.join(state, "copies");
   const choices = NodePath.join(state, "ignored");
+  const rebuilds = NodePath.join(state, "rebuild");
+  const trash = NodePath.join(state, "trash");
   const active = new Map<string, Scope.Closeable>();
   const lifecycle = yield* Semaphore.make(1);
   const expiryChanged = yield* Queue.sliding<void>(1);
 
   const choiceFile = (project: ProjectId, host: EnvironmentId) =>
     NodePath.join(choices, key(JSON.stringify([project, host])));
+  const withheldFile = (project: ProjectId, host: EnvironmentId) =>
+    `${choiceFile(project, host)}.withheld`;
+  const rebuildFile = (project: ProjectId, host: EnvironmentId, thread: ThreadId) =>
+    NodePath.join(rebuilds, key(JSON.stringify([project, host, thread])));
   const copyDir = (project: EnvironmentId, thread: ThreadId) =>
     NodePath.join(copies, key(project), key(thread));
+
+  // Deleting a folder takes time, and a copy that is half gone looks like the agent deleted the
+  // rest. The rename takes all of it away at once.
+  const discardPath = async (path: string) => {
+    await privateDirectory(trash);
+    const target = NodePath.join(trash, NodeCrypto.randomUUID());
+    try {
+      await NodeFSP.rename(path, target);
+    } catch (error) {
+      if (hasCode(error, "ENOENT")) return;
+      throw error;
+    }
+    await NodeFSP.rm(target, { recursive: true, force: true });
+  };
 
   const loadChoice = (project: ProjectId, host: EnvironmentId) =>
     io(async () => {
@@ -876,10 +1223,13 @@ const make = Effect.gen(function* () {
       return text === undefined ? undefined : parseChoice(text);
     });
 
+  const loadWithheld = (project: ProjectId, host: EnvironmentId) =>
+    io(async () => new Set(parsePaths((await optionalText(withheldFile(project, host))) ?? "[]")));
+
   const requireGit = Effect.fnUntraced(function* (root: string) {
     const result = yield* git
-      .run(root, ["rev-parse", "--is-inside-work-tree"])
-      .pipe(Effect.mapError(syncError));
+      .run({ root }, ["rev-parse", "--is-inside-work-tree"])
+      .pipe(Effect.mapError((cause) => syncError(cause)));
     if (result.exitCode !== 0 || result.stdout.trim() !== "true") {
       return yield* new ProjectSyncError({ reason: "not_a_git_repository" });
     }
@@ -891,41 +1241,66 @@ const make = Effect.gen(function* () {
     host,
   }: Parameters<ProjectSync["Service"]["ignoredFiles"]>[0]) {
     const choice = yield* loadChoice(projectId, host);
+    const withheld = yield* loadWithheld(projectId, host);
     return yield* Effect.scoped(
       Effect.gen(function* () {
         const tree = yield* openTree(projectRoot);
         yield* requireGit(tree.root);
-        const listed = yield* git
-          .paths(tree.root, "ignoredEntries")
-          .pipe(Effect.mapError(syncError));
-        const entries = yield* io(async () => {
+        const leftOut = new LeftOut();
+        const answer = answers(choice);
+        const files = projectFiles({
+          git,
+          tree,
+          leftOut: new LeftOut(),
+          rulesDir: "",
+          answer: () => undefined,
+          withheld: new Set(),
+        });
+        const listed = yield* files.visible().pipe(
+          Effect.andThen(files.ignoredEntries()),
+          Effect.mapError((cause) => syncError(cause)),
+        );
+        const entries = yield* longIo(async (signal) => {
           const offered = new PathSpellings();
           const entries: PoolIgnoredEntry[] = [];
-          const choicesByPath = new Map(choice?.entries.map((entry) => [entry.path, entry.send]));
+          const pace = pacer(signal);
+          const size = (path: PoolRelativePath) => {
+            const entry = tree.entry(path);
+            closeEntry(entry);
+            return entry;
+          };
+          const known = new Set(listed.map(({ path }) => path));
+          // Exposed by an agent's edit to an ignore file. The answer given here settles them.
+          for (const path of withheld) {
+            if (withParents(path, (path) => known.has(path))) continue;
+            const entry = size(path);
+            if (entry) listed.push({ path, directory: entry.kind === "directory" });
+          }
           for (const { path, directory } of listed) {
+            await pace();
+            const own = size(path);
+            if (own?.kind === "special") {
+              leftOut.add(path, own.unreadable ? "unreadable" : "not_a_file");
+              continue;
+            }
             offered.add(path);
-            let bytes = 0;
+            let bytes = own?.kind === "file" ? Number(own.stat.size) : 0;
             if (directory) {
-              for await (const child of walk(tree, path)) {
-                const entry = tree.entry(child);
+              for await (const child of walk(tree, path, { pace, leaveOut: leftOut.add })) {
+                const entry = size(child);
                 if (entry?.kind === "file") bytes += Number(entry.stat.size);
-                closeEntry(entry);
               }
-            } else {
-              const entry = tree.entry(path);
-              if (entry?.kind === "file") bytes = Number(entry.stat.size);
-              closeEntry(entry);
             }
             entries.push({
               path,
               kind: directory ? "directory" : "file",
               bytes,
-              preselected: choicesByPath.get(path) ?? (!directory || bytes <= GiB),
+              preselected: answer(path) ?? (!directory || bytes <= GiB),
             });
           }
           return entries;
         });
-        return { entries, choice: Option.fromNullishOr(choice) };
+        return { entries, choice: Option.fromNullishOr(choice), leftOut: leftOut.list() };
       }),
     );
   });
@@ -937,6 +1312,7 @@ const make = Effect.gen(function* () {
       for (const { path } of choice.entries) poolPath(path);
       await privateDirectory(choices);
       await atomicText(choiceFile(choice.projectId, choice.environmentId), JSON.stringify(choice));
+      await NodeFSP.rm(withheldFile(choice.projectId, choice.environmentId), { force: true });
     });
   });
 
@@ -947,19 +1323,33 @@ const make = Effect.gen(function* () {
   }: Parameters<ProjectSync["Service"]["attachProject"]>[0]) {
     const tree = yield* openTree(projectRoot);
     yield* requireGit(tree.root);
-    const blobRoot = yield* Effect.acquireRelease(
+    const directory = yield* Effect.acquireRelease(
       io(async () => {
         await privateDirectory(state);
         return NodeFSP.mkdtemp(NodePath.join(state, "project-"));
       }),
       (path) => io(() => NodeFSP.rm(path, { recursive: true, force: true })).pipe(Effect.ignore),
     );
-    const snapshot = new PoolSnapshot(tree, new PoolBlobs(blobRoot));
+    const blobRoot = NodePath.join(directory, "blobs");
+    yield* io(() => privateDirectory(blobRoot));
+    const withheld = yield* loadWithheld(projectId, session.peer);
+    const rebuild = rebuildFile(projectId, session.peer, session.threadId);
     return yield* projectSession({
       session,
-      snapshot,
+      snapshot: new PoolSnapshot(tree, new PoolBlobs(blobRoot)),
       git,
+      rulesDir: NodePath.join(directory, "rules"),
       loadChoice: loadChoice(projectId, session.peer),
+      withheld,
+      saveWithheld: io(async () => {
+        await privateDirectory(choices);
+        await atomicText(withheldFile(projectId, session.peer), JSON.stringify([...withheld]));
+      }),
+      rebuild: (yield* io(() => optionalText(rebuild))) ?? null,
+      requestRebuild: io(async () => {
+        await privateDirectory(rebuilds);
+        await atomicText(rebuild, NodeCrypto.randomUUID());
+      }),
       attachmentsDir,
     });
   });
@@ -986,9 +1376,21 @@ const make = Effect.gen(function* () {
       const root = NodePath.join(directory, "work");
       const gitDir = NodePath.join(directory, "excludes.git");
       const blobRoot = NodePath.join(directory, "blobs");
-      yield* io(async () => {
+      const journal = NodePath.join(directory, "baseline.jsonl");
+      const known = yield* io(async () => {
+        const known = await loadJournal(journal);
+        const work = await NodeFSP.lstat(root).catch((error: unknown) => {
+          if (!hasCode(error, "ENOENT")) throw error;
+        });
+        // Files without their journal, or the reverse, would pass for the agent's edits.
+        const usable = known !== undefined && work?.isDirectory() === true;
+        if (!usable) {
+          await NodeFSP.rm(journal, { force: true });
+          await discardPath(root);
+        }
         await privateDirectory(root);
         await privateDirectory(blobRoot);
+        return usable ? known : [];
       });
       yield* touch();
       yield* Effect.sleep("1 hour").pipe(
@@ -1007,10 +1409,13 @@ const make = Effect.gen(function* () {
       }
       if (!localGit) {
         const result = yield* git
-          .run(root, ["init", "--quiet", "--template=", "--initial-branch=main"], {
-            isolated: true,
-          })
-          .pipe(Effect.mapError(syncError));
+          .run({ root, isolated: true }, [
+            "init",
+            "--quiet",
+            "--template=",
+            "--initial-branch=main",
+          ])
+          .pipe(Effect.mapError((cause) => syncError(cause)));
         if (result.exitCode !== 0) return yield* new ProjectSyncError({ reason: "file_system" });
       }
       const needsExcludesGit = yield* io(
@@ -1023,8 +1428,8 @@ const make = Effect.gen(function* () {
       );
       if (needsExcludesGit) {
         const result = yield* git
-          .run(root, ["init", "--quiet", "--bare", "--template=", gitDir], { isolated: true })
-          .pipe(Effect.mapError(syncError));
+          .run({ root, isolated: true }, ["init", "--quiet", "--bare", "--template=", gitDir])
+          .pipe(Effect.mapError((cause) => syncError(cause)));
         if (result.exitCode !== 0) return yield* new ProjectSyncError({ reason: "file_system" });
       }
       const tree = yield* openTree(root);
@@ -1034,8 +1439,11 @@ const make = Effect.gen(function* () {
         session,
         snapshot: new PoolSnapshot(tree, blobs),
         git,
-        gitDir,
-        journal: NodePath.join(directory, "baseline.jsonl"),
+        repository: { prefix: "", root: tree.root, gitDir, isolated: true },
+        directory,
+        journal,
+        known,
+        discard: discardPath,
       });
     });
     return yield* Scope.provide(scope)(open).pipe(
@@ -1046,7 +1454,7 @@ const make = Effect.gen(function* () {
   const discard = Effect.fnUntraced(function* (directory: string) {
     const scope = active.get(directory);
     if (scope) yield* Scope.close(scope, Exit.void);
-    yield* io(() => NodeFSP.rm(directory, { recursive: true, force: true }));
+    yield* io(() => discardPath(directory));
     yield* Queue.offer(expiryChanged, undefined);
   });
 
@@ -1064,7 +1472,7 @@ const make = Effect.gen(function* () {
     for (const [copy, scope] of active) {
       if (NodePath.dirname(copy) === directory) yield* Scope.close(scope, Exit.void);
     }
-    yield* io(() => NodeFSP.rm(directory, { recursive: true, force: true }));
+    yield* io(() => discardPath(directory));
     yield* Queue.offer(expiryChanged, undefined);
   }, lifecycle.withPermit);
 
@@ -1085,13 +1493,28 @@ const make = Effect.gen(function* () {
           const directory = NodePath.join(base, thread.name);
           if (active.has(directory)) continue;
           const due = (await NodeFSP.lstat(directory)).mtimeMs + leaseDuration;
-          if (due <= now) await NodeFSP.rm(directory, { recursive: true, force: true });
+          if (due <= now) await discardPath(directory);
           else next = Math.min(next ?? due, due);
         }
       }
       return next === undefined ? undefined : Math.max(0, next - now);
     });
   }, lifecycle.withPermit);
+
+  // Left by a server that stopped without closing its sessions.
+  const leftovers = yield* io(async () => {
+    const list = (path: string) => NodeFSP.readdir(path).catch(() => []);
+    const names = (await list(state)).filter((name) => name.startsWith("project-"));
+    return [
+      ...names.map((name) => NodePath.join(state, name)),
+      ...(await list(trash)).map((name) => NodePath.join(trash, name)),
+    ];
+  });
+  yield* Effect.forEach(
+    leftovers,
+    (path) => io(() => NodeFSP.rm(path, { recursive: true, force: true })).pipe(Effect.ignore),
+    { discard: true },
+  ).pipe(Effect.forkScoped);
 
   yield* Effect.gen(function* () {
     const next = yield* expire().pipe(

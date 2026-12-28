@@ -122,7 +122,23 @@ const filesPerMessage = Schema.isMaxLength(MAX_POOL_FILES_PER_MESSAGE);
 const PoolFiles = Schema.Struct({
   type: Schema.Literal("files"),
   changes: Schema.Array(PoolFileChange).check(filesPerMessage),
+  /**
+   * From the host: how many files this message and the rest of its batch delete or empty, so the
+   * project's side can refuse a copy that lost its files before applying any of it.
+   */
+  losses: Schema.optionalKey(NonNegativeInt),
 });
+
+/** What the copy can't work out from the project's files. */
+export const PoolCopyRules = Schema.Struct({
+  /** Git ignore rules from outside the project's files. Only ever used as patterns. */
+  excludes: Schema.String.check(Schema.isMaxLength(1024 * 1024)),
+  /** The ignored files and folders the user chose to send. They sync between turns. */
+  ignored: Schema.Array(PoolRelativePath),
+  /** A copy that hasn't seen this value yet lost files, and starts over. */
+  rebuild: Schema.NullOr(Schema.String.check(Schema.isMaxLength(64))),
+});
+export type PoolCopyRules = typeof PoolCopyRules.Type;
 
 /** Sent before the message that needs it, except for a manifest, whose receiver asks. */
 const PoolBlobChunk = Schema.Struct({
@@ -165,10 +181,17 @@ export const PoolMessageToHost = Schema.Union([
   /** The files the copy starts from. Parts arrive in order; `complete` marks the last. */
   Schema.Struct({
     type: Schema.Literal("manifest"),
-    files: Schema.Array(Schema.Struct({ path: PoolRelativePath, file: PoolFile })).check(
-      filesPerMessage,
-    ),
+    files: Schema.Array(
+      Schema.Struct({
+        path: PoolRelativePath,
+        file: PoolFile,
+        /** Git ignores it on the project's machine. */
+        ignored: Schema.optionalKey(Schema.Boolean),
+      }),
+    ).check(filesPerMessage),
     complete: Schema.Boolean,
+    /** With the last part. */
+    rules: Schema.optionalKey(PoolCopyRules),
   }),
   PoolBlobChunk,
   PoolFiles,

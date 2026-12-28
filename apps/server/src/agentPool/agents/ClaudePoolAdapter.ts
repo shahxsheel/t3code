@@ -8,7 +8,6 @@ import { ClaudeSettings } from "@t3tools/contracts/settings";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -230,13 +229,7 @@ const makeConfinedQueryRunner = Effect.fn("ClaudePoolAdapter.makeConfinedQueryRu
   saved: ReturnType<typeof makeSavedSessions>,
   pool: Parameters<typeof poolOptions>[1],
 ) {
-  const scopes = yield* AgentScope;
   const runner = yield* makeClaudeQueryRunner({ query: confinedQuery(confined, setup) }).pipe(
-    // The sandbox takes Claude's own program, not one that wraps it in a resource scope.
-    Effect.provideService(AgentScope, {
-      ...scopes,
-      wrap: ({ command, args }) => Effect.succeed({ command, args }),
-    }),
     Effect.provideService(FileSystem.FileSystem, saved.fileSystem),
   );
   const verified = <A, E>(method: string, read: Effect.Effect<A, E>) =>

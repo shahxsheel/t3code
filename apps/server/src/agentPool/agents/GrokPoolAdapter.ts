@@ -4,7 +4,6 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { makeCursorAdapter } from "@t3tools/provider-cursor/server/adapter";
 import * as CursorAgentSdk from "@t3tools/provider-cursor/server/CursorAgentSdk";
 import { makeCursorAgentSdkProcessRunner } from "@t3tools/provider-cursor/server/CursorAgentSdkProcessRunner";
-import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -110,7 +109,6 @@ export const start = Effect.fn("GrokPoolAdapter.start")(function* (input: PoolAg
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const scopes = yield* AgentScope;
   // Extracted text is kept beside this machine's own attachments, which the pool's aren't.
   const { resolveExtractedTextPath: _extracted, ...host } = yield* ProviderHost.ProviderHost;
   const environment = yield* HostProcess.Environment;
@@ -122,14 +120,7 @@ export const start = Effect.fn("GrokPoolAdapter.start")(function* (input: PoolAg
       args: [grokWorkerEntry(), "__cursor-sdk-worker"],
     }),
     protocolLoggerFor: () => undefined,
-  }).pipe(
-    Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, confined),
-    // The sandbox takes Node itself, not a program that wraps it in a resource scope.
-    Effect.provideService(AgentScope, {
-      ...scopes,
-      wrap: ({ command, args }) => Effect.succeed({ command, args }),
-    }),
-  );
+  }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, confined));
   const project = yield* input.readCopyFile("AGENTS.md");
   const instructions = [input.instructions, ...Option.toArray(project)].join("\n\n");
   return yield* makeCursorAdapter({

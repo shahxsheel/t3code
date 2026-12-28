@@ -25,6 +25,7 @@ import {
   ProviderAdapterTurnStartError,
 } from "@t3tools/provider-core/server/ProviderAdapter";
 import type { ProviderContinuationRequest } from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import { AgentScope } from "@t3tools/shared/AgentScope";
 import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
@@ -171,6 +172,11 @@ const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const agentContext =
     yield* Effect.context<Exclude<PoolAgentEnv, McpProviderSessions.McpProviderSessions>>();
+  // The sandbox takes an agent's own program, not the script that Linux starts one through.
+  const unwrapped = Effect.provideService(AgentScope, {
+    ...(yield* AgentScope),
+    wrap: ({ command, args }) => Effect.succeed({ command, args }),
+  });
   const maxRuntimeMode = managedPolicy?.limits?.maxRuntimeMode;
 
   const self = membership.state.pipe(
@@ -619,6 +625,7 @@ const make = Effect.gen(function* () {
             onContinuation,
           })
           .pipe(
+            unwrapped,
             Effect.provideService(ServerConfig, { ...config, attachmentsDir: attachments.dir }),
             Effect.provideContext(agentContext),
             Effect.provideService(McpProviderSessions.McpProviderSessions, mcpSessions),
@@ -648,6 +655,7 @@ const make = Effect.gen(function* () {
                     )
                 : Effect.fail(callError(error)),
             ),
+            unwrapped,
             Scope.provide(scope),
           );
         live = runtime;

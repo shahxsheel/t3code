@@ -5419,6 +5419,7 @@ export const layer = Layer.unwrap(
     const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
     const poolMembership = yield* PoolMembership.PoolMembership;
     const poolLogins = yield* PoolLogins.PoolLogins;
+    const poolTasks = yield* PoolTasks.PoolTasks;
     const peerLinks = yield* PeerLinks.PeerLinks;
     const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
@@ -5475,6 +5476,7 @@ export const layer = Layer.unwrap(
                   Layer.succeed(PeerLinks.PeerLinks, peerLinks),
                   Layer.succeed(PoolMembership.PoolMembership, poolMembership),
                   Layer.succeed(PoolLogins.PoolLogins, poolLogins),
+                  Layer.succeed(PoolTasks.PoolTasks, poolTasks),
                 ),
               ),
               Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),

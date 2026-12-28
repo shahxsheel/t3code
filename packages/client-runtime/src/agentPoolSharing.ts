@@ -5,11 +5,13 @@ import type {
   PoolTask,
   PoolTaskLimit,
 } from "@t3tools/contracts/agentPool";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { msg } from "gt-i18n";
 import type { M } from "gt-i18n";
 
 import { withSharedModels } from "./agentPool.ts";
+import type { EnvironmentThreadShell } from "./state/models.ts";
 
 /** What a machine shares, as one save sends it. */
 export interface PoolSharing {
@@ -91,6 +93,23 @@ export function poolSharingChangeCount(base: PoolSharing, draft: PoolSharingDraf
   for (const [key, edit] of draft.models) if (saved.has(key) !== edit.shared) count += 1;
   for (const [instanceId, max] of draft.limits) if (limitOf(base, instanceId) !== max) count += 1;
   return count;
+}
+
+/** This machine's own threads at work on one of its agents. A task's subagents are part of it. */
+export function poolOwnTaskCount(
+  threads: ReadonlyArray<Pick<EnvironmentThreadShell, "environmentId" | "runtime" | "lineage">>,
+  environmentId: EnvironmentId,
+  instanceId: ProviderInstanceId,
+): number {
+  return threads.filter(
+    ({ environmentId: threadEnvironment, runtime, lineage }) =>
+      threadEnvironment === environmentId &&
+      lineage.relationshipToParent !== "subagent" &&
+      runtime?.providerInstanceId === instanceId &&
+      (runtime.status === "starting" ||
+        runtime.status === "running" ||
+        runtime.status === "waiting"),
+  ).length;
 }
 
 /**

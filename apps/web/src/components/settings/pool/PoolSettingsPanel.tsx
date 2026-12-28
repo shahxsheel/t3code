@@ -4,8 +4,11 @@ import {
   machineJoinedSince,
   parsePoolInvite,
 } from "@t3tools/client-runtime/agent-pool";
+import { poolPendingCopy } from "@t3tools/client-runtime/agent-pool-sharing";
+import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
 import type { PoolInvite, PoolStatus } from "@t3tools/contracts/agentPool";
-import { msg, T, useGT, Var } from "gt-react";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { msg, part, plural, T, useGT, useMessages, Var } from "gt-react";
 import { CheckIcon, CopyIcon } from "lucide-react";
 import { useState } from "react";
 
@@ -26,6 +29,7 @@ import {
   DialogPopup,
   DialogTitle,
 } from "../../ui/dialog";
+import { Switch } from "../../ui/switch";
 import { Textarea } from "../../ui/textarea";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "../settingsLayout";
 import { useSettingsScope } from "../SettingsScopeContext";
@@ -33,7 +37,8 @@ import { PoolConfirmButton } from "./PoolConfirmButton";
 import { PoolIgnoredFilesSection } from "./PoolIgnoredFiles";
 import { PoolMachines } from "./PoolMachines";
 import { PoolSetupSection } from "./PoolSetupSection";
-import { PoolShareSection } from "./PoolShareSection";
+import { PoolSaveBar, PoolShareSection, usePoolSharingDraft } from "./PoolShareSection";
+import { usePoolChange } from "./usePoolChange";
 import { usePoolCommand } from "./usePoolCommand";
 
 export function PoolSettingsPanel() {
@@ -63,13 +68,7 @@ function PoolSections({ environment }: { readonly environment: EnvironmentPresen
   const pool = status.data;
   if (pool?.poolId != null) {
     return (
-      <>
-        <PoolMachineSection environment={environment} pool={pool} />
-        <PoolMachines environment={environment} pool={pool} />
-        <PoolShareSection environment={environment} pool={pool} providers={providers} />
-        <PoolSetupSection environment={environment} pool={pool} />
-        <PoolIgnoredFilesSection environment={environment} pool={pool} />
-      </>
+      <JoinedPool key={pool.poolId} environment={environment} pool={pool} providers={providers} />
     );
   }
   return (
@@ -100,6 +99,46 @@ function PoolSections({ environment }: { readonly environment: EnvironmentPresen
   );
 }
 
+function JoinedPool({
+  environment,
+  pool,
+  providers,
+}: {
+  readonly environment: EnvironmentPresentation;
+  readonly pool: PoolStatus;
+  readonly providers: ReadonlyArray<ServerProvider>;
+}) {
+  const changes = usePoolChange(environment.environmentId);
+  const draft = usePoolSharingDraft(pool, changes);
+  return (
+    <>
+      <PoolMachineSection
+        environment={environment}
+        pool={pool}
+        providers={providers}
+        changes={changes}
+      />
+      <PoolMachines environment={environment} pool={pool} />
+      {pool.enabled ? (
+        <>
+          <PoolShareSection
+            environment={environment}
+            pool={pool}
+            providers={providers}
+            changes={changes}
+            draft={draft}
+          />
+          <PoolSetupSection environment={environment} pool={pool} />
+          <PoolIgnoredFilesSection environment={environment} pool={pool} />
+        </>
+      ) : null}
+      <PoolLeaveSection environment={environment} changes={changes} />
+      {pool.enabled ? <PoolSaveBar draft={draft} /> : null}
+      {changes.dialog}
+    </>
+  );
+}
+
 function PoolJoinRow({ environment }: { readonly environment: EnvironmentPresentation }) {
   const gt = useGT();
   const { environmentId, label } = environment;
@@ -110,31 +149,30 @@ function PoolJoinRow({ environment }: { readonly environment: EnvironmentPresent
   return (
     <>
       <SettingsRow
-        title={gt`${{ machine: label }} isn't in an agent pool`}
+        title={gt`Use the agent pool on ${{ machine: label }}`}
         description={
           canJoin
-            ? gt`In a pool, your machines can use agents signed in on each other, each on its own project. Nothing is shared until you tick it.`
+            ? gt`In a pool, your machines can use agents signed in on each other, each on its own project. Turn it on to start a pool, or join one with an invite. Nothing is shared until you tick it.`
             : gt`This connection can't change the agent pool.`
         }
         control={
           canJoin ? (
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center justify-end gap-3">
               <Button size="sm" variant="outline" disabled={busy} onClick={() => setJoining(true)}>
                 <T>Join with invite</T>
               </Button>
-              <Button
-                size="sm"
+              <Switch
+                aria-label={gt`Use the agent pool`}
+                checked={busy}
                 disabled={busy}
-                onClick={() => {
+                onCheckedChange={() => {
                   setBusy(true);
                   void join(
                     { environmentId, input: { invite: null } },
                     gt`Could not start the pool`,
                   ).then(() => setBusy(false));
                 }}
-              >
-                <T>Start a pool</T>
-              </Button>
+              />
             </div>
           ) : null
         }
@@ -224,15 +262,19 @@ function JoinDialog({
 function PoolMachineSection({
   environment,
   pool,
+  providers,
+  changes,
 }: {
   readonly environment: EnvironmentPresentation;
   readonly pool: PoolStatus;
+  readonly providers: ReadonlyArray<ServerProvider>;
+  readonly changes: ReturnType<typeof usePoolChange>;
 }) {
   const gt = useGT();
   const { environmentId, label } = environment;
-  const canLeave = useAtomValue(agentPoolEnvironment.leave.permissionAtom(environmentId));
+  const canToggle = useAtomValue(agentPoolEnvironment.setEnabled.permissionAtom(environmentId));
   const canInvite = useAtomValue(agentPoolEnvironment.createInvite.permissionAtom(environmentId));
-  const leave = usePoolCommand(agentPoolEnvironment.leave);
+  const setEnabled = usePoolCommand(agentPoolEnvironment.setEnabled);
   const createInvite = usePoolCommand(agentPoolEnvironment.createInvite);
   const cancelInvite = usePoolCommand(agentPoolEnvironment.cancelInvite);
   const [created, setCreated] = useState<{
@@ -241,38 +283,52 @@ function PoolMachineSection({
     readonly members: PoolStatus["members"];
   } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [toggling, setToggling] = useState(false);
+  const toggle = async (enabled: boolean) => {
+    setToggling(true);
+    if (enabled) {
+      await setEnabled({ environmentId, input: { enabled } }, gt`Could not turn the agent pool on`);
+    } else if (
+      (await changes.run({ kind: "off" }, gt`Could not turn the agent pool off`)) === "done"
+    ) {
+      // Turning it off withdraws open invites.
+      setCreated(null);
+    }
+    setToggling(false);
+  };
   const joined = created === null ? null : machineJoinedSince(created.members, pool.members);
   const invite = joined === null ? (created?.invite ?? null) : null;
   return (
     <SettingsSection id="agent-pool" title={gt`Agent pool`}>
       <SettingsRow
-        title={gt`${{ machine: label }} is in a pool`}
+        title={gt`Use the agent pool on ${{ machine: label }}`}
         description={
-          canLeave
-            ? gt`Leaving stops it sharing its agents and using other machines'.`
-            : gt`This connection can't change the agent pool.`
+          !canToggle
+            ? gt`This connection can't change the agent pool.`
+            : pool.enabled
+              ? gt`On. Turning it off pauses sharing and use, and keeps this machine in the pool.`
+              : gt`Off. Nothing is shared, and other machines' agents aren't offered here. This machine stays in the pool and keeps its pool sign-ins, ticked models, limits and the shared setup.`
         }
         control={
-          canLeave ? (
-            <PoolConfirmButton
-              label={<T>Leave pool</T>}
-              title={<T>Leave the agent pool?</T>}
-              description={
-                <T>
-                  This removes the pool's sign-ins and the project copies kept on <Var>{label}</Var>
-                  . Unused invites stop working. Joining again takes a new invite.
-                </T>
-              }
-              confirmLabel={<T>Leave pool</T>}
-              onConfirm={() => {
-                setCreated(null);
-                void leave({ environmentId, input: {} }, gt`Could not leave the pool`);
-              }}
-            />
-          ) : null
+          <Switch
+            aria-label={gt`Use the agent pool`}
+            checked={pool.enabled}
+            disabled={!canToggle || toggling}
+            onCheckedChange={(checked) => void toggle(checked)}
+          />
         }
       />
-      {canInvite ? (
+      {pool.enabled ? null : <PoolKeptRow pool={pool} providers={providers} />}
+      {pool.pendingChange === null ? null : (
+        <PoolPendingRow
+          environmentId={environmentId}
+          pool={pool}
+          providers={providers}
+          change={pool.pendingChange}
+          changes={changes}
+        />
+      )}
+      {canInvite && pool.enabled ? (
         <SettingsRow
           title={gt`Invite another machine`}
           description={gt`An invite lets one machine in and works for 10 minutes. Any machine in the pool can invite another.`}
@@ -335,6 +391,145 @@ function PoolMachineSection({
           )}
         </SettingsRow>
       ) : null}
+    </SettingsSection>
+  );
+}
+
+/** What comes back when the pool is turned on again. */
+function PoolKeptRow({
+  pool,
+  providers,
+}: {
+  readonly pool: PoolStatus;
+  readonly providers: ReadonlyArray<ServerProvider>;
+}) {
+  const gt = useGT();
+  const shared = pool.members.find((member) => member.self)?.sharedModels ?? [];
+  const agents = [...Map.groupBy(shared, (model) => model.instanceId)];
+  return (
+    <SettingsRow
+      title={gt`Shared again when it's on`}
+      description={
+        agents.length === 0 ? (
+          <T>Nothing is ticked.</T>
+        ) : (
+          agents.map(([instanceId, models]) => {
+            const provider = providers.find(
+              (candidate) =>
+                candidate.hostedOn === undefined && candidate.instanceId === instanceId,
+            );
+            const agent = provider ? resolveProviderInstanceDisplayName(provider) : instanceId;
+            const count = models.length;
+            return (
+              <span key={instanceId} className="block wrap-anywhere">
+                {gt`${plural(
+                  { count },
+                  {
+                    one: part`${{ agent }}: 1 model`,
+                    other: part`${{ agent }}: ${{ count }} models`,
+                  },
+                )}`}
+              </span>
+            );
+          })
+        )
+      }
+    />
+  );
+}
+
+/** A change that waits for running tasks, which can be made now or given up. */
+function PoolPendingRow({
+  environmentId,
+  pool,
+  providers,
+  change,
+  changes,
+}: {
+  readonly environmentId: EnvironmentPresentation["environmentId"];
+  readonly pool: PoolStatus;
+  readonly providers: ReadonlyArray<ServerProvider>;
+  readonly change: NonNullable<PoolStatus["pendingChange"]>;
+  readonly changes: ReturnType<typeof usePoolChange>;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const canCancel = useAtomValue(
+    agentPoolEnvironment.cancelPendingChange.permissionAtom(environmentId),
+  );
+  const cancel = usePoolCommand(agentPoolEnvironment.cancelPendingChange);
+  const name =
+    change.kind === "remove_member"
+      ? (pool.members.find((member) => member.environmentId === change.environmentId)?.label ??
+        change.environmentId)
+      : change.kind === "sign_out"
+        ? (providers.find(
+            (provider) =>
+              provider.hostedOn === undefined && provider.instanceId === change.instanceId,
+          )?.displayName ?? change.instanceId)
+        : "";
+  return (
+    <SettingsRow
+      role="status"
+      title={poolPendingCopy(change.kind, name, m)}
+      description={gt`No new task can start on what this takes away.`}
+      control={
+        canCancel ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() =>
+                void cancel({ environmentId, input: {} }, gt`Could not cancel the change`)
+              }
+            >
+              <T>Cancel</T>
+            </Button>
+            <Button
+              size="sm"
+              variant="destructive-outline"
+              onClick={() => void changes.stopNow(change, gt`Could not stop the tasks`)}
+            >
+              <T>Stop now</T>
+            </Button>
+          </div>
+        ) : null
+      }
+    />
+  );
+}
+
+function PoolLeaveSection({
+  environment,
+  changes,
+}: {
+  readonly environment: EnvironmentPresentation;
+  readonly changes: ReturnType<typeof usePoolChange>;
+}) {
+  const gt = useGT();
+  const { environmentId, label } = environment;
+  const canLeave = useAtomValue(agentPoolEnvironment.leave.permissionAtom(environmentId));
+  if (!canLeave) return null;
+  return (
+    <SettingsSection id="agent-pool-leave" title={gt`Leave pool`} hideTitle>
+      <SettingsRow
+        title={gt`Leave pool`}
+        description={gt`For good: coming back takes a new invite. To pause, turn the pool off instead.`}
+        control={
+          <PoolConfirmButton
+            label={<T>Leave pool</T>}
+            title={<T>Leave the agent pool?</T>}
+            description={
+              <T>
+                This removes the pool's sign-ins and the project copies kept on <Var>{label}</Var>.
+                Unused invites stop working. Joining again takes a new invite.
+              </T>
+            }
+            confirmLabel={<T>Leave pool</T>}
+            onConfirm={() => void changes.run({ kind: "leave" }, gt`Could not leave the pool`)}
+          />
+        }
+      />
     </SettingsSection>
   );
 }

@@ -111,6 +111,7 @@ export function ProviderAuthenticationSection({
   commands: signIn = OWN_SIGN_IN,
   title,
   signOutQuestion,
+  onSignOut: replaceSignOut,
   signOutWhenUnknown = false,
   signedOutText,
 }: {
@@ -127,6 +128,8 @@ export function ProviderAuthenticationSection({
   readonly title?: string;
   /** What a sign-out asks first. */
   readonly signOutQuestion?: string;
+  /** Signs out in place of `commands.signOut`, once confirmed. True when it is signed out. */
+  readonly onSignOut?: () => Promise<boolean>;
   /** Where the environment can't tell whether there is a sign-in, so signing out stays offered. */
   readonly signOutWhenUnknown?: boolean;
   /** What the row says while signed out, when signing in does something other than use it here. */
@@ -306,7 +309,8 @@ export function ProviderAuthenticationSection({
     const confirmed = await ensureLocalApi().dialogs.confirm(
       note === null ? question : `${question} ${m(note)}`,
     );
-    if (confirmed && (await run("signOut", () => logout(target)))) {
+    if (!confirmed) return;
+    if (replaceSignOut ? await replaceSignOut() : await run("signOut", () => logout(target))) {
       toastManager.add({ type: "success", title: gt`Signed out of ${{ provider: name }}` });
     }
   }

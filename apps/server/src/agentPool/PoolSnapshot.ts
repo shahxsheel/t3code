@@ -205,10 +205,16 @@ export class PoolBlobs {
   }
 }
 
-/** Whether a change takes content away: a deletion, or a file left empty. */
-export function isLoss(base: PoolFile | null | undefined, file: PoolFile | null) {
+/** Whether a file is gone or was left empty, as after a crash. A link in its place is an edit. */
+export function isMissing(base: PoolFile | null | undefined, file: PoolFile | null) {
   if (!base || (base.type === "file" && base.size === 0)) return false;
   return file === null || (file.type === "file" && file.size === 0);
+}
+
+/** Whether a change takes content away. */
+export function isLoss(base: PoolFile | null | undefined, file: PoolFile | null) {
+  if (isMissing(base, file)) return true;
+  return base?.type === "file" && base.size > 0 && file?.type === "link";
 }
 
 export function setFile(manifest: Manifest, path: PoolRelativePath, file: PoolFile | null) {

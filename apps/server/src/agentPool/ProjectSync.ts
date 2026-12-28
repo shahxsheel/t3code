@@ -55,6 +55,7 @@ import {
   locateChanges,
   isLeftOutPath,
   isLoss,
+  isMissing,
   type LeftOutReason,
   type Manifest,
   PathSpellings,
@@ -1010,7 +1011,7 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
     for (const path of yield* longIo((signal) => snapshot.lost(baseline, signal))) {
       if (!manifest.has(path) || blocked.has(path)) continue;
       const { file } = yield* io(() => snapshot.inspect(path), path);
-      if (isLoss(baseline.get(path), file)) update({ path, file });
+      if (isMissing(baseline.get(path), file)) update({ path, file });
     }
     const wanted = new Map<PoolContentHash, number>();
     for (const path of locateChanges(baseline, manifest, () => false)) {

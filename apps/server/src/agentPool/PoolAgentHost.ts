@@ -272,12 +272,14 @@ const make = Effect.gen(function* () {
       const failed = (error: { readonly message: string }) => ended("failed", error.message);
       const copy = yield* sync.attachCopy(session).pipe(Effect.mapError(failed));
       paths = makePoolPaths({ projectRoot, copyRoot: copy.root, folders });
-      const flush = copy.flush.pipe(
-        Effect.catchTags({
-          ProjectSyncError: (error) =>
-            session.end(failed(error)).pipe(Effect.andThen(Effect.fail(failed(error)))),
-        }),
-      );
+      const delivered = (sync: typeof copy.flush) =>
+        sync.pipe(
+          Effect.catchTags({
+            ProjectSyncError: (error) =>
+              session.end(failed(error)).pipe(Effect.andThen(Effect.fail(failed(error)))),
+          }),
+        );
+      const flush = delivered(copy.flush);
       const runTools = yield* makeRunTools({
         copyRoot: copy.root,
         // What the agent wrote has to be there before a command looks for it.
@@ -423,8 +425,9 @@ const make = Effect.gen(function* () {
           return yield* session.end(ended("sandbox_breached", breach.message));
         }
         if (event.type !== "turn.terminal") return yield* sendEvent(event);
-        // The turn isn't over before its last edits are in the project.
-        yield* flush;
+        // The turn isn't over before its last edits are in the project. Only the full pass a turn
+        // starts with also looks at ignored files.
+        yield* delivered(copy.beforeTurn);
         if (event.status !== "failed" || !agent.isSignedOut(event.failure)) {
           yield* sendEvent(event);
         } else {

@@ -173,9 +173,9 @@ export interface CopySide {
   readonly receive: (
     message: ProjectFilesToHost,
   ) => Effect.Effect<void, ProjectSyncError | PoolSessionEndedError>;
-  /** Run on the host at a turn boundary to compare ignored files as well. */
+  /** Run on the host at both ends of a turn to compare ignored files as well. */
   readonly beforeTurn: Effect.Effect<void, ProjectSyncError | PoolSessionEndedError>;
-  /** Sends the agent's edits so far. Run before a command and before a turn is reported over. */
+  /** Sends the agent's edits so far, ignored files excluded. Run before a command. */
   readonly flush: Effect.Effect<void, ProjectSyncError | PoolSessionEndedError>;
   /** What the agent wrote that the project can't receive. */
   readonly leftOut: Effect.Effect<ReadonlyArray<ProjectSyncLeftOut>>;

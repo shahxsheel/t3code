@@ -7,7 +7,7 @@ Put your own computers in a pool, and a thread on one can use a coding agent sig
 - Two or more computers running macOS or Linux (WSL counts as Linux), each running an up-to-date T3 Code.
 - Machines that can reach each other over your local network, Tailscale, or [T3 Connect](./remote-access.md).
 - A project that is a Git repository.
-- The agent installed on the machine that shares it. **Claude Code**, **Codex**, and **Grok Build** can be shared. Grok Build only from a Mac, with the T3 Code desktop app or a server started with Node.js, such as `npx t3@latest`. The installed `t3` program can't share it.
+- The agent installed on the machine that shares it. **Claude Code**, **Codex**, **Antigravity**, and **Grok Build** can be shared. Antigravity only in version 1.6.4. Grok Build only from a Mac, with the T3 Code desktop app or a server started with Node.js, such as `npx t3@latest`. The installed `t3` program can't share it.
 
 ## Set up a pool
 
@@ -29,6 +29,8 @@ On the machine that has the account you want to use, find **Shared from this mac
 If an agent shows a setup step instead, such as installing Bubblewrap on Linux, follow it first. T3 Code doesn't run a shared agent it can't isolate.
 
 For Codex, use a personal ChatGPT account and sign in with a device code. Turn on device code sign-in in your ChatGPT security settings first. API keys don't work here.
+
+For Antigravity, sign in with your Google account. If the last page doesn't load, copy its address and paste it into T3 Code.
 
 For Grok Build, sign in with your browser or paste an API key.
 
@@ -72,6 +74,7 @@ On the Agent pool page:
 ## Limits
 
 - Shared agents run in **Full access** or **Supervised** [permission mode](./permission-modes.md) only.
+- A shared Antigravity has no subagents, image generation, `/goal`, or `/schedule`.
 - A shared Grok Build asks before commands in Supervised, but not before edits.
 - You can't fork a thread that uses a shared agent.
 - Files that are over 2 GB, can't be read or can't be synced aren't sent to the agent. The thread names them.

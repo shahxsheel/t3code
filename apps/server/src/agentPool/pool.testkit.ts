@@ -151,6 +151,7 @@ export const startMachine = (
       membership: Context.get(services, PoolMembership.PoolMembership),
       connection: Context.get(services, PoolConnection.PoolConnection),
       settings: Context.get(services, ServerSettings.ServerSettingsService),
+      services,
       network,
       /** Opens a socket the way a member does. The status is 101 when it is let in. */
       knock: (authorization: string) =>

@@ -201,6 +201,18 @@ it.live(
             NodeFSP.writeFile(NodePath.join(root, "script"), bytes, { mode: 0o755 }),
           );
           yield* disk(() => NodeFSP.symlink("old", NodePath.join(root, "link")));
+          yield* disk(() => NodeFSP.mkdir(NodePath.join(root, "dir")));
+          yield* disk(() => NodeFSP.symlink("../old", NodePath.join(root, "dir/up")));
+          // The agent's tools follow links, so one that could leave the copy isn't made there.
+          const leaving = {
+            above: "../x",
+            "dir/above": "../../x",
+            absolute: root,
+            after: "dir/..",
+          };
+          for (const [name, target] of Object.entries(leaving)) {
+            yield* disk(() => NodeFSP.symlink(target, NodePath.join(root, name)));
+          }
           const service = yield* ProjectSync.ProjectSync;
           const ignored = yield* service.ignoredFiles({
             projectId,
@@ -245,6 +257,21 @@ it.live(
                 yield* disk(() => NodeFSP.readlink(NodePath.join(current.copy.root, "link"))),
                 "old",
               );
+              assert.equal(
+                yield* disk(() => NodeFSP.readlink(NodePath.join(current.copy.root, "dir/up"))),
+                "../old",
+              );
+              for (const name of Object.keys(leaving)) {
+                assert.isFalse(
+                  yield* disk(() =>
+                    NodeFSP.lstat(NodePath.join(current.copy.root, name)).then(
+                      () => true,
+                      () => false,
+                    ),
+                  ),
+                  name,
+                );
+              }
               assert.equal(yield* read(current.copy.root, "empty"), "");
               assert.equal(yield* read(current.copy.root, "cache/local"), "selected");
               assert.isFalse(
@@ -280,6 +307,13 @@ it.live(
               );
               yield* current.settle;
               assert.equal(yield* read(root, "new"), "rename me");
+              // Not having them isn't the agent deleting them.
+              for (const [name, target] of Object.entries(leaving)) {
+                assert.equal(
+                  yield* disk(() => NodeFSP.readlink(NodePath.join(root, name))),
+                  target,
+                );
+              }
               return current.copy.root;
             }),
           );

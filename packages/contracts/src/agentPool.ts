@@ -197,6 +197,8 @@ export const PoolState = Schema.Struct({
 export type PoolState = typeof PoolState.Type;
 
 /** Lets one machine in, once. Whoever holds it can join, so treat it like a pairing link. */
+export const POOL_INVITE_LIFETIME_MS = 10 * 60_000;
+
 export const PoolInvite = Schema.Struct({
   urls: Schema.Array(TrimmedNonEmptyString),
   code: TrimmedNonEmptyString,

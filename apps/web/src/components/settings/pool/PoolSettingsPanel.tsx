@@ -6,7 +6,11 @@ import {
 } from "@t3tools/client-runtime/agent-pool";
 import { poolPendingCopy } from "@t3tools/client-runtime/agent-pool-sharing";
 import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
-import type { PoolInvite, PoolStatus } from "@t3tools/contracts/agentPool";
+import {
+  POOL_INVITE_LIFETIME_MS,
+  type PoolInvite,
+  type PoolStatus,
+} from "@t3tools/contracts/agentPool";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { msg, part, plural, T, useGT, useMessages, Var } from "gt-react";
 import { CheckIcon, CopyIcon } from "lucide-react";
@@ -279,6 +283,8 @@ function PoolMachineSection({
   const cancelInvite = usePoolCommand(agentPoolEnvironment.cancelInvite);
   const [created, setCreated] = useState<{
     readonly invite: PoolInvite;
+    /** When it runs out by this browser's clock, which need not match the server's. */
+    readonly expiresAt: number;
     /** Who was in the pool when it was made. */
     readonly members: PoolStatus["members"];
   } | null>(null);
@@ -365,7 +371,11 @@ function PoolMachineSection({
                   ).then((result) => {
                     setBusy(false);
                     if (result?._tag === "Success") {
-                      setCreated({ invite: result.value, members: pool.members });
+                      setCreated({
+                        invite: result.value,
+                        expiresAt: Date.now() + POOL_INVITE_LIFETIME_MS,
+                        members: pool.members,
+                      });
                     }
                   });
                 }}
@@ -375,9 +385,10 @@ function PoolMachineSection({
             ) : null
           }
         >
-          {invite === null ? null : (
+          {invite === null || created === null ? null : (
             <InviteDetails
               invite={invite}
+              expiresAt={created.expiresAt}
               onClose={(unused) => {
                 setCreated(null);
                 if (unused) {
@@ -536,15 +547,17 @@ function PoolLeaveSection({
 
 function InviteDetails({
   invite,
+  expiresAt,
   onClose,
 }: {
   readonly invite: PoolInvite;
+  readonly expiresAt: number;
   /** `unused` while the invite could still let a machine in. */
   readonly onClose: (unused: boolean) => void;
 }) {
   const gt = useGT();
   const text = formatPoolInvite(invite);
-  const expired = Date.parse(`${useNowMinute()}:00Z`) >= Date.parse(invite.expiresAt);
+  const expired = Date.parse(`${useNowMinute()}:00Z`) >= expiresAt;
   const { copyToClipboard, isCopied } = useCopyToClipboard({
     target: {
       target: "agent pool invite",
@@ -553,7 +566,7 @@ function InviteDetails({
     },
   });
   const until = new Intl.DateTimeFormat(getFormattingLocale(), { timeStyle: "short" }).format(
-    new Date(invite.expiresAt),
+    new Date(expiresAt),
   );
   return (
     <div className="grid min-w-0 gap-2 py-2">

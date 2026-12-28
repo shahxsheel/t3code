@@ -18,6 +18,7 @@ import {
   PoolStatus,
   PoolUnapprovedServer,
   type PoolVersion,
+  POOL_INVITE_LIFETIME_MS,
 } from "@t3tools/contracts/agentPool";
 import {
   POOL_CONNECT_JWT_TYP,
@@ -87,7 +88,7 @@ import { mcpSecretNames, resolveMcpTransport, splitMcpSecrets } from "./mcpSecre
 
 export const POOL_REPLAY_MARKER_PREFIX = "agent-pool-proof-";
 const POOL_FILE = "agent-pool.json";
-const INVITE_LIFETIME = Duration.minutes(10);
+const INVITE_LIFETIME = Duration.millis(POOL_INVITE_LIFETIME_MS);
 const PROOF_LIFETIME = Duration.minutes(1);
 /** Two home machines, such as WSL after the PC slept, are often minutes apart. */
 const PROOF_CLOCK_TOLERANCE = Duration.minutes(5);

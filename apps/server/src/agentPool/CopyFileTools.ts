@@ -45,7 +45,7 @@ export class CopyFileToolError extends Schema.TaggedError<CopyFileToolError>()(
       case "not_text":
         return "That file is not text.";
       case "invalid_pattern":
-        return "That search pattern is not a valid regular expression.";
+        return "That search pattern or glob isn't valid, or takes too long to match.";
       case "file_system":
         return "The project's copy could not be read.";
     }
@@ -224,15 +224,18 @@ async function* lines(fd: number, size: number, limit: number, signal: AbortSign
   if (hasTail) yield { text: line, clipped };
 }
 
-// A hostile expression must not run on the server event loop. Only bounded text batches cross
+// A hostile expression or glob must not run on the server event loop. Only bounded text batches cross
 // the worker boundary, and a batch that exhausts its time budget terminates the worker.
 const regexWorkerSource = `
   const { parentPort, workerData } = require("node:worker_threads");
+  const { matchesGlob } = require("node:path");
   let expression;
-  try { expression = new RegExp(workerData, "u"); }
+  try { expression = new RegExp(workerData.pattern, "u"); }
   catch { parentPort.postMessage(null); }
   if (expression) {
-    parentPort.on("message", lines => parentPort.postMessage(lines.map(line => expression.test(line))));
+    parentPort.on("message", ({ lines, paths }) => parentPort.postMessage(
+      lines ? lines.map(line => expression.test(line)) : paths.map(path => matchesGlob(path, workerData.glob))
+    ));
     parentPort.postMessage(true);
   }
 `;
@@ -240,7 +243,7 @@ const regexWorkerSource = `
 function workerResult<A>(
   worker: NodeWorkerThreads.Worker,
   signal: AbortSignal,
-  batch?: ReadonlyArray<string>,
+  batch?: { readonly lines: ReadonlyArray<string> } | { readonly paths: ReadonlyArray<string> },
 ) {
   return new Promise<A>((resolve, reject) => {
     const finish = () => {
@@ -337,7 +340,7 @@ const search = Effect.fn("CopyFileTools.search")(function* (root: string, input:
     const paths = target && node?.kind === "file" ? [target] : walk(tree, target);
     const worker = new NodeWorkerThreads.Worker(regexWorkerSource, {
       eval: true,
-      workerData: input.pattern,
+      workerData: { pattern: input.pattern, glob: input.glob },
       resourceLimits: { maxOldGenerationSizeMb: 32, maxYoungGenerationSizeMb: 8 },
     });
     const matches: Array<{ path: PoolRelativePath; line: number; text: string }> = [];
@@ -346,13 +349,26 @@ const search = Effect.fn("CopyFileTools.search")(function* (root: string, input:
     let visited = 0;
     try {
       if (!(await workerResult<true | null>(worker, signal))) throw toolError("invalid_pattern");
-      for await (const path of paths) {
+      const wanted = async function* () {
+        let batch: PoolRelativePath[] = [];
+        const matching = async function* () {
+          if (batch.length === 0) return;
+          const matched = await workerResult<boolean[]>(worker, signal, { paths: batch });
+          for (const [index, path] of batch.entries()) if (matched[index]) yield path;
+          batch = [];
+        };
+        for await (const path of paths) {
+          if (!input.glob) yield path;
+          else if (batch.push(path) === 256) yield* matching();
+        }
+        yield* matching();
+      };
+      for await (const path of wanted()) {
         signal.throwIfAborted();
         if (++visited > MAX_SEARCH_FILES || remaining <= 0 || matches.length >= MAX_MATCHES) {
           truncated = true;
           break;
         }
-        if (input.glob && !NodePath.matchesGlob(path, input.glob)) continue;
         const file = tree.entry(path);
         if (file?.kind !== "file") continue;
         try {
@@ -365,11 +381,9 @@ const search = Effect.fn("CopyFileTools.search")(function* (root: string, input:
           const results: typeof matches = [];
           let batch: Array<{ line: number; text: string }> = [];
           const matchBatch = async () => {
-            const selected = await workerResult<boolean[]>(
-              worker,
-              signal,
-              batch.map(({ text }) => text),
-            );
+            const selected = await workerResult<boolean[]>(worker, signal, {
+              lines: batch.map(({ text }) => text),
+            });
             for (const [index, match] of selected.entries()) {
               if (!match) continue;
               const { line, text } = batch[index]!;

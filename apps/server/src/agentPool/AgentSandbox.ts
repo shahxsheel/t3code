@@ -558,6 +558,8 @@ const make = Effect.gen(function* () {
         ...(driver === "cursor"
           ? {
               NODE_OPTIONS: `--require ${JSON.stringify(path.join(state, "t3-pool-preload.cjs"))}`,
+              // Homebrew's Node stops if it may not read its OpenSSL settings in /opt/homebrew.
+              OPENSSL_CONF: "/dev/null",
               ...(purpose === "run" && token !== undefined ? { CURSOR_API_KEY: token } : {}),
             }
           : {}),

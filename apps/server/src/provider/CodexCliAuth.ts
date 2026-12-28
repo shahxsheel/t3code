@@ -16,6 +16,14 @@ const METHODS: ReadonlyArray<ProviderAuthMethod> = [
   { id: "chatgpt", name: "ChatGPT account", description: null, type: "agent" },
   { id: "apiKey", name: "API key", description: null, type: "credentials" },
 ];
+const DEVICE_CODE_METHODS: ReadonlyArray<ProviderAuthMethod> = [
+  {
+    id: "chatgpt",
+    name: "Personal ChatGPT account",
+    description: "Company workspaces and API keys can't be used in the pool.",
+    type: "agent",
+  },
+];
 
 const isSpawnError = Schema.is(CodexErrors.CodexAppServerSpawnError);
 const isRequestError = Schema.is(CodexErrors.CodexAppServerRequestError);
@@ -24,7 +32,7 @@ const SIGN_IN_URL = /^https?:\/\//i;
 const DEVICE_CODE_DISABLED =
   /device code login is not enabled|device code request failed with status 40[34]/i;
 const DEVICE_CODE_DISABLED_DETAIL =
-  "ChatGPT refused device code sign-in. Turn on device code sign-in for Codex in ChatGPT security settings, or use an API key.";
+  "ChatGPT refused device code sign-in. Turn on device code sign-in for Codex in ChatGPT security settings";
 
 type LoginCompleted = CodexSchema.V2AccountLoginCompletedNotification;
 
@@ -76,7 +84,11 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
 
   const loginFailure = (message: string | null | undefined, cause: unknown) =>
     message && DEVICE_CODE_DISABLED.test(message)
-      ? failure("start", DEVICE_CODE_DISABLED_DETAIL, cause)
+      ? failure(
+          "start",
+          `${DEVICE_CODE_DISABLED_DETAIL}${options.deviceCodeOnly ? "." : ", or use an API key."}`,
+          cause,
+        )
       : failure("start", "Codex could not finish ChatGPT sign-in. Start again.", cause);
 
   const confirm = Effect.fnUntraced(function* (
@@ -187,7 +199,7 @@ export const makeCodexCliAuth = Effect.fn("makeCodexCliAuth")(function* (options
     yield* confirm(client, context);
   });
 
-  const methods = options.deviceCodeOnly ? METHODS.filter(({ id }) => id === "chatgpt") : METHODS;
+  const methods = options.deviceCodeOnly ? DEVICE_CODE_METHODS : METHODS;
   const authenticate = Effect.fn("CodexCliAuth.authenticate")(
     function* (methodId: string, context: ProviderAuthFlow.ProviderAuthFlowContext) {
       if (!methods.some(({ id }) => id === methodId)) {

@@ -3388,7 +3388,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         failureClass !== undefined &&
         failureClass !== "validation_error" &&
         failedRun?.providerInstanceId === queuedRun.providerInstanceId;
-      if (worktreeMissing || instanceDisabled || providerFailed) {
+      // Another machine took this agent away, so nothing queued for it can start by itself. Resume
+      // tells the user why.
+      const agentGone =
+        options?.userStarted !== true &&
+        (yield* providerAdapters.get(queuedRun.providerInstanceId).pipe(
+          Effect.as(false),
+          Effect.catchTags({
+            ProviderAdapterRegistryLookupError: (error) =>
+              Effect.succeed(error.detail !== undefined),
+          }),
+          Effect.orElseSucceed(() => false),
+        ));
+      if (worktreeMissing || instanceDisabled || agentGone || providerFailed) {
         // Holding the next fresh occurrence blocks every later tick of the same task.
         const failedTaskId =
           failedRun !== null &&
@@ -3396,7 +3408,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? scheduledRunTaskId(failedRun, projection.turnItems)
             : undefined;
         const unheld =
-          worktreeMissing || instanceDisabled
+          worktreeMissing || instanceDisabled || agentGone
             ? []
             : queuedRunsInDeliveryOrder(projection).filter((run) => {
                 const message = projection.messages.find(

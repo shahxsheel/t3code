@@ -1,3 +1,4 @@
+import type { PoolFormerAgent } from "@t3tools/contracts/agentPool";
 import type { OrchestrationV2ProviderCapabilities } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
@@ -5,9 +6,11 @@ import type { ServerProvider } from "@t3tools/contracts/server";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 
+import * as PoolMembership from "../agentPool/PoolMembership.ts";
 import * as ModelManifest from "../provider/ModelManifest.ts";
 import { brokenRuntimeError } from "../provider/providerCompatibility.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
@@ -16,13 +19,27 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 
 const isProviderSetupError = Schema.is(ProviderSetupError);
 
+const formerAgentMessage = ({ name, machineLabel, reason }: PoolFormerAgent) => {
+  const why = {
+    not_shared: `${machineLabel} no longer shares ${name}.`,
+    off: `${machineLabel} turned the agent pool off, so ${name} can't be used.`,
+    removed: `${machineLabel} is no longer in the pool, so ${name} can't be used.`,
+    self_off: `The agent pool is off on this machine, so ${name} on ${machineLabel} can't be used.`,
+    self_left: `This machine is no longer in the pool, so ${name} on ${machineLabel} can't be used.`,
+  }[reason];
+  return `${why} Pick another agent.`;
+};
+
 export class ProviderAdapterRegistryLookupError extends Schema.TaggedError<ProviderAdapterRegistryLookupError>()(
   "ProviderAdapterRegistryLookupError",
   {
     instanceId: ProviderInstanceId,
+    /** Why an agent of another machine is gone. */
+    detail: Schema.optional(Schema.String),
   },
 ) {
   override get message(): string {
+    if (this.detail !== undefined) return this.detail;
     if (this.instanceId === "grok") {
       return "The legacy Grok Build ACP integration was retired. Choose another provider to continue.";
     }
@@ -72,12 +89,21 @@ export const layerFromProviderInstanceRegistry: Layer.Layer<
   Effect.gen(function* () {
     const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     const manifest = yield* ModelManifest.ModelManifest;
+    const pool = yield* Effect.serviceOption(PoolMembership.PoolMembership);
+    const missing = Effect.fnUntraced(function* (instanceId: ProviderInstanceId) {
+      const former = Option.isSome(pool)
+        ? (yield* pool.value.status).formerAgents.find((agent) => agent.instanceId === instanceId)
+        : undefined;
+      return yield* new ProviderAdapterRegistryLookupError({
+        instanceId,
+        ...(former === undefined ? {} : { detail: formerAgentMessage(former) }),
+      });
+    });
     return ProviderAdapterRegistryV2.of({
       get: Effect.fn("ProviderAdapterRegistryV2.get")(function (instanceId) {
         return instances.getInstance(instanceId).pipe(
           Effect.flatMap((instance) => {
-            if (instance === undefined)
-              return new ProviderAdapterRegistryLookupError({ instanceId });
+            if (instance === undefined) return missing(instanceId);
             const adapter = instance.orchestrationAdapter;
             const auth = instance.auth;
             const refuseBroken = Effect.fnUntraced(function* (snapshot: ServerProvider) {
@@ -159,7 +185,7 @@ export const layerFromProviderInstanceRegistry: Layer.Layer<
       getMetadata: Effect.fn("ProviderAdapterRegistry.getMetadata")(function* (instanceId) {
         const instance = yield* instances.getInstance(instanceId);
         if (instance === undefined) {
-          return yield* new ProviderAdapterRegistryLookupError({ instanceId });
+          return yield* missing(instanceId);
         }
         const capabilities = yield* instance.orchestrationAdapter
           .getCapabilities()

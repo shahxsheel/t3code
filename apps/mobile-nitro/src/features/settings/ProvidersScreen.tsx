@@ -76,6 +76,7 @@ import { EnvironmentMatrix, MatrixListRow } from "./EnvironmentMatrix.tsx";
 import { SettingsFilterBar, useSettingsScopeFilter } from "./EnvironmentPicker.tsx";
 import { ProblemRow } from "./ProblemRow.tsx";
 import type { ProviderSignInKeyRow } from "./ProviderFields.tsx";
+import { PoolProvidersSection } from "./AgentPoolShareScreen.tsx";
 import { ProvidersAdvancedSection } from "./ProvidersAdvancedSection.tsx";
 import { useProviderAccounts } from "./providers.ts";
 import { TextGeneratorsSection } from "./TextGeneratorScreens.tsx";
@@ -176,6 +177,18 @@ export function ProvidersScreen() {
         {online.length === 0 || projectSelected ? null : (
           <TextGeneratorsSection key="generators" environments={environments} online={online} />
         )}
+        {online.length === 0 || projectSelected
+          ? null
+          : online.map((environment) => (
+              <PoolProvidersSection
+                key={`pool:${environment.environmentId}`}
+                environmentId={environment.environmentId}
+                providers={environment.providers}
+                onOpenPool={() => {
+                  navigation.push("AgentPool", { environmentId: environment.environmentId });
+                }}
+              />
+            ))}
         {projectSelected ? null : <ProvidersAdvancedSection key="advanced" online={online} />}
       </SettingsPage>
     </>
@@ -201,6 +214,24 @@ function ProviderAccountIcon({ row }: { readonly row: ProviderAccountRow }) {
   );
 }
 
+export type ProviderSignInCommands = {
+  readonly state: typeof serverEnvironment.providerAuthState;
+  readonly start: typeof serverEnvironment.startProviderAuth;
+  readonly respond: typeof serverEnvironment.respondProviderAuth;
+  readonly complete: typeof serverEnvironment.completeProviderAuth;
+  readonly cancel: typeof serverEnvironment.cancelProviderAuth;
+  readonly signOut: typeof serverEnvironment.logoutProviderAuth;
+};
+
+const OWN_SIGN_IN: ProviderSignInCommands = {
+  state: serverEnvironment.providerAuthState,
+  start: serverEnvironment.startProviderAuth,
+  respond: serverEnvironment.respondProviderAuth,
+  complete: serverEnvironment.completeProviderAuth,
+  cancel: serverEnvironment.cancelProviderAuth,
+  signOut: serverEnvironment.logoutProviderAuth,
+};
+
 export function ProviderAccount(props: {
   readonly environmentId: EnvironmentId;
   readonly environmentLabel: string;
@@ -210,17 +241,23 @@ export function ProviderAccount(props: {
   readonly always?: boolean;
   readonly signInKey?: ProviderSignInKeyRow | null;
   readonly provider: ServerProvider;
+  readonly commands?: ProviderSignInCommands;
+  readonly signOutQuestion?: string;
+  readonly signedOutText?: string;
+  readonly signOutWhenUnknown?: boolean;
 }) {
   const { environmentId, provider, always = false, signInKey = null } = props;
+  const signIn = props.commands ?? OWN_SIGN_IN;
+  const pool = props.commands !== undefined;
   const m = useMessages();
   const instanceId = provider.instanceId;
   const target = { environmentId, input: { instanceId } };
-  const authResult = useAtomValue(serverEnvironment.providerAuthState(target));
+  const authResult = useAtomValue(signIn.state(target));
   const state = AsyncResult.getOrElse(authResult, () => null);
   const authError =
     authResult._tag === "Failure" ? m(msg("Could not read the sign-in state.")) : null;
   const installResult = useAtomValue(
-    providerNeedsInstall(provider)
+    !pool && providerNeedsInstall(provider)
       ? serverEnvironment.providerInstallState(target)
       : NO_INSTALLATION_ATOM,
   );
@@ -284,7 +321,8 @@ export function ProviderAccount(props: {
   const canSignOut =
     !active &&
     (signOutOfAgent ||
-      (signedIn && (provider.auth.canLogout ?? provider.setup?.canAuthenticate) === true));
+      ((signedIn || (props.signOutWhenUnknown === true && provider.auth.status === "unknown")) &&
+        (provider.auth.canLogout ?? provider.setup?.canAuthenticate) === true));
   const signOutBlocked = active ? null : providerSignOutBlocked(provider);
   const agentAction = active ? undefined : provider.auth.action;
   const documentationUrl = needsExternalSetup ? provider.setup?.documentationUrl : undefined;
@@ -319,7 +357,7 @@ export function ProviderAccount(props: {
     const flowId = state?.flowId;
     if (!flowId || !interaction) return Promise.resolve(false);
     return run(() =>
-      runAtomCommand(appAtomRegistry, serverEnvironment.respondProviderAuth, {
+      runAtomCommand(appAtomRegistry, signIn.respond, {
         environmentId,
         input: { instanceId, flowId, interactionId: interaction.id, response },
       }),
@@ -329,7 +367,7 @@ export function ProviderAccount(props: {
     const flowId = state?.flowId;
     if (!flowId || !callbackUrl?.trim()) return;
     void run(() =>
-      runAtomCommand(appAtomRegistry, serverEnvironment.completeProviderAuth, {
+      runAtomCommand(appAtomRegistry, signIn.complete, {
         environmentId,
         input: { instanceId, flowId, callbackUrl },
       }),
@@ -350,7 +388,7 @@ export function ProviderAccount(props: {
     void run(() =>
       runAtomCommand(
         appAtomRegistry,
-        serverEnvironment.startProviderAuth,
+        signIn.start,
         methodId === undefined ? target : { environmentId, input: { instanceId, methodId } },
       ),
     );
@@ -372,9 +410,11 @@ export function ProviderAccount(props: {
         : m(signInHint)
       : signedOutOfAgent && !signedIn && provider.enabled
         ? m(msg("Signed out."))
-        : install !== null && install.kind !== "offer" && !signedIn
-          ? install.status
-          : providerAccountStatus(provider, state, { discovering }, m);
+        : props.signedOutText !== undefined && !signedIn && !active
+          ? props.signedOutText
+          : install !== null && install.kind !== "offer" && !signedIn
+            ? install.status
+            : providerAccountStatus(provider, state, { discovering }, m);
   const methods = signInChoices(state?.methods ?? []);
   const footer =
     showCallback && !callbackIsCode
@@ -410,9 +450,11 @@ export function ProviderAccount(props: {
       await showAlert(m(msg("Can't sign out")), m(signOutBlocked));
       return;
     }
-    const warning = m(
-      msg`Running threads sharing this sign-in on ${{ environment: props.environmentLabel }} will stop. Thread history is kept.`,
-    );
+    const warning =
+      props.signOutQuestion ??
+      m(
+        msg`Running threads sharing this sign-in on ${{ environment: props.environmentLabel }} will stop. Thread history is kept.`,
+      );
     const note = providerSignOutNote(provider, props.environmentLabel);
     const choice = await showAlert(
       m(msg("Sign out?")),
@@ -424,9 +466,9 @@ export function ProviderAccount(props: {
     );
     if (choice !== 1) return;
     const done = await run(() =>
-      signOutOfAgent
+      signOutOfAgent && !pool
         ? runAtomCommand(appAtomRegistry, serverEnvironment.logoutAcpRegistry, target)
-        : runAtomCommand(appAtomRegistry, serverEnvironment.logoutProviderAuth, target),
+        : runAtomCommand(appAtomRegistry, signIn.signOut, target),
     );
     if (done && signOutOfAgent) setSignedOutOfAgent(true);
   };
@@ -545,7 +587,7 @@ export function ProviderAccount(props: {
       onPress={() => {
         const flowId = state.flowId!;
         void run(() =>
-          runAtomCommand(appAtomRegistry, serverEnvironment.cancelProviderAuth, {
+          runAtomCommand(appAtomRegistry, signIn.cancel, {
             environmentId,
             input: { instanceId, flowId },
           }),

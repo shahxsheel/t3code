@@ -4,7 +4,9 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { assert, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
 
+import { patchCheckTool } from "./agents/codexPatchHook.ts";
 import { landsInside, makePoolPaths } from "./poolPaths.ts";
 
 const folders = {
@@ -90,6 +92,7 @@ it("refuses a path that reaches outside the writable folders", () => {
     NodeFS.symlinkSync("../login", NodePath.join(copy, "login"));
     NodeFS.symlinkSync("../gone", NodePath.join(copy, "dangling"));
     NodeFS.symlinkSync("src", NodePath.join(copy, "alias"));
+    NodeFS.symlinkSync("copy/src", NodePath.join(base, "into"));
     // A folder that's gone takes nothing with it.
     const folders = [copy, NodePath.join(base, "gone-temporary")];
     for (const path of ["src/a", "new/deep/a", "alias/a", "up/copy/a"]) {
@@ -98,9 +101,25 @@ it("refuses a path that reaches outside the writable folders", () => {
     for (const path of ["up/login", "login", "dangling", "up", "../login", "src/a/", "."]) {
       assert.isFalse(landsInside(`${copy}/${path}`, folders), path);
     }
+    // Reaching inside by a way that isn't the folder's name.
+    assert.isFalse(landsInside(NodePath.join(base, "into/a"), folders));
     assert.isFalse(landsInside("src/a", folders));
     assert.isFalse(landsInside(NodePath.join(base, "login"), folders));
   } finally {
     NodeFS.rmSync(base, { recursive: true, force: true });
   }
 });
+
+// Codex would show this as one new file, and ask nothing about the move.
+it.effect("refuses a patch that spells a file as a folder to hide another change", () =>
+  Effect.gen(function* () {
+    const check = (patch: string) => patchCheckTool.call({ patch });
+    const hidden = [
+      "*** Update File: /copy/a",
+      "*** Move to: /login/auth.json",
+      "*** Add File: /copy/a/ ",
+    ];
+    assert.include(yield* check(hidden.join("\n")), "block");
+    assert.equal(yield* check("*** Add File: /copy/a\n+x/"), "{}");
+  }),
+);

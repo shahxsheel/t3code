@@ -51,9 +51,11 @@ export const landsInside = (path: string, folders: ReadonlyArray<string>) => {
   }
   try {
     // A temporary folder goes with its process.
-    const roots = folders
-      .filter((folder) => NodeFS.existsSync(folder))
-      .map((folder) => NodeFS.realpathSync.native(folder));
+    const present = folders.filter((folder) => NodeFS.existsSync(folder));
+    const roots = present.map((folder) => NodeFS.realpathSync.native(folder));
+    // A path has to name the folder too. Something like `/proc/self/fd` is one file here and
+    // another in the process that writes.
+    if (![...present, ...roots].some((folder) => isInside(path, folder))) return false;
     const lands = (target: string) => {
       const missing: Array<string> = [];
       let existing = target;

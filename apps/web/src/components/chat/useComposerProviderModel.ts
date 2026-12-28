@@ -4,7 +4,7 @@ import {
   useComposerDraftModelState,
 } from "../../composerDraftStore";
 import { draftModelSelectionApplies } from "../../lib/chatThreadActions";
-import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
@@ -17,6 +17,8 @@ import {
 import { type UnifiedSettings } from "@t3tools/contracts/settings";
 import { getComposerPromptInjectionState, getComposerProviderState } from "./composerProviderState";
 import { resolveComposerProviderSelection } from "../ChatView.logic";
+import { isInstanceInAgentSpace } from "@t3tools/client-runtime/state/agent-space";
+import { useNewThreadAgentSpace } from "../../state/agentSpace";
 
 const NO_PROVIDER_MODELS: ServerProvider["models"] = [];
 
@@ -35,6 +37,7 @@ export function useComposerProviderModel(
     readonly projectModelSelection: ModelSelection | null | undefined;
     readonly promptInjectionState: ReturnType<typeof getComposerPromptInjectionState>;
     readonly threadStarted: boolean;
+    readonly environmentId: EnvironmentId;
   },
 ) {
   const {
@@ -49,6 +52,7 @@ export function useComposerProviderModel(
     lockedProvider,
     lockedInstanceId,
     threadStarted,
+    environmentId,
   } = input;
   const draftModelState = useComposerDraftModelState(threadRef);
   const providerInstanceEntries: ReadonlyArray<ProviderInstanceEntry> = providerInstanceEntriesFor(
@@ -56,13 +60,24 @@ export function useComposerProviderModel(
     settings,
     activeProjectId,
   );
+  const newThreadSpace = useNewThreadAgentSpace(
+    environmentId,
+    !threadStarted && draftModelState.modelSelectionExplicit !== true,
+  );
+  const spaceEntries =
+    newThreadSpace.space === "both"
+      ? providerInstanceEntries
+      : providerInstanceEntries.filter((entry) =>
+          isInstanceInAgentSpace(entry.instanceId, newThreadSpace.space),
+        );
   const selection = resolveComposerProviderSelection({
-    entries: providerInstanceEntries,
+    entries: spaceEntries,
     candidateInstanceIds: [
       draftModelSelectionApplies(draftModelState, threadStarted)
         ? draftModelState.activeProvider
         : null,
       ...candidateInstanceIds,
+      ...newThreadSpace.candidateInstanceIds,
     ],
     lockedProvider,
     lockedInstanceId,
@@ -93,6 +108,9 @@ export function useComposerProviderModel(
   return {
     providerInstanceEntries,
     ...selection,
+    // Pooled agents are only ever picked by the user, so a space can have nothing to start on.
+    spaceNeedsPick:
+      newThreadSpace.space !== "both" && selection.selectedProviderEntry === undefined,
     selectedInstanceId,
     selectedProvider,
     selectedProviderModels,

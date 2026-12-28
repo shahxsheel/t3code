@@ -303,6 +303,8 @@ import {
 import { useDeadlinePassed, useNowAfter, useNowAfterDeadlines } from "../hooks/useDeadline";
 import { usePanelAnimationSettings, usePanelPresence } from "../panelAnimations";
 import { useNewThreadHandler } from "../hooks/useHandleNewThread";
+import { useNewThreadAgentSpace } from "../state/agentSpace";
+import { isInstanceInAgentSpace } from "@t3tools/client-runtime/state/agent-space";
 import { useWorktreeRepositoryChoices } from "../hooks/useWorktreeRepositoryChoices";
 import { useRememberedWorktreeRepositories } from "../worktreeRepositoryChoiceStore";
 import { useActiveCopyReferenceReader } from "../hooks/useActiveCopyReferenceTarget";
@@ -1671,13 +1673,23 @@ export default function ChatView(props: ChatViewProps) {
     activeProject?.id ?? null,
   );
   const activeThreadModelInstanceId = activeThread?.modelSelection.instanceId;
+  const newThreadSpace = useNewThreadAgentSpace(
+    environmentId,
+    !threadHasStarted(activeThread) && !composerModelSelectionExplicit,
+  );
   const { selectedProviderEntry, requestedDriverKind } = resolveComposerProviderSelection({
-    entries: providerInstanceEntries,
+    entries:
+      newThreadSpace.space === "both"
+        ? providerInstanceEntries
+        : providerInstanceEntries.filter((entry) =>
+            isInstanceInAgentSpace(entry.instanceId, newThreadSpace.space),
+          ),
     candidateInstanceIds: [
       selectedProviderByThreadId,
       activeRuntime?.providerInstanceId,
       activeThreadModelInstanceId,
       activeProjectDefaultModelSelection?.instanceId,
+      ...newThreadSpace.candidateInstanceIds,
     ],
     lockedProvider,
     lockedInstanceId: activeRuntime?.providerInstanceId ?? activeThreadModelInstanceId,

@@ -73,6 +73,7 @@ import {
   FolderGit2Icon,
   FolderIcon,
   FolderPlusIcon,
+  Layers2Icon,
   MessageSquareDashedIcon,
   LinkIcon,
   MessageSquareIcon,
@@ -275,6 +276,9 @@ import {
 } from "./CommandPaletteThreadItems";
 import { useCommandPaletteSettingsItems } from "./CommandPaletteSettingsItems";
 import { useCommandPaletteThemeItems } from "./CommandPaletteThemeItems";
+import { AGENT_SPACES } from "@t3tools/client-runtime/state/agent-space";
+import { setAgentSpace, useAgentSpace } from "../state/agentSpace";
+import { useAgentSpaceLabels } from "./sidebar/SidebarSpaceSwitch";
 import {
   PORT_FORWARD_GROUP_PREFIX,
   useCommandPalettePortForwardItem,
@@ -604,6 +608,8 @@ function OpenCommandPaletteDialog(props: {
     activeThread ? scopeThreadRef(activeThread.environmentId, activeThread.id) : null,
   );
   const { changeThemeItem, changeAppearanceItem, themeEditorItem } = useCommandPaletteThemeItems();
+  const { space: agentSpace, available: agentSpacesAvailable } = useAgentSpace();
+  const agentSpaceLabels = useAgentSpaceLabels();
   const portForwardItem = useCommandPalettePortForwardItem({
     activeThread: activeThread ?? null,
     query: deferredQuery,
@@ -1672,6 +1678,21 @@ function OpenCommandPaletteDialog(props: {
   }
 
   if (portForwardItem) actionItems.push(portForwardItem);
+
+  if (agentSpacesAvailable) {
+    for (const space of AGENT_SPACES) {
+      actionItems.push({
+        kind: "action",
+        value: `action:space-${space}`,
+        searchTerms: ["space", "pool", "local", "both", "filter", "sidebar"],
+        title: gt`Space: ${{ space: agentSpaceLabels[space].name }}`,
+        description:
+          space === agentSpace ? gt`Shown in the sidebar now` : agentSpaceLabels[space].hint,
+        icon: <Layers2Icon className={ITEM_ICON_CLASS} />,
+        run: async () => setAgentSpace(space),
+      });
+    }
+  }
 
   const promptLinkTarget = paletteRouteTarget
     ? paletteRouteTarget.kind === "server"

@@ -7,6 +7,7 @@ import {
 } from "@t3tools/contracts/keybindings";
 import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
 import type { ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { isInstanceInAgentSpace } from "@t3tools/client-runtime/state/agent-space";
 import { resolveSelectableModel } from "@t3tools/shared/model";
 import { useAtomValue } from "@effect/atom-react";
 import {
@@ -27,6 +28,7 @@ import {
   type RefObject,
 } from "react";
 import { ChevronRightIcon } from "lucide-react";
+import { useAgentSpace } from "../../state/agentSpace";
 import { ModelListRow } from "./ModelListRow";
 import { ModelPickerSidebar } from "./ModelPickerSidebar";
 import { useProviderWorkspaceSnapshotRefresh } from "./useProviderWorkspaceSnapshotRefresh";
@@ -351,6 +353,8 @@ function WindowKeyDownListener({ onKeyDown }: { onKeyDown: (event: KeyboardEvent
 
 export const ModelPickerContent = memo(function ModelPickerContent(props: {
   environmentId: EnvironmentId | null;
+  /** Offers only the agents of the space the sidebar shows, plus the selected ones. */
+  followsAgentSpace?: boolean;
   /** Keeps the open provider tab's catalog fresh for this directory. */
   workspaceCwd?: string | null;
   activeInstanceId: ProviderInstanceId;
@@ -384,13 +388,23 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     searchInputRef,
     keybindings: providedKeybindings,
     modelOptionsByInstance,
-    instanceEntries,
     getModelDisabledReason,
     onInstanceModelChange,
     onToggleModel,
     onRequestClose,
     onOpenProviderSetup,
   } = props;
+  const agentSpace = useAgentSpace().space;
+  const offeredSpace = props.followsAgentSpace ? agentSpace : "both";
+  const instanceEntries =
+    offeredSpace === "both"
+      ? props.instanceEntries
+      : props.instanceEntries.filter(
+          (entry) =>
+            isInstanceInAgentSpace(entry.instanceId, offeredSpace) ||
+            entry.instanceId === props.activeInstanceId ||
+            props.selectedModels?.some((selection) => selection.instanceId === entry.instanceId),
+        );
   const [searchQuery, setSearchQuery] = useState("");
   const modelListRef = useRef<LegendListRef | null>(null);
   const pickerContentRef = useRef<HTMLDivElement>(null);
@@ -399,9 +413,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   useLayoutEffect(() => registerModelPickerContent(view.document), [view]);
   const highlightedModelKeyRef = useRef<string | null>(null);
   const { favorites } = useEnvironmentModelPreferences(props.environmentId);
-  const activeEntry = props.instanceEntries.find(
-    (entry) => entry.instanceId === props.activeInstanceId,
-  );
+  const activeEntry = instanceEntries.find((entry) => entry.instanceId === props.activeInstanceId);
   const activeModel = resolveModelPickerSelectedModel({
     driverKind: activeEntry?.driverKind,
     model: props.model,
@@ -901,17 +913,21 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     keybindings,
     props.terminalOpen,
   );
+  // Told apart among all agents, so a badge reads the same here and on the button.
   const badgedInstanceIds = new Set(
-    instanceEntries
-      .filter((entry) => shouldShowInstanceBadge(entry, instanceEntries))
+    props.instanceEntries
+      .filter((entry) => shouldShowInstanceBadge(entry, props.instanceEntries))
       .map((entry) => entry.instanceId),
   );
   const badgeTextByInstanceId = new Map(
-    instanceEntries
+    props.instanceEntries
       .filter((entry) => badgedInstanceIds.has(entry.instanceId))
       .map(
         (entry) =>
-          [entry.instanceId, resolveProviderInstanceInitials(entry, instanceEntries)] as const,
+          [
+            entry.instanceId,
+            resolveProviderInstanceInitials(entry, props.instanceEntries),
+          ] as const,
       ),
   );
   const modelListExtraData = {
@@ -1279,7 +1295,11 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                   ? gt`No favorites yet`
                   : workspaceModelsScanning
                     ? gt`Searching project models...`
-                    : gt`No models found`
+                    : offeredSpace !== "both" && instanceEntries.length === 0
+                      ? offeredSpace === "pool"
+                        ? gt`No pool agents here`
+                        : gt`No local agents here`
+                      : gt`No models found`
               }
               onRequestClose={onRequestClose}
               onOpenProviderSetup={onOpenProviderSetup}

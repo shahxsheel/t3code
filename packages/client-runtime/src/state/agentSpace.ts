@@ -22,7 +22,7 @@ export function resolvePoolPresence(
   if (statuses.some((status) => status !== null && status.poolId !== null && status.enabled)) {
     return "yes";
   }
-  return statuses.length === 0 || statuses.includes(null) ? "pending" : "no";
+  return statuses.includes(null) ? "pending" : "no";
 }
 
 /** The saved choice, or `both` once there is no pool to choose between. */

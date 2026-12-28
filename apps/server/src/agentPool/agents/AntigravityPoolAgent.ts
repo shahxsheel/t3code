@@ -13,6 +13,7 @@ import {
   makeAntigravityAuth,
   superviseAntigravityCodeLogin,
 } from "../../provider/AntigravityAuth.ts";
+import type { ConfinedAgent } from "../AgentSandbox.ts";
 import type { PoolAgent, PoolSignInInput } from "../PoolAgents.ts";
 import { makeConfinedSpawner } from "./confinedSpawner.ts";
 
@@ -103,6 +104,35 @@ const signIn = Effect.fn("AntigravityPoolAgent.signIn")(function* (input: PoolSi
   return controller;
 });
 
+/** AGY lists its models only to a session, and its own health check opens none. */
+const probe = Effect.fn("AntigravityPoolAgent.probe")(
+  function* (executable: string, confined: ConfinedAgent, discoverModels: boolean) {
+    if (!discoverModels) return {};
+    const { makeAntigravityAcpRuntime } = yield* Effect.promise(
+      () => import("../../provider/acp/AntigravityAcpSupport.ts"),
+    );
+    const { buildAntigravityModelsFromSession } = yield* Effect.promise(
+      () => import("../../provider/AntigravityProvider.ts"),
+    );
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const launch = confined.launch({ command: executable, args: ANTIGRAVITY_ARGS, env: {} });
+    const runtime = yield* makeAntigravityAcpRuntime({
+      cwd: launch.cwd,
+      mcpServers: [],
+      childProcessSpawner: makeConfinedSpawner(
+        spawner,
+        Effect.succeed(() => launch),
+      ),
+      spawn: { command: executable, args: ANTIGRAVITY_ARGS },
+    });
+    const { sessionSetupResult } = yield* runtime.start();
+    return { models: buildAntigravityModelsFromSession(sessionSetupResult) };
+  },
+  Effect.scoped,
+  Effect.timeout("10 seconds"),
+  Effect.orElseSucceed(() => ({})),
+);
+
 export const agent: PoolAgent = {
   name: "Antigravity",
   command: (config) =>
@@ -111,6 +141,7 @@ export const agent: PoolAgent = {
       onSome: ({ binaryPath }) => binaryPath || "agy",
     }),
   signIn,
+  probe,
   isSignedOut: ({ message }) => GOOGLE_REFUSED.test(message),
   readsFiles: false,
   start: (input) =>

@@ -260,7 +260,7 @@ function PoolMachineSection(props: {
               : {
                   problem: m(
                     msg(
-                      "Other machines can't reach this one. In Connections on it, turn on network access, Tailscale or T3 Connect.",
+                      "Other machines can't reach this one. On it, turn on network access or T3 Connect in Sharing & access, or set up Tailscale.",
                     ),
                   ),
                 })}

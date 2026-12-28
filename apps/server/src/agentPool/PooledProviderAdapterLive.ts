@@ -138,7 +138,7 @@ const runPolicy = (policy: ProviderAdapterRuntimePolicy) =>
         interactionMode: policy.interactionMode,
       })
     : Effect.fail(
-        refuse("Agents on other machines run with Full access or Ask first. Pick one of the two."),
+        refuse("Agents on other machines run with Full access or Supervised. Pick one of the two."),
       );
 
 const make = Effect.gen(function* () {

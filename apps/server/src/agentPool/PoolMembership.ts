@@ -180,6 +180,13 @@ export class PoolNoMachineOnlineError extends Schema.TaggedError<PoolNoMachineOn
 
 type PoolProofType = typeof POOL_CONNECT_JWT_TYP | typeof POOL_WELCOME_JWT_TYP;
 
+/** An agent another member shares, as last heard from it. */
+export interface PeerAgent {
+  readonly label: string;
+  readonly online: boolean;
+  readonly agent: PoolSharedAgent;
+}
+
 /**
  * The only writer of `AGENT_POOL_DRIVER` provider instances: one per shared agent of another
  * member, added and removed with the roster. The user's own fields on them are left alone.
@@ -289,13 +296,12 @@ export class PoolMembership extends Context.Service<
       readonly agents?: ReadonlyArray<PoolSharedAgent>;
     }) => Effect.Effect<void>;
     readonly reportShareableAgents: (agents: PoolStatus["shareableAgents"]) => Effect.Effect<void>;
-    readonly peerAgent: (hostedOn: ProviderInstanceHostedOn) => Effect.Effect<
-      Option.Option<{
-        readonly label: string;
-        readonly online: boolean;
-        readonly agent: PoolSharedAgent;
-      }>
-    >;
+    readonly peerAgent: (
+      hostedOn: ProviderInstanceHostedOn,
+    ) => Effect.Effect<Option.Option<PeerAgent>>;
+    readonly peerAgentChanges: (
+      hostedOn: ProviderInstanceHostedOn,
+    ) => Stream.Stream<Option.Option<PeerAgent>>;
     /**
      * `instanceId` itself while its machine is online, else one with the same driver and model on
      * another machine. Only for a new thread's first turn, and never because of usage limits.
@@ -350,6 +356,17 @@ interface View {
   /** The provider instance of each agent other members share. */
   readonly instances: ReadonlyMap<ProviderInstanceId, ProviderInstanceHostedOn>;
 }
+
+const peerAgentIn = (
+  { state, agents, online }: View,
+  { environmentId, instanceId }: ProviderInstanceHostedOn,
+): PeerAgent | null => {
+  const member = activeMember(state, environmentId);
+  const agent = agents[environmentId]?.find((held) => held.instanceId === instanceId);
+  return member === undefined || agent === undefined
+    ? null
+    : { label: member.label, online: online.has(environmentId), agent };
+};
 
 const EMPTY: View = {
   state: null,
@@ -1111,14 +1128,20 @@ const make = Effect.gen(function* () {
     reportShareableAgents: Effect.fn("PoolMembership.reportShareableAgents")(function* (shareable) {
       yield* SubscriptionRef.update(view, (current) => ({ ...current, shareable }));
     }),
-    peerAgent: Effect.fn("PoolMembership.peerAgent")(function* ({ environmentId, instanceId }) {
-      const { state, agents, online } = yield* SubscriptionRef.get(view);
-      const member = activeMember(state, environmentId);
-      const agent = agents[environmentId]?.find((held) => held.instanceId === instanceId);
-      return member === undefined || agent === undefined
-        ? Option.none()
-        : Option.some({ label: member.label, online: online.has(environmentId), agent });
+    peerAgent: Effect.fn("PoolMembership.peerAgent")(function* (hostedOn) {
+      return Option.fromNullOr(peerAgentIn(yield* SubscriptionRef.get(view), hostedOn));
     }),
+    peerAgentChanges: (hostedOn) =>
+      SubscriptionRef.changes(view).pipe(
+        Stream.map((held) => peerAgentIn(held, hostedOn)),
+        Stream.changesWith(
+          (before, after) =>
+            before?.agent === after?.agent &&
+            before?.label === after?.label &&
+            before?.online === after?.online,
+        ),
+        Stream.map(Option.fromNullOr),
+      ),
     pickOnlineInstance,
   });
 });

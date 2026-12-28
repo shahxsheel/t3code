@@ -1,0 +1,898 @@
+import {
+  PoolCallError,
+  type PoolHostRpcs,
+  type PoolRunPolicy,
+} from "@t3tools/contracts/agentPoolWire";
+import type { PoolRelativePath } from "@t3tools/contracts/agentPool";
+import type { MessageId, ProviderTurnId, RunId } from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2ProviderCapabilities,
+  OrchestrationV2ProviderSession,
+  OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
+import {
+  AGENT_POOL_DRIVER,
+  type ProviderInstanceHostedOn,
+  type ProviderInstanceId,
+} from "@t3tools/contracts/providerInstance";
+import { AcpProviderCapabilities } from "@t3tools/provider-acp/server/capabilities";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import {
+  ProviderAdapter,
+  ProviderAdapterEnsureThreadError,
+  type ProviderAdapterError,
+  type ProviderAdapterEvent,
+  ProviderAdapterEventStreamError,
+  ProviderAdapterForkThreadError,
+  ProviderAdapterInterruptError,
+  type ProviderAdapterOpenSessionInput,
+  ProviderAdapterOpenSessionError,
+  ProviderAdapterReadThreadSnapshotError,
+  ProviderAdapterResumeThreadError,
+  ProviderAdapterRollbackThreadError,
+  type ProviderAdapterRuntimePolicy,
+  ProviderAdapterRuntimeRequestResponseError,
+  type ProviderAdapterSessionRuntime,
+  ProviderAdapterSteerRunError,
+  type ProviderAdapterTurnInput,
+  ProviderAdapterTurnStartError,
+  resumeTurnInput,
+} from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import { withCommandsOnFirstUse } from "@t3tools/provider-core/server/mcpSession";
+import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { readUserLoginShell } from "@t3tools/shared/shell";
+import * as Cause from "effect/Cause";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
+import type * as RpcGroup from "effect/rpc/RpcGroup";
+import type * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+
+import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import { forkParked } from "../serverActivation.ts";
+import * as PoolConnection from "./PoolConnection.ts";
+import { type PoolProjectSession, PoolSessionEndedError } from "./PoolConnection.ts";
+import { makePoolMcpUpstreams } from "./PoolMcpUpstreams.ts";
+import * as PoolMembership from "./PoolMembership.ts";
+import { makePooledCommands } from "./pooledCommands.ts";
+import { makePooledConflicts } from "./pooledConflicts.ts";
+import * as ProjectCommandRunner from "./ProjectCommandRunner.ts";
+import * as ProjectSync from "./ProjectSync.ts";
+import { PooledProviderAdapter } from "./PooledProviderAdapter.ts";
+import { decodeProviderError, decodeProviderEvent } from "./providerWire.ts";
+
+const driver = AGENT_POOL_DRIVER;
+/** How long the host may take to stop a turn before the whole session is ended instead. */
+const STOP_TIMEOUT = "10 seconds";
+const PROBE_TIMEOUT = "5 seconds";
+const OFFLINE_STATUS = "agent-pool";
+
+type CallPayload<Tag extends RpcGroup.Rpcs<typeof PoolHostRpcs>["_tag"]> = Parameters<
+  PoolProjectSession["call"][Tag]
+>[0];
+type StartKind = CallPayload<"startTurn">["kind"];
+type TurnMessage = ProviderAdapterTurnInput["message"];
+
+interface Turn {
+  readonly input: ProviderAdapterTurnInput;
+  active: boolean;
+  completed: boolean;
+  providerTurnId: ProviderTurnId | undefined;
+  /** Of the newest row, so what the pool adds lands after it. */
+  ordinal: number;
+  /** Why the prompt's own check on this machine refused it. */
+  refusal: ProviderAdapterError | undefined;
+}
+
+interface Names {
+  readonly driver: string;
+  readonly instanceId: string;
+}
+/** Swaps one instance's driver and id for another's wherever a record names them. */
+const renamer = (from: Names, to: Names) => {
+  const swap = (key: string | undefined, value: string) => {
+    // The default instance has the same name as its driver, so only the key tells them apart.
+    if (key === "driver") return value === from.driver ? to.driver : value;
+    if (key !== "instanceId" && key !== "providerInstanceId") return value;
+    return value === from.instanceId ? to.instanceId : value;
+  };
+  const rename = (value: unknown, key?: string): unknown => {
+    if (typeof value === "string") return swap(key, value);
+    if (Array.isArray(value)) return value.map((item) => rename(item));
+    if (typeof value !== "object" || value === null) return value;
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) return value;
+    return Object.fromEntries(
+      Object.entries(value).map(([name, item]) => [name, rename(item, name)]),
+    );
+  };
+  return <Value>(value: Value) => rename(value) as Value;
+};
+
+/** What the project's machine can't pass on, whatever the agent itself supports. */
+const pooledCapabilities = (
+  capabilities: OrchestrationV2ProviderCapabilities,
+): OrchestrationV2ProviderCapabilities => ({
+  ...capabilities,
+  sessions: { ...capabilities.sessions, supportsMultipleProviderThreadsPerSession: false },
+  turns: { ...capabilities.turns, activeSteeringAcceptsAttachments: false },
+  tools: { ...capabilities.tools, supportsBackgroundWait: false },
+});
+
+const refuse = (detail: string) => new PoolCallError({ detail });
+
+const runPolicy = (policy: ProviderAdapterRuntimePolicy) =>
+  policy.runtimeMode === "full-access" || policy.runtimeMode === "approval-required"
+    ? Effect.succeed<PoolRunPolicy>({
+        runtimeMode: policy.runtimeMode,
+        interactionMode: policy.interactionMode,
+      })
+    : Effect.fail(
+        refuse("Agents on other machines run with Full access or Ask first. Pick one of the two."),
+      );
+
+const withoutAttachments = ({ attachments }: Pick<TurnMessage, "attachments">) =>
+  attachments.length === 0
+    ? Effect.void
+    : Effect.fail(refuse("Agents on other machines can't receive attachments yet."));
+
+const make = Effect.gen(function* () {
+  const connection = yield* PoolConnection.PoolConnection;
+  const membership = yield* PoolMembership.PoolMembership;
+  const sync = yield* ProjectSync.ProjectSync;
+  const runner = yield* ProjectCommandRunner.ProjectCommandRunner;
+  const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const idAllocator = yield* IdAllocator.IdAllocatorV2;
+  const random = yield* SecureRandom.SecureRandom;
+  const environment = yield* HostProcess.Environment;
+  const platform = yield* HostProcess.Platform;
+
+  const makeAdapter = Effect.fn("PooledProviderAdapter.make")(function* (options: {
+    readonly instanceId: ProviderInstanceId;
+    readonly hostedOn: ProviderInstanceHostedOn;
+  }) {
+    const { instanceId, hostedOn } = options;
+    const continuations = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+    yield* mcpSessions.showsApprovalRequests(instanceId);
+    const fromHost = renamer(hostedOn, { driver, instanceId });
+    const toHost = renamer({ driver, instanceId }, hostedOn);
+
+    const label = membership
+      .peerAgent(hostedOn)
+      .pipe(
+        Effect.map(
+          Option.match({ onNone: () => "The other machine", onSome: (peer) => peer.label }),
+        ),
+      );
+
+    const openSession = Effect.fnUntraced(function* (input: ProviderAdapterOpenSessionInput) {
+      const { threadId, providerSessionId } = input;
+      const { cwd, workspace } = input.runtimePolicy;
+      const policy = yield* runPolicy(input.runtimePolicy);
+      if (cwd === null) return yield* refuse("Agents on other machines need a project folder.");
+      if ((workspace?.extraRoots.length ?? 0) > 0) {
+        return yield* refuse("Agents on other machines can't use folders outside the project.");
+      }
+      if (platform !== "darwin" && platform !== "linux") {
+        return yield* refuse("Agents on other machines can't work on a Windows project yet.");
+      }
+      const peer = yield* label;
+      const { projectId } = yield* projections.getThread(threadId);
+      const events = yield* Queue.unbounded<
+        ProviderAdapterEvent,
+        ProviderAdapterError | Cause.Done
+      >();
+      const emit = (event: ProviderAdapterEvent) => void Queue.offerUnsafe(events, event);
+
+      let turn: Turn | undefined;
+      let policyNow = policy;
+      let connected = true;
+      let closing = false;
+      let providerSession: OrchestrationV2ProviderSession | undefined;
+
+      const explain = (error: PoolSessionEndedError) =>
+        error.reason === "disconnected"
+          ? new PoolSessionEndedError({
+              reason: error.reason,
+              detail: `The connection to ${peer} was lost, so this turn stopped. Its edits so far are in the project. Continue when ${peer} is back online.`,
+            })
+          : error;
+
+      // ── Commands, conflicts and MCP servers ────────────────────────
+
+      const project = yield* Deferred.make<ProjectSync.ProjectSide, PoolSessionEndedError>();
+      const flush = Deferred.await(project).pipe(
+        Effect.flatMap((side) => side.flush),
+        Effect.ignore,
+      );
+      const stopTurn = Effect.suspend(() => {
+        const running = turn;
+        return running?.active === true && running.providerTurnId !== undefined
+          ? interruptTurn({
+              providerThread: running.input.providerThread,
+              providerTurnId: running.providerTurnId,
+            }).pipe(Effect.ignore)
+          : Effect.void;
+      });
+      const isActive = (item: OrchestrationV2TurnItem) =>
+        turn?.active === true && turn.input.runId === item.runId;
+      const commands = yield* makePooledCommands({
+        driver,
+        providerSessionId,
+        emit,
+        isActive,
+        asksFirst: () =>
+          policyNow.runtimeMode !== "full-access" || policyNow.interactionMode === "plan",
+        stopTurn,
+        execute: (request) =>
+          runner
+            .run({
+              ...request,
+              cwd: request.cwd as PoolRelativePath | null,
+              threadId,
+              projectRoot: cwd,
+            })
+            .pipe(
+              // The agent looks at what a command did as soon as it hears that it ended.
+              Stream.mapEffect((event) =>
+                Effect.as(event.type === "exited" ? flush : Effect.void, event),
+              ),
+            ),
+      }).pipe(
+        Effect.provideService(IdAllocator.IdAllocatorV2, idAllocator),
+        Effect.provideService(SecureRandom.SecureRandom, random),
+      );
+
+      // ── What the host says ─────────────────────────────────────────
+
+      const onEvent = Effect.fnUntraced(function* (wire: Schema.Json) {
+        const event = yield* decodeProviderEvent(fromHost(wire));
+        switch (event.type) {
+          case "provider_session.updated":
+            providerSession = {
+              ...event.providerSession,
+              capabilities: pooledCapabilities(event.providerSession.capabilities),
+            };
+            return emit({ ...event, providerSession });
+          case "provider_turn.updated":
+            if (turn !== undefined && event.providerTurn.runAttemptId === turn.input.attemptId) {
+              turn.providerTurnId = event.providerTurn.id;
+            }
+            return emit(event);
+          case "turn_item.updated":
+            if (turn !== undefined && isActive(event.turnItem)) {
+              turn.ordinal = Math.max(turn.ordinal, event.turnItem.ordinal);
+            }
+            return emit(commands.show(event));
+          case "steer.updated":
+            return (yield* conflicts.onSteer(event)) ? undefined : emit(event);
+          case "turn.terminal": {
+            emit(event);
+            if (turn === undefined || event.runOrdinal !== turn.input.runOrdinal) return;
+            turn.active = false;
+            turn.completed = event.status === "completed";
+            commands.turnEnded();
+            return yield* conflicts.turnEnded(turn.completed);
+          }
+          default:
+            return emit(event);
+        }
+      });
+
+      const offers = new Map<RunId, ProviderAdapterTurnInput>();
+      const handlers = (session: PoolProjectSession): PoolConnection.PoolProjectHandlers => ({
+        receive: (message) => {
+          switch (message.type) {
+            case "provider_event":
+              return onEvent(message.event).pipe(
+                Effect.tapError((error) =>
+                  Effect.logWarning("A pooled agent's event could not be read", error),
+                ),
+                Effect.mapError(
+                  () =>
+                    new PoolSessionEndedError({
+                      reason: "failed",
+                      detail: `${peer} sent something this version of T3 Code can't read.`,
+                    }),
+                ),
+              );
+            case "mcp":
+              return Effect.sync(() => upstreams.send(message.server, message.message));
+            case "attachment":
+              return Effect.void;
+            default:
+              return Deferred.await(project).pipe(
+                Effect.flatMap((side) => side.receive(message)),
+                Effect.catchTags({
+                  ProjectSyncError: (error) =>
+                    Effect.fail(
+                      new PoolSessionEndedError({ reason: "failed", detail: error.message }),
+                    ),
+                }),
+              );
+          }
+        },
+        calls: {
+          offerPrompt: Effect.fnUntraced(function* ({ runId }) {
+            const offered = offers.get(runId);
+            yield* (offered?.onPromptOffer ?? Effect.void).pipe(
+              Effect.mapError((error) => {
+                if (turn?.input === offered && turn !== undefined) turn.refusal = error;
+                return refuse(error.message);
+              }),
+            );
+          }),
+          bareCommandSent: Effect.fnUntraced(function* ({ runId }) {
+            yield* offers.get(runId)?.bareCommand?.onSend ?? Effect.void;
+          }),
+          latestProviderTurnOrdinal: Effect.fnUntraced(function* (of) {
+            const read = turn?.input.readLatestProviderTurnOrdinal;
+            return read === undefined ? 0 : yield* read(of);
+          }),
+          requestContinuation: Effect.fnUntraced(function* ({
+            continuationId,
+            providerThreadId,
+            detail,
+            notification,
+            delivery,
+            messageId,
+            mustClaim,
+          }) {
+            const settle = (outcome: CallPayload<"settleContinuation">["outcome"]) =>
+              session.call.settleContinuation({ continuationId, outcome }).pipe(Effect.ignore);
+            yield* continuations.offer({
+              threadId,
+              providerThreadId,
+              driver,
+              detail,
+              ...(notification === undefined ? {} : { notification }),
+              ...(delivery === undefined ? {} : { delivery }),
+              ...(messageId === undefined ? {} : { messageId }),
+              dispatchIfCurrent: (dispatch) =>
+                session.call.claimContinuation({ continuationId }).pipe(
+                  Effect.orElseSucceed(() => !mustClaim),
+                  Effect.flatMap((claimed) =>
+                    claimed
+                      ? dispatch.pipe(
+                          Effect.onExit((exit) =>
+                            settle(exit._tag === "Success" ? "dispatched" : "failed"),
+                          ),
+                          Effect.asSome,
+                        )
+                      : Effect.succeedNone,
+                  ),
+                ),
+              clearIfCurrent: () => settle("cleared"),
+              onRunEndedWithoutStarting: () => settle("ended_without_starting"),
+            });
+          }),
+          findApprovalRequest: Effect.fnUntraced(function* ({ message }) {
+            return (yield* mcpSessions.findApprovalRequest(threadId, message)) ?? null;
+          }),
+          answerApprovalRequests: ({ message, approved }) =>
+            mcpSessions.answerApprovalRequests(threadId, message, approved),
+          runCommand: ({ command, cwd: folder }) => commands.run({ command, cwd: folder }),
+        },
+      });
+
+      const session = yield* connection.openSession({
+        host: hostedOn.environmentId,
+        threadId,
+        instanceId: hostedOn.instanceId,
+        projectRoot: cwd,
+        handlers,
+      });
+      yield* Effect.addFinalizer(() => Effect.sync(() => (closing = true)));
+
+      const call = <A>(
+        answer: Effect.Effect<A, PoolCallError | PoolSessionEndedError>,
+        wrap: (cause: PoolCallError | PoolSessionEndedError) => ProviderAdapterError,
+      ): Effect.Effect<A, ProviderAdapterError> =>
+        answer.pipe(
+          Effect.map(fromHost),
+          Effect.catchTags({
+            PoolSessionEndedError: (error) => Effect.fail(wrap(explain(error))),
+            PoolCallError: (error) =>
+              error.providerError === undefined
+                ? Effect.fail(wrap(error))
+                : decodeProviderError(fromHost(error.providerError), error).pipe(
+                    Effect.orElseSucceed(() => wrap(error)),
+                    Effect.flatMap(Effect.fail),
+                  ),
+          }),
+        );
+
+      const conflicts = yield* makePooledConflicts({
+        driver,
+        emit,
+        turn: () => turn,
+        steer: Effect.fnUntraced(function* (messageId: MessageId, text: string) {
+          if (turn?.providerTurnId === undefined) return false;
+          return yield* session.call
+            .steerTurn(
+              toHost({
+                runId: turn.input.runId,
+                providerThread: turn.input.providerThread,
+                providerTurnId: turn.providerTurnId,
+                message: {
+                  messageId,
+                  text,
+                  attachments: [],
+                  createdBy: "agent" as const,
+                  creationSource: "server" as const,
+                },
+              }),
+            )
+            .pipe(
+              Effect.as(true),
+              Effect.orElseSucceed(() => false),
+            );
+        }),
+        // A turn the user stopped, or that failed, isn't started again behind their back.
+        continueWith: (text) =>
+          Effect.suspend(() =>
+            turn?.completed === true
+              ? continuations.offer({
+                  threadId,
+                  providerThreadId: turn.input.providerThread.id,
+                  driver,
+                  detail: text,
+                  delivery: "message_text",
+                })
+              : Effect.void,
+          ),
+      }).pipe(Effect.provideService(SecureRandom.SecureRandom, random));
+
+      const credential = yield* mcpSessions.read(threadId);
+      const shared = yield* membership.mcpServers.pipe(Effect.orElseSucceed(() => []));
+      const relayed = yield* withCommandsOnFirstUse(
+        credential === undefined
+          ? undefined
+          : {
+              ...credential,
+              tools: {
+                servers: shared.map(({ name, transport }) => ({ name, transport })),
+                disabledSkills: [],
+                fingerprint: "",
+              },
+            },
+        { agent: driver, cwd, environment },
+      );
+      const upstreams = yield* makePoolMcpUpstreams({
+        servers:
+          credential === undefined
+            ? []
+            : [
+                {
+                  name: "t3-code",
+                  transport: {
+                    type: "http",
+                    url: credential.endpoint,
+                    headers: [
+                      {
+                        name: "Authorization",
+                        value: credential.authorizationHeader,
+                        sensitive: true,
+                      },
+                    ],
+                  },
+                },
+                ...(relayed?.tools?.servers ?? []).filter(({ name }) => name !== "t3-code"),
+              ],
+        reply: (server, message) =>
+          session.send({ type: "mcp", server, message }).pipe(Effect.ignore),
+      });
+
+      const side = yield* sync
+        .attachProject({ session, projectId, projectRoot: cwd })
+        .pipe(
+          Effect.tapError(() =>
+            Deferred.fail(project, new PoolSessionEndedError({ reason: "failed" })),
+          ),
+        );
+      yield* conflicts.follow(side.conflicts).pipe(Effect.forkScoped);
+      yield* Deferred.succeed(project, side);
+
+      // ── The session ────────────────────────────────────────────────
+
+      const opened = yield* session.call
+        .openSession(
+          toHost({
+            providerSessionId,
+            modelSelection: input.modelSelection,
+            policy,
+            project: {
+              os: platform,
+              shell: environment.SHELL?.trim() || readUserLoginShell() || "/bin/sh",
+            },
+            mcpServers: upstreams.names,
+            mcpCapabilities: [...(credential?.capabilities ?? [])],
+            promptSuggestions:
+              input.initialTurnAllowsPromptSuggestions === true &&
+              (yield* input.promptSuggestions ?? Effect.succeed(false)),
+            resumeFromSession: input.resumeFromSession,
+            initialNativeThreadId: input.initialNativeThreadId,
+          }),
+        )
+        .pipe(Effect.map(fromHost));
+      providerSession = {
+        ...opened.providerSession,
+        cwd,
+        capabilities: pooledCapabilities(opened.providerSession.capabilities),
+      };
+
+      /** Ends the events, which makes the orchestrator end the run and close the session. */
+      const lose = Effect.fnUntraced(function* (error: PoolSessionEndedError) {
+        if (closing) return;
+        if (turn?.active === true || providerSession === undefined) {
+          return void Queue.failCauseUnsafe(
+            events,
+            Cause.fail(
+              new ProviderAdapterEventStreamError({ driver, providerSessionId, cause: error }),
+            ),
+          );
+        }
+        emit({
+          type: "provider_session.updated",
+          driver,
+          providerSession: {
+            ...providerSession,
+            status: "stopped",
+            extensionStatuses: [],
+            updatedAt: yield* DateTime.now,
+          },
+        });
+        Queue.endUnsafe(events);
+      });
+      yield* session.ended.pipe(
+        Effect.flatMap((error) => lose(explain(error))),
+        Effect.forkScoped,
+      );
+      yield* session.connected.pipe(
+        Stream.changes,
+        Stream.runForEach((now) =>
+          Effect.gen(function* () {
+            const changed = connected !== now;
+            connected = now;
+            if (!changed || providerSession === undefined) return;
+            const { extensionStatuses = [] } = providerSession;
+            const others = extensionStatuses.filter(({ key }) => key !== OFFLINE_STATUS);
+            providerSession = {
+              ...providerSession,
+              extensionStatuses: now
+                ? others
+                : [...others, { key: OFFLINE_STATUS, text: `${peer} is offline. Waiting for it.` }],
+              updatedAt: yield* DateTime.now,
+            };
+            emit({ type: "provider_session.updated", driver, providerSession });
+          }),
+        ),
+        Effect.forkScoped,
+      );
+
+      const startTurn = (kind: StartKind) =>
+        Effect.fnUntraced(function* (start: ProviderAdapterTurnInput) {
+          const { providerThread, runId } = start;
+          const failed = (cause: { readonly message: string }) =>
+            new ProviderAdapterTurnStartError({
+              driver,
+              threadId,
+              providerThreadId: providerThread.id,
+              runId,
+              cause,
+            });
+          policyNow = yield* runPolicy(start.runtimePolicy).pipe(Effect.mapError(failed));
+          yield* withoutAttachments(start.message).pipe(Effect.mapError(failed));
+          const started: Turn = {
+            input: start,
+            active: true,
+            completed: false,
+            providerTurnId: undefined,
+            ordinal: 0,
+            refusal: undefined,
+          };
+          turn = started;
+          offers.set(runId, start);
+          yield* side.beforeTurn.pipe(
+            Effect.mapError((error) =>
+              failed(error._tag === "PoolSessionEndedError" ? explain(error) : error),
+            ),
+            Effect.andThen(
+              call(
+                session.call.startTurn(
+                  toHost({
+                    kind,
+                    agentFeedback: start.agentFeedback,
+                    appThread: start.appThread,
+                    runId,
+                    runOrdinal: start.runOrdinal,
+                    nativeThreadHasTurns: start.nativeThreadHasTurns,
+                    providerTurnOrdinal: start.providerTurnOrdinal,
+                    restartContinuationOfRunId: start.restartContinuationOfRunId,
+                    attemptId: start.attemptId,
+                    rootNodeId: start.rootNodeId,
+                    providerThread,
+                    message: start.message,
+                    inlineContextLength: start.inlineContextLength,
+                    awaitsPromptOffer: start.onPromptOffer !== undefined,
+                    bareCommand: start.bareCommand?.text,
+                    modelSelection: start.modelSelection,
+                    policy: policyNow,
+                    appContext: start.appContext,
+                  }),
+                ),
+                failed,
+              ),
+            ),
+            Effect.mapError((error) => started.refusal ?? error),
+            Effect.onError(() => Effect.sync(() => (started.active = false))),
+            Effect.ensuring(Effect.sync(() => offers.delete(runId))),
+          );
+        });
+
+      const interruptTurn: ProviderAdapterSessionRuntime["interruptTurn"] = Effect.fnUntraced(
+        function* (interrupt) {
+          const stopping = turn;
+          const stopped = connected
+            ? yield* call(
+                session.call.interruptTurn(toHost(interrupt)),
+                (cause) =>
+                  new ProviderAdapterInterruptError({
+                    driver,
+                    providerThreadId: interrupt.providerThread.id,
+                    providerTurnId: interrupt.providerTurnId,
+                    cause,
+                  }),
+              ).pipe(Effect.timeoutOption(STOP_TIMEOUT))
+            : Option.none();
+          if (Option.isSome(stopped) || stopping?.active !== true) return;
+          // The host can't be asked. Ending the session stops the agent as soon as it can hear it.
+          stopping.active = false;
+          emit({
+            type: "turn.terminal",
+            driver,
+            providerThreadId: interrupt.providerThread.id,
+            providerTurnId: interrupt.providerTurnId,
+            runOrdinal: stopping.input.runOrdinal,
+            status: "interrupted",
+            failure: null,
+            threadDisposition: "reusable",
+          });
+          yield* lose(new PoolSessionEndedError({ reason: "ended" }));
+        },
+      );
+
+      type Snapshot = Effect.Success<ReturnType<PoolProjectSession["call"]["readThreadSnapshot"]>>;
+      const snapshot = ({ reasoningMessageIds, ...read }: Snapshot) => ({
+        ...read,
+        ...(reasoningMessageIds === undefined ? {} : { reasoningMessageIds }),
+      });
+      const probe = (asked: CallPayload<"hasPendingBackgroundWork">) =>
+        Effect.suspend(() =>
+          connected
+            ? session.call.hasPendingBackgroundWork(toHost(asked)).pipe(
+                Effect.timeout(PROBE_TIMEOUT),
+                Effect.orElseSucceed(() => false),
+              )
+            : // It may well: the session waits for the host to come back.
+              Effect.succeed(true),
+        );
+
+      const runtime: ProviderAdapterSessionRuntime = {
+        instanceId,
+        driver,
+        providerSessionId,
+        providerSession,
+        events: Stream.fromQueue(events),
+        ...(opened.canResumeAfterRestart === undefined
+          ? {}
+          : { canResumeAfterRestart: opened.canResumeAfterRestart }),
+        // Commands run here and end with the session, as the agent's own background work does.
+        backgroundTasksEndWithProcess: true,
+        ...(opened.closeSessionOnStop === undefined ? {} : { closeSessionOnStop: true }),
+        ...(opened.compactionRequiresUnpinnedHead === undefined
+          ? {}
+          : { compactionRequiresUnpinnedHead: opened.compactionRequiresUnpinnedHead }),
+        ...(opened.prefersMessageReferences === undefined
+          ? {}
+          : { prefersMessageReferences: opened.prefersMessageReferences }),
+        ...(opened.reportsSteerAcceptance === undefined
+          ? {}
+          : { reportsSteerAcceptance: opened.reportsSteerAcceptance }),
+        hasPendingBackgroundWork: probe({}),
+        hasPendingBackgroundWorkForThread: (providerThread, probeOptions) =>
+          probe({ providerThread, includeSubagents: probeOptions?.includeSubagents }),
+        hasRunningDetachedCommand: Effect.sync(commands.isRunning),
+        ensureThread: Effect.fnUntraced(function* (ensure) {
+          const wrap = (cause: PoolCallError | PoolSessionEndedError) =>
+            new ProviderAdapterEnsureThreadError({ driver, threadId, cause });
+          const allowed = yield* runPolicy(ensure.runtimePolicy).pipe(Effect.mapError(wrap));
+          return yield* call(
+            session.call.ensureThread(
+              toHost({
+                title: ensure.title,
+                modelSelection: ensure.modelSelection,
+                policy: allowed,
+                existingProviderThread: ensure.existingProviderThread,
+                forceNewNativeThread: ensure.forceNewNativeThread,
+              }),
+            ),
+            wrap,
+          );
+        }),
+        resumeThread: Effect.fnUntraced(function* (resume) {
+          const wrap = (cause: PoolCallError | PoolSessionEndedError) =>
+            new ProviderAdapterResumeThreadError({
+              driver,
+              providerSessionId,
+              providerThreadId: resume.providerThread.id,
+              cause,
+            });
+          const allowed =
+            resume.runtimePolicy === undefined
+              ? undefined
+              : yield* runPolicy(resume.runtimePolicy).pipe(Effect.mapError(wrap));
+          return yield* call(
+            session.call.resumeThread(
+              toHost({
+                providerThread: resume.providerThread,
+                modelSelection: resume.modelSelection,
+                policy: allowed,
+                restartContinuationRunId: resume.restartContinuationRunId,
+              }),
+            ),
+            wrap,
+          );
+        }),
+        startTurn: startTurn("start"),
+        ...(opened.supportsResumeTurn
+          ? { resumeTurn: (resume) => startTurn("resume")(resumeTurnInput(resume)) }
+          : {}),
+        ...(opened.supportsCompaction ? { compactThread: startTurn("compact") } : {}),
+        steerTurn: Effect.fnUntraced(function* (steer) {
+          const { runId, providerThread, providerTurnId, message } = steer;
+          const wrap = (cause: PoolCallError | PoolSessionEndedError) =>
+            new ProviderAdapterSteerRunError({
+              driver,
+              providerThreadId: providerThread.id,
+              providerTurnId,
+              cause,
+            });
+          yield* withoutAttachments(message).pipe(Effect.mapError(wrap));
+          yield* call(
+            session.call.steerTurn(
+              toHost({
+                runId,
+                providerThread,
+                providerTurnId,
+                message,
+                modelSelection: steer.modelSelection,
+                appContext: steer.appContext,
+                requeuedIfUnread: steer.requeuedIfUnread,
+              }),
+            ),
+            wrap,
+          );
+        }),
+        interruptTurn,
+        respondToRuntimeRequest: (response) =>
+          response.decision !== undefined && commands.answer(response.requestId, response.decision)
+            ? Effect.void
+            : call(
+                session.call.respondToRuntimeRequest(response),
+                (cause) =>
+                  new ProviderAdapterRuntimeRequestResponseError({
+                    driver,
+                    requestId: response.requestId,
+                    cause,
+                  }),
+              ),
+        readThreadSnapshot: ({ providerThread }) =>
+          call(
+            session.call.readThreadSnapshot(toHost({ providerThread })),
+            (cause) =>
+              new ProviderAdapterReadThreadSnapshotError({
+                driver,
+                providerThreadId: providerThread.id,
+                cause,
+              }),
+          ).pipe(Effect.map(snapshot)),
+        rollbackThread: (rollback) =>
+          call(
+            session.call.rollbackThread(toHost(rollback)),
+            (cause) =>
+              new ProviderAdapterRollbackThreadError({
+                driver,
+                providerThreadId: rollback.providerThread.id,
+                checkpointId: rollback.target.checkpointId,
+                cause,
+              }),
+          ).pipe(Effect.map(snapshot)),
+        forkThread: ({ sourceProviderThread }) =>
+          Effect.fail(
+            new ProviderAdapterForkThreadError({
+              driver,
+              providerThreadId: sourceProviderThread.id,
+              cause: refuse("Forking isn't supported for agents on other machines."),
+            }),
+          ),
+      };
+      return runtime;
+    });
+
+    return ProviderAdapter.of({
+      instanceId,
+      driver,
+      getCapabilities: Effect.fn("PooledProviderAdapter.getCapabilities")(function* () {
+        const peer = yield* membership.peerAgent(hostedOn);
+        // An agent that is signed out isn't announced. No session opens with these: trying to is
+        // what tells the user why.
+        return pooledCapabilities(
+          Option.isSome(peer) ? peer.value.agent.capabilities : AcpProviderCapabilities,
+        );
+      }),
+      planSelectionTransition: Effect.fn("PooledProviderAdapter.planSelectionTransition")(() =>
+        Effect.succeed(turnScopedSelectionTransition()),
+      ),
+      openSession: Effect.fn("PooledProviderAdapter.openSession")((input) =>
+        openSession(input).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderAdapterOpenSessionError({
+                driver,
+                providerSessionId: input.providerSessionId,
+                cause,
+              }),
+          ),
+        ),
+      ),
+    });
+  });
+
+  return PooledProviderAdapter.of({ make: makeAdapter });
+});
+
+export const layer = Layer.effect(PooledProviderAdapter, make);
+
+/** While in a pool, has the other machines drop their copies for threads nobody will reopen soon. */
+export const layerCopyCleanup = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const connection = yield* PoolConnection.PoolConnection;
+    const membership = yield* PoolMembership.PoolMembership;
+    const events = yield* EventSink.EventSinkV2;
+    const discardFrom = Effect.fnUntraced(function* (
+      eventType: "thread.archived" | "thread.deleted",
+    ) {
+      const afterSequence = yield* events.latestSequence();
+      yield* events
+        .stream({ eventType, afterSequence })
+        .pipe(Stream.runForEach(({ event }) => connection.discardCopies(event.threadId)));
+    });
+    const discarding = Effect.all([discardFrom("thread.archived"), discardFrom("thread.deleted")], {
+      concurrency: "unbounded",
+      discard: true,
+    }).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("agent pool copies are left to expire", { cause: error }),
+      ),
+    );
+    yield* forkParked(
+      membership.stateChanges.pipe(
+        Stream.map(Option.isSome),
+        Stream.changes,
+        Stream.switchMap((joined) => (joined ? Stream.fromEffect(discarding) : Stream.empty)),
+        Stream.runDrain,
+      ),
+    );
+  }),
+);

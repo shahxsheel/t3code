@@ -75,5 +75,35 @@ export function createAgentPoolEnvironmentAtoms<R, E>(
       scheduler,
       concurrency,
     }),
+    /** Signing an agent in for the pool. Works like `providerAuthState` and its commands. */
+    authState: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+      label: "environment-data:agent-pool:auth-state",
+      tag: WS_METHODS.agentPoolAuthSubscribe,
+      idleTtlMs: 0,
+    }),
+    startAuth: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:agent-pool:auth-start",
+      tag: WS_METHODS.agentPoolAuthStart,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input]),
+      },
+    }),
+    respondAuth: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:agent-pool:auth-respond",
+      tag: WS_METHODS.agentPoolAuthRespond,
+    }),
+    completeAuth: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:agent-pool:auth-complete",
+      tag: WS_METHODS.agentPoolAuthComplete,
+    }),
+    cancelAuth: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:agent-pool:auth-cancel",
+      tag: WS_METHODS.agentPoolAuthCancel,
+    }),
+    signOut: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:agent-pool:auth-logout",
+      tag: WS_METHODS.agentPoolAuthLogout,
+    }),
   };
 }

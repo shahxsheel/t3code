@@ -233,13 +233,21 @@ export const PoolStatus = Schema.Struct({
       sharedModels: Schema.Array(PoolSharedModel),
     }),
   ),
-  /** This machine's signed-in agents, with why one can't be shared or what to set up first. */
+  /**
+   * This machine's agents, with why one can't be shared or what to set up first. The pool has its
+   * own sign-in per agent: `signed_out` is about that one, never about the user's own login.
+   */
   shareableAgents: Schema.Array(
     Schema.Struct({
       instanceId: ProviderInstanceId,
       blockedBy: Schema.NullOr(
         Schema.Struct({
-          reason: Schema.Literals(["agent_not_supported", "sandbox_setup", "platform"]),
+          reason: Schema.Literals([
+            "agent_not_supported",
+            "sandbox_setup",
+            "platform",
+            "signed_out",
+          ]),
           message: TrimmedNonEmptyString,
         }),
       ),

@@ -78,6 +78,14 @@ model.
   may edit the setup, so a server that starts a program runs on a machine only after its user approved
   that exact definition there. Versions order edits but can't be trusted to keep a removed machine out,
   because it can claim any version: only accepting an invite raises a member's generation.
+- **A pooled agent never shares anything with the user's own agent.** It runs for another machine's
+  thread, so the user signs it in once more for the pool, and its login and saved sessions live under
+  T3's state directory. In the user's own agent folder it could plant a file their normal sessions
+  later run. Two things it touches stay hostile: the project's own agent settings, which could send
+  the login to another address, so
+  [`ClaudePoolAdapter`](../../apps/server/src/agentPool/agents/ClaudePoolAdapter.ts) pins those that
+  matter above them, and the saved sessions it writes, which T3 reads only through
+  [`savedSessions`](../../apps/server/src/agentPool/agents/savedSessions.ts). A new agent needs both.
 - **Local MCP commands belong to one provider session.** Only its current credential can use its
   gateway routes. Worktrees of the same project share discovery replies on disk. Keep credentials,
   command arguments and environment settings out of those files.

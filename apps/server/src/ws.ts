@@ -147,6 +147,7 @@ import { CanRememberProjectApproval } from "./orchestration-v2/CommandPolicy.ts"
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
 import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
+import * as PoolLogins from "./agentPool/PoolLogins.ts";
 import * as PoolMembership from "./agentPool/PoolMembership.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
@@ -3557,6 +3558,7 @@ const layerWsRpc = (
         const databaseStorage = yield* DatabaseStorage.DatabaseStorage;
         const serverSettings = yield* ServerSettings.ServerSettingsService;
         const poolMembership = yield* PoolMembership.PoolMembership;
+        const poolLogins = yield* PoolLogins.PoolLogins;
         const peerLinks = yield* PeerLinks.PeerLinks;
         const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
         const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
@@ -4446,6 +4448,14 @@ const layerWsRpc = (
             poolMembership
               .approveServer(input)
               .pipe(Effect.mapError(PoolMembership.toRequestError)),
+          [WS_METHODS.agentPoolAuthStart]: (input) => poolLogins.start(input, currentSessionId),
+          [WS_METHODS.agentPoolAuthRespond]: (input) => poolLogins.respond(input, currentSessionId),
+          [WS_METHODS.agentPoolAuthComplete]: (input) =>
+            poolLogins.complete(input, currentSessionId),
+          [WS_METHODS.agentPoolAuthCancel]: (input) => poolLogins.cancel(input, currentSessionId),
+          [WS_METHODS.agentPoolAuthLogout]: ({ instanceId }) => poolLogins.logout(instanceId),
+          [WS_METHODS.agentPoolAuthSubscribe]: ({ instanceId }) =>
+            poolLogins.subscribe(instanceId, currentSessionId),
           [WS_METHODS.peerLinksAnswerRequest]: (input) =>
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
               Effect.andThen(peerLinkRequests.answer(input)),
@@ -5359,6 +5369,7 @@ export const layer = Layer.unwrap(
     const issueTrackers = yield* IssueTrackerConnections.IssueTrackerConnections;
     const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
     const poolMembership = yield* PoolMembership.PoolMembership;
+    const poolLogins = yield* PoolLogins.PoolLogins;
     const peerLinks = yield* PeerLinks.PeerLinks;
     const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
@@ -5414,6 +5425,7 @@ export const layer = Layer.unwrap(
                 Layer.mergeAll(
                   Layer.succeed(PeerLinks.PeerLinks, peerLinks),
                   Layer.succeed(PoolMembership.PoolMembership, poolMembership),
+                  Layer.succeed(PoolLogins.PoolLogins, poolLogins),
                 ),
               ),
               Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),

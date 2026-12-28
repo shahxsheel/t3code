@@ -122,6 +122,11 @@ export interface PoolSession<Outgoing, Calls> {
   readonly ended: Effect.Effect<PoolSessionEndedError>;
 }
 
+/** Ends a session on both machines with a reason, dropping what isn't handled yet. */
+export interface PoolSessionEnder {
+  readonly end: (error: PoolSessionEndedError) => Effect.Effect<void>;
+}
+
 export type PoolProjectSession = PoolSession<
   PoolToHost,
   RpcClient.FromGroup<typeof PoolHostRpcs, PoolSessionEndedError>
@@ -178,11 +183,8 @@ export class PoolConnection extends Context.Service<
       | ManagedPolicyRefusedError,
       Scope.Scope
     >;
-    /** A. Best effort: a host that is offline drops the copy when it expires. */
-    readonly discardCopy: (input: {
-      readonly host: EnvironmentId;
-      readonly threadId: ThreadId;
-    }) => Effect.Effect<void>;
+    /** A. Best effort: a host that is offline drops its copy when it expires. */
+    readonly discardCopies: (threadId: ThreadId) => Effect.Effect<void>;
 
     /** B. Runs one caller's socket until it closes or the caller leaves the pool. */
     readonly serve: (input: {
@@ -194,7 +196,7 @@ export class PoolConnection extends Context.Service<
     readonly host: (input: {
       readonly open: (
         request: PoolSessionRequest,
-        session: PoolHostSession,
+        session: PoolHostSession & PoolSessionEnder,
       ) => Effect.Effect<PoolHostHandlers, PoolSessionEndedError, Scope.Scope>;
       readonly discardCopy: (input: {
         readonly project: EnvironmentId;
@@ -945,10 +947,11 @@ const make = Effect.gen(function* () {
 
   return PoolConnection.of({
     openSession,
-    discardCopy: Effect.fn("PoolConnection.discardCopy")(function* ({ host, threadId }) {
-      yield* Effect.sync(() =>
-        hosts.get(host)?.link?.send(encodeToHost({ type: "discard_copy", threadId })),
-      );
+    discardCopies: Effect.fn("PoolConnection.discardCopies")(function* (threadId) {
+      yield* Effect.sync(() => {
+        const frame = encodeToHost({ type: "discard_copy", threadId });
+        for (const host of hosts.values()) host.link?.send(frame);
+      });
     }),
     serve,
     host: Effect.fn("PoolConnection.host")(function* (input) {

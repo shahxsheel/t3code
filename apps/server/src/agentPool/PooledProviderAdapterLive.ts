@@ -8,6 +8,7 @@ import {
   type MessageId,
   type ProviderTurnId,
   type RunId,
+  type ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import type {
@@ -140,6 +141,16 @@ const pooledCapabilities = (
   tools: { ...capabilities.tools, supportsBackgroundWait: false },
 });
 
+/** Why a file the user expects the agent to see isn't synced. Other reasons pass by themselves. */
+const LEFT_OUT_LABELS: Partial<Record<ProjectSync.ProjectSyncLeftOut["reason"], string>> = {
+  too_large: "too large",
+  unreadable: "can't be read",
+  not_a_file: "not a regular file",
+  unsupported_name: "unsupported name",
+  nested_repository: "repository Git can't list",
+};
+const LEFT_OUT_LINES = 5;
+
 const refuse = (detail: string) => new PoolCallError({ detail });
 
 const runPolicy = (policy: ProviderAdapterRuntimePolicy) =>
@@ -164,6 +175,8 @@ const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const environment = yield* HostProcess.Environment;
   const platform = yield* HostProcess.Platform;
+  /** Kept past a session's end, so a reopened thread doesn't list the same files again. */
+  const reportedLeftOut = new Map<ThreadId, Set<string>>();
 
   const makeAdapter = Effect.fn("PooledProviderAdapter.make")(function* (options: {
     readonly instanceId: ProviderInstanceId;
@@ -590,6 +603,28 @@ const make = Effect.gen(function* () {
         });
       });
 
+      /** Names the files the agent doesn't get, each once per thread. */
+      const reportLeftOut = Effect.fnUntraced(function* (side: ProjectSync.ProjectSide) {
+        const reported = reportedLeftOut.get(threadId) ?? new Set<string>();
+        const lines = (yield* side.leftOut).flatMap(({ path, reason }) => {
+          const label = LEFT_OUT_LABELS[reason];
+          if (label === undefined || reported.has(path)) return [];
+          reported.add(path);
+          return [`${path}: ${label}`];
+        });
+        if (lines.length === 0) return;
+        reportedLeftOut.set(threadId, reported);
+        const more = lines.length - LEFT_OUT_LINES;
+        yield* notice(
+          "warning",
+          [
+            "Not sent to the agent:",
+            ...lines.slice(0, LEFT_OUT_LINES),
+            ...(more > 0 ? [`and ${more} more`] : []),
+          ].join("\n"),
+        );
+      });
+
       /** Ends the events, which makes the orchestrator end the run and close the session. */
       const lose = Effect.fnUntraced(function* (error: PoolSessionEndedError) {
         if (closing) return;
@@ -667,6 +702,7 @@ const make = Effect.gen(function* () {
               PoolSessionEndedError: (error) => Effect.flatMap(explain(error), Effect.fail),
             }),
             Effect.mapError(failed),
+            Effect.andThen(reportLeftOut(side)),
             Effect.andThen(
               call(
                 session.call.startTurn(

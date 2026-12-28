@@ -117,6 +117,40 @@ const withoutPartialPaths = (event: ProviderAdapterEvent, paths: PoolPaths) => {
   };
 };
 
+/** Why a session ended, as the project's machine may read it. */
+const hidingEnd = ({ reason, detail }: PoolSessionEndedError, paths: PoolPaths) =>
+  new PoolSessionEndedError({
+    reason,
+    ...(detail === undefined ? {} : { detail: paths.toProject(detail) }),
+  });
+
+/** An error or a defect of a call, as the project's machine may read it. */
+const hidingFailures = (calls: PoolHostHandlers["calls"], paths: () => PoolPaths) =>
+  Object.fromEntries(
+    Object.entries(calls).map(([name, call]) => [
+      name,
+      (...args: ReadonlyArray<never>) =>
+        (call as (...args: ReadonlyArray<never>) => Effect.Effect<unknown, PoolCallError>)(
+          ...args,
+        ).pipe(
+          Effect.mapError(
+            ({ detail, providerError }) =>
+              new PoolCallError({
+                detail: paths().toProject(detail).slice(0, 2_000),
+                ...(providerError === undefined
+                  ? {}
+                  : { providerError: paths().toProject(providerError) }),
+              }),
+          ),
+          Effect.catchDefect((defect) =>
+            Effect.logError("A pooled agent's call failed", defect).pipe(
+              Effect.andThen(Effect.die(paths().toProject(String(defect)))),
+            ),
+          ),
+        ),
+    ]),
+  ) as PoolHostHandlers["calls"];
+
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig;
   const store = makeAttachmentStore(config.stateDir);
@@ -176,8 +210,14 @@ const make = Effect.gen(function* () {
   });
 
   const open: PoolAgentHost["Service"]["open"] = Effect.fn("PoolAgentHost.open")(
-    function* (request, session) {
-      const { instanceId, threadId } = request;
+    function* (request, peerSession) {
+      const { instanceId, threadId, projectRoot } = request;
+      const folders = sandbox.privateFolders;
+      let paths = makePoolPaths({ projectRoot, folders });
+      const session = {
+        ...peerSession,
+        end: (error: PoolSessionEndedError) => peerSession.end(hidingEnd(error, paths)),
+      };
       const scope = yield* Effect.scope;
       const member = yield* self;
       const resolved = yield* logins.resolve(instanceId);
@@ -203,7 +243,7 @@ const make = Effect.gen(function* () {
 
       const failed = (error: { readonly message: string }) => ended("failed", error.message);
       const copy = yield* sync.attachCopy(session).pipe(Effect.mapError(failed));
-      const paths = makePoolPaths({ copyRoot: copy.root, projectRoot: request.projectRoot });
+      paths = makePoolPaths({ projectRoot, copyRoot: copy.root, folders });
       const flush = copy.flush.pipe(
         Effect.catchTags({
           ProjectSyncError: (error) =>
@@ -325,6 +365,10 @@ const make = Effect.gen(function* () {
       // ── Events ─────────────────────────────────────────────────────
 
       const sendEvent = Effect.fnUntraced(function* (event: ProviderAdapterEvent) {
+        // Answers come back under the questions as the other machine read them.
+        if (event.type === "turn_item.updated" && event.turnItem.type === "user_input_request") {
+          paths.keep(event.turnItem.questions);
+        }
         const encoded = yield* encodeProviderEvent(withoutPartialPaths(event, paths));
         yield* session.send({ type: "provider_event", event: paths.toProject(encoded) });
       });
@@ -445,14 +489,20 @@ const make = Effect.gen(function* () {
           McpProviderSessions.McpProviderSessions.of({
             ...own,
             findApprovalRequest: Effect.fnUntraced(function* (thread, message) {
-              return yield* session.call.findApprovalRequest({ threadId: thread, message }).pipe(
-                Effect.map((found) => (found === null ? undefined : withoutUndefined(found))),
-                Effect.orElseSucceed(() => undefined),
-              );
+              return yield* session.call
+                .findApprovalRequest({ threadId: thread, message: paths.toProject(message) })
+                .pipe(
+                  Effect.map((found) => (found === null ? undefined : withoutUndefined(found))),
+                  Effect.orElseSucceed(() => undefined),
+                );
             }),
             answerApprovalRequests: Effect.fnUntraced(function* (thread, message, approved) {
               yield* session.call
-                .answerApprovalRequests({ threadId: thread, message, approved })
+                .answerApprovalRequests({
+                  threadId: thread,
+                  message: paths.toProject(message),
+                  approved,
+                })
                 .pipe(Effect.ignore);
             }),
           }),
@@ -688,8 +738,8 @@ const make = Effect.gen(function* () {
                 ) ?? Effect.succeed(false)),
           ),
       };
-      return {
-        calls,
+      const handlers: PoolHostHandlers = {
+        calls: hidingFailures(calls, () => paths),
         receive: (message) => {
           if (message.type === "attachment")
             return attachments.receive(message).pipe(Effect.mapError(failed));
@@ -706,7 +756,25 @@ const make = Effect.gen(function* () {
           });
         },
       };
+      return {
+        ...handlers,
+        receive: (message: Parameters<typeof handlers.receive>[0]) =>
+          handlers.receive(message).pipe(Effect.mapError((error) => hidingEnd(error, paths))),
+      };
     },
+    (effect, request) =>
+      effect.pipe(
+        // Opening can fail before there is a copy, so this hides the folders by themselves.
+        Effect.mapError((error) =>
+          hidingEnd(
+            error,
+            makePoolPaths({
+              projectRoot: request.projectRoot,
+              folders: sandbox.privateFolders,
+            }),
+          ),
+        ),
+      ),
   );
 
   // ── Announcing ───────────────────────────────────────────────────

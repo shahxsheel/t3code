@@ -97,6 +97,7 @@ export const AgentPoolDriver: ProviderDriver<AgentPoolInstanceConfig, AgentPoolD
         status: enabled ? (online ? provider.status : "error") : "disabled",
         message: online ? provider.message : `${label} is offline.`,
         models: provider.models,
+        usageLimits: provider.usageLimits,
         subProviders: provider.subProviders,
         hostedOn: { ...hostedOn, label, online },
       } satisfies ServerProvider;

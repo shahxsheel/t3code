@@ -7,12 +7,16 @@ import {
   type ProviderAuthState,
   ProviderSetupError,
 } from "@t3tools/contracts/providerSetup";
-import type { ServerProviderModel } from "@t3tools/contracts/server";
+import {
+  type ServerProviderUsageLimits,
+  ServerProviderUsageWindow,
+} from "@t3tools/contracts/providerUsageLimits";
 import { resolveProviderInstanceEnabled } from "@t3tools/contracts/settings";
 import type { ProviderAuthController } from "@t3tools/provider-core/server/auth";
 import { withVendorCliInstallPath } from "@t3tools/provider-core/server/instanceEnvironment";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { applyUsageLimitsUpdate } from "@t3tools/provider-core/server/usageLimits";
 import { resolveCommandPath } from "@t3tools/shared/shell";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -21,6 +25,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
@@ -34,6 +39,8 @@ import { AgentSandbox, claudeTokenSecret } from "./AgentSandbox.ts";
 import {
   type PoolAgent,
   type PoolAgentInstance,
+  type PoolAgentSnapshot,
+  type PoolAgentStart,
   poolAgentFor,
   type PoolSignInEnv,
 } from "./PoolAgents.ts";
@@ -74,10 +81,21 @@ export class PoolLogins extends Context.Service<
     readonly reportExpired: (instanceId: ProviderInstanceId) => Effect.Effect<void>;
     readonly isExpired: (instanceId: ProviderInstanceId) => Effect.Effect<boolean>;
     readonly changes: Stream.Stream<void>;
-    readonly discoverModels: (
+    /** Asks the agent about the pool's account. Its limits are kept here, its models returned. */
+    readonly probe: (
       resolved: ResolvedPoolInstance,
       program: string,
-    ) => Effect.Effect<ReadonlyArray<ServerProviderModel>>;
+      discoverModels: boolean,
+    ) => Effect.Effect<PoolAgentSnapshot["models"]>;
+    /** The limits of the account the pool is signed in to, never of the user's own. */
+    readonly usageLimits: (
+      instanceId: ProviderInstanceId,
+    ) => Effect.Effect<ServerProviderUsageLimits | undefined>;
+    /** Takes reports for the sign-in there is now, and drops them once it changes. */
+    readonly usageReporter: (
+      instanceId: ProviderInstanceId,
+    ) => Effect.Effect<PoolAgentStart["onUsageLimits"]>;
+    readonly usageChanges: Stream.Stream<void>;
 
     readonly start: (
       input: ProviderAuthStartInput,
@@ -105,6 +123,8 @@ export class PoolLogins extends Context.Service<
   }
 >()("t3/agentPool/PoolLogins") {}
 
+const sameWindows = Schema.toEquivalence(Schema.Array(ServerProviderUsageWindow));
+
 const make = Effect.gen(function* () {
   const membership = yield* PoolMembership.PoolMembership;
   const settings = yield* ServerSettings.ServerSettingsService;
@@ -121,6 +141,31 @@ const make = Effect.gen(function* () {
   const revision = yield* SubscriptionRef.make(0);
   const changed = SubscriptionRef.update(revision, (current) => current + 1);
   const expired = new Set<ProviderInstanceId>();
+  /** One entry per sign-in. Replacing it drops whatever the old account still reports. */
+  const accounts = new Map<ProviderInstanceId, { limits?: ServerProviderUsageLimits }>();
+  const usageRevision = yield* SubscriptionRef.make(0);
+  const accountOf = (instanceId: ProviderInstanceId) => {
+    const account = accounts.get(instanceId) ?? {};
+    accounts.set(instanceId, account);
+    return account;
+  };
+  const keepLimits = (
+    instanceId: ProviderInstanceId,
+    account: { limits?: ServerProviderUsageLimits },
+    limits: ServerProviderUsageLimits | undefined,
+  ) =>
+    Effect.suspend(() => {
+      // Nothing is sent when only the time of the reading moved.
+      if (
+        limits === undefined ||
+        accounts.get(instanceId) !== account ||
+        (account.limits !== undefined && sameWindows(limits.windows, account.limits.windows))
+      ) {
+        return Effect.void;
+      }
+      account.limits = limits;
+      return SubscriptionRef.update(usageRevision, (current) => current + 1);
+    });
   const sessions = yield* Semaphore.make(ALL_SESSIONS);
   const opening = yield* Semaphore.make(1);
   const controllers = new Map<ProviderInstanceId, ProviderAuthController>();
@@ -179,6 +224,7 @@ const make = Effect.gen(function* () {
     const { agent, instance } = resolved.value;
     const onChanged = Effect.suspend(() => {
       expired.delete(instanceId);
+      accounts.delete(instanceId);
       return changed;
     });
     const program = resolve(instanceId).pipe(
@@ -240,6 +286,7 @@ const make = Effect.gen(function* () {
     }
     yield* fileSystem.remove(root, { recursive: true, force: true });
     expired.clear();
+    accounts.clear();
     yield* changed;
   }).pipe(
     sessions.withPermits(ALL_SESSIONS),
@@ -253,25 +300,54 @@ const make = Effect.gen(function* () {
     Effect.forkScoped,
   );
 
-  const discoverModels = Effect.fn("PoolLogins.discoverModels")(
-    function* ({ agent, driver, instance }: ResolvedPoolInstance, program: string) {
-      const discoverModels = agent.discoverModels;
-      if (!discoverModels) return [];
+  const probe = Effect.fn("PoolLogins.probe")(
+    function* (
+      { agent, driver, instance }: ResolvedPoolInstance,
+      program: string,
+      discoverModels: boolean,
+    ) {
+      const inspect = agent.probe;
+      if (!inspect) return undefined;
       const auth = yield* controller(instance.instanceId);
       yield* Effect.acquireRelease(sessions.take(1), () => sessions.release(1));
+      const account = accountOf(instance.instanceId);
       const discover = Effect.gen(function* () {
         const confined = yield* sandbox.probe({ driver, instanceId: instance.instanceId, program });
-        return yield* discoverModels(program, confined);
+        return yield* inspect(program, confined, discoverModels);
       });
-      return yield* auth.withAccess?.(discover) ?? discover;
+      const found = yield* auth.withAccess?.(discover) ?? discover;
+      yield* keepLimits(instance.instanceId, account, found.usageLimits);
+      return found.models;
     },
     Effect.scoped,
     Effect.provideContext(context),
-    Effect.orElseSucceed(() => []),
+    Effect.orElseSucceed(() => undefined),
   );
 
   return PoolLogins.of({
-    discoverModels,
+    probe,
+    usageLimits: Effect.fn("PoolLogins.usageLimits")((instanceId) =>
+      Effect.sync(() => accounts.get(instanceId)?.limits),
+    ),
+    usageReporter: Effect.fn("PoolLogins.usageReporter")((instanceId) =>
+      Effect.sync((): PoolAgentStart["onUsageLimits"] => {
+        const account = accountOf(instanceId);
+        return ({ checkedAt, ...update }) =>
+          Effect.suspend(() =>
+            keepLimits(
+              instanceId,
+              account,
+              applyUsageLimitsUpdate({
+                // A first report has no earlier probe to have failed.
+                previous: account.limits ?? { checkedAt, windows: [] },
+                update,
+                checkedAt,
+              }),
+            ),
+          );
+      }),
+    ),
+    usageChanges: SubscriptionRef.changes(usageRevision).pipe(Stream.map(() => undefined)),
     resolve,
     executable,
     use: Effect.fn("PoolLogins.use")(function* ({ instance }, onSignedOut) {
@@ -282,6 +358,7 @@ const make = Effect.gen(function* () {
     }),
     reportExpired: Effect.fn("PoolLogins.reportExpired")(function* (instanceId) {
       expired.add(instanceId);
+      accounts.delete(instanceId);
       yield* changed;
     }),
     isExpired: Effect.fn("PoolLogins.isExpired")((instanceId) =>

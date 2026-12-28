@@ -793,7 +793,7 @@ const stopCodexAfterStartupWork = (pid: number, processScope: Scope.Closeable) =
 
 // Usage is an enrichment: a failure or a slow answer degrades to "no usage this
 // probe" rather than costing the account and models.
-const readCodexRateLimits = (
+export const readCodexRateLimits = (
   client: CodexClient.CodexAppServerClient["Service"],
   deadlineMs: number,
 ) =>

@@ -161,7 +161,8 @@ const make = Effect.gen(function* () {
       program: string;
       version: string | null;
       checkedAt: number;
-      models: ReadonlyArray<ServerProviderModel>;
+      /** Unset while the machine's own provider had a list, so none was asked for. */
+      models: ReadonlyArray<ServerProviderModel> | undefined;
     }
   >();
   const modelsFor = (instanceId: ProviderInstanceId, own: ReadonlyArray<ServerProviderModel>) =>
@@ -511,6 +512,7 @@ const make = Effect.gen(function* () {
             fingerprint: input.mcpServers.join("\n"),
           },
         });
+        const onUsageLimits = yield* logins.usageReporter(instanceId);
         const adapter = yield* agent
           .start({
             instance,
@@ -536,6 +538,7 @@ const make = Effect.gen(function* () {
                   .find((text) => text !== ""),
               ),
             }),
+            onUsageLimits,
             onContinuation,
           })
           .pipe(
@@ -774,17 +777,25 @@ const make = Effect.gen(function* () {
         `Sign in to ${resolved.value.agent.name} for the pool to share it.`,
       );
     }
-    if (ownModels.length === 0 && resolved.value.agent.discoverModels !== undefined) {
+    if (resolved.value.agent.probe !== undefined) {
       const checkedAt = yield* Clock.currentTimeMillis;
       const cached = catalogs.get(instanceId);
+      const discover = ownModels.length === 0;
       if (
         cached?.program !== executable.value ||
         cached.version !== version ||
-        (refreshMs > 0 && checkedAt - cached.checkedAt >= refreshMs)
+        (discover && cached.models === undefined) ||
+        // A little early, so the refresh that is due now isn't put off to the next one.
+        (refreshMs > 0 && checkedAt - cached.checkedAt >= refreshMs * 0.9)
       ) {
-        const models = yield* logins.discoverModels(resolved.value, executable.value);
+        const found = yield* logins.probe(resolved.value, executable.value, discover);
         if (revision !== loginRevision) return undefined;
-        catalogs.set(instanceId, { program: executable.value, version, checkedAt, models });
+        catalogs.set(instanceId, {
+          program: executable.value,
+          version,
+          checkedAt,
+          models: discover ? (found ?? cached?.models ?? []) : cached?.models,
+        });
       }
     }
     return {
@@ -833,6 +844,7 @@ const make = Effect.gen(function* () {
           status: "ready",
           message: undefined,
           models,
+          usageLimits: yield* logins.usageLimits(instanceId),
           subProviders: provider.subProviders,
           showInteractionModeToggle: provider.showInteractionModeToggle,
           reportsContextWindow: provider.reportsContextWindow,
@@ -858,6 +870,7 @@ const make = Effect.gen(function* () {
         ),
         Stream.changes,
       ),
+      logins.usageChanges,
       logins.changes.pipe(
         Stream.tap(() =>
           Effect.sync(() => {

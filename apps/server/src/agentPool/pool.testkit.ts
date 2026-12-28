@@ -1,6 +1,8 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeWS from "@effect/platform-node/NodeWS";
+import { POOL_CONNECT_ROUTE, POOL_PROTOCOL_VERSION } from "@t3tools/contracts/agentPoolWire";
 import type { ManagedPolicyDocument } from "@t3tools/contracts/managedPolicy";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -21,6 +23,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as PoolConnection from "./PoolConnection.ts";
 import * as PoolMembership from "./PoolMembership.ts";
 
 /** The network in front of one machine: it can drop every connection at once, or go away. */
@@ -68,12 +71,17 @@ const makeNetwork = Effect.gen(function* () {
  */
 export const startMachine = (
   name: string,
-  options: { readonly policy?: ManagedPolicyDocument; readonly stateFolder?: string } = {},
+  options: {
+    readonly policy?: ManagedPolicyDocument;
+    readonly stateFolder?: string;
+    readonly protocolVersion?: number;
+  } = {},
 ) =>
   Effect.gen(function* () {
     const { network, cut, url } = yield* makeNetwork;
     const descriptor = descriptorOf(name, name);
-    const layerMachine = PoolMembership.layer.pipe(
+    const layerMachine = PoolConnection.layer.pipe(
+      Layer.provideMerge(PoolMembership.layer),
       Layer.provideMerge(EnvironmentKeys.layer),
       Layer.provideMerge(ServerSecretStore.layer),
       Layer.provideMerge(ServerSettings.layerTest()),
@@ -109,19 +117,26 @@ export const startMachine = (
         ),
       ),
       Layer.provideMerge(
-        Layer.mergeAll(FetchHttpClient.layer, NodeServices.layer, NodeCrypto.layer),
+        Layer.mergeAll(
+          FetchHttpClient.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.succeed(
+            PoolConnection.ProtocolVersion,
+            options.protocolVersion ?? POOL_PROTOCOL_VERSION,
+          ),
+        ),
       ),
     );
-    const services = yield* HttpRouter.serve(PoolMembership.joinRoute, {
-      disableListenLog: true,
-      disableLogger: true,
-    }).pipe(
-      Layer.provideMerge(NodeHttpServer.layerTest),
-      Layer.provideMerge(layerMachine),
-      Layer.fresh,
-      Layer.build,
-    );
-    const { address } = Context.get(services, HttpServer.HttpServer);
+    const services = yield* layerMachine.pipe(Layer.fresh, Layer.build);
+    // As in `server.ts`, requests don't see the services the routes were built with.
+    const serving = yield* HttpRouter.serve(
+      Layer.merge(PoolMembership.joinRoute, PoolConnection.connectRoute).pipe(
+        Layer.provide(Layer.succeedContext(services)),
+      ),
+      { disableListenLog: true, disableLogger: true },
+    ).pipe(Layer.provideMerge(NodeHttpServer.layerTest), Layer.fresh, Layer.build);
+    const { address } = Context.get(serving, HttpServer.HttpServer);
     if (address._tag === "UnixPathAddress") return yield* Effect.die("expected a TCP address");
     network.target = address.port;
     return {
@@ -134,18 +149,37 @@ export const startMachine = (
           Effect.map((names) => names.filter((name) => name.startsWith("agent-pool-mcp-")).length),
         ),
       membership: Context.get(services, PoolMembership.PoolMembership),
+      connection: Context.get(services, PoolConnection.PoolConnection),
       settings: Context.get(services, ServerSettings.ServerSettingsService),
       network,
+      /** Opens a socket the way a member does. The status is 101 when it is let in. */
+      knock: (authorization: string) =>
+        Effect.callback<number>((resume) => {
+          const socket = new NodeWS.WebSocket(
+            `${url.replace("http", "ws")}${POOL_CONNECT_ROUTE.slice(1)}`,
+            {
+              headers: { authorization },
+            },
+          );
+          socket.on("open", () => {
+            socket.close();
+            resume(Effect.succeed(101));
+          });
+          socket.on("error", () => {});
+          socket.on("unexpected-response", (request, response) => {
+            request.destroy();
+            resume(Effect.succeed(response.statusCode ?? 0));
+          });
+        }),
       /** Drops every connection to this machine, with whatever was in flight. */
       cut,
     };
   });
 
+export type Machine = Effect.Success<ReturnType<typeof startMachine>>;
+
 /** `second` joins the pool of `first`, which starts one when it is in none. */
-export const joinPool = Effect.fn("joinPool")(function* (
-  first: Effect.Success<ReturnType<typeof startMachine>>,
-  second: Effect.Success<ReturnType<typeof startMachine>>,
-) {
+export const joinPool = Effect.fn("joinPool")(function* (first: Machine, second: Machine) {
   if ((yield* first.membership.status).poolId === null) yield* first.membership.join(null);
   yield* second.membership.join(yield* first.membership.createInvite);
 });

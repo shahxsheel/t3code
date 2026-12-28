@@ -161,6 +161,7 @@ type PoolProofType = typeof POOL_CONNECT_JWT_TYP | typeof POOL_WELCOME_JWT_TYP;
 export class PoolMembership extends Context.Service<
   PoolMembership,
   {
+    readonly self: EnvironmentId;
     readonly status: Effect.Effect<PoolStatus>;
     /** Starts with the current one. */
     readonly statusChanges: Stream.Stream<PoolStatus>;
@@ -230,8 +231,11 @@ export class PoolMembership extends Context.Service<
       },
       PoolNotJoinedError | PoolProofError
     >;
-    /** Completes once the machine is out of the pool, or this one is. */
-    readonly awaitRemoved: (environmentId: EnvironmentId) => Effect.Effect<void>;
+    /**
+     * Completes once the machine is out of the pool, or this one is, with what the machine
+     * still has to be told. Null when there is nothing left to tell.
+     */
+    readonly awaitRemoved: (environmentId: EnvironmentId) => Effect.Effect<PoolState | null>;
 
     readonly reportPeer: (input: {
       readonly environmentId: EnvironmentId;
@@ -304,8 +308,18 @@ const EMPTY: View = {
   instances: new Map(),
 };
 
-const activeMember = (state: PoolState | null, environmentId: EnvironmentId) =>
+export const activeMember = (state: PoolState | null, environmentId: EnvironmentId) =>
   state?.members.find((member) => member.environmentId === environmentId && !member.removed);
+
+/** All that a machine learns once it, or the one telling it, is out of the pool. */
+const removalOf = (state: PoolState | null, environmentId: EnvironmentId): PoolState | null => {
+  const gone = state?.members.find(
+    (member) => member.environmentId === environmentId && member.removed,
+  );
+  return state === null || gone === undefined
+    ? null
+    : { poolId: state.poolId, members: [gone], setup: [] };
+};
 
 const entryKey = (entry: PoolSetupEdit) =>
   entry.kind === "instructions" ? entry.kind : `${entry.kind}:${entry.name}`;
@@ -792,10 +806,8 @@ const make = Effect.gen(function* () {
         );
     }
     const verified = { member, poolId: pool.poolId, jti };
-    const gone = pool === state ? member : pool.members.find((held) => held.environmentId === self);
-    return gone?.removed === true
-      ? { ...verified, farewell: { poolId: pool.poolId, members: [gone], setup: [] } }
-      : verified;
+    const farewell = removalOf(pool, pool === state ? member.environmentId : self);
+    return farewell === null ? verified : { ...verified, farewell };
   });
 
   // ── What the pool looks like now ─────────────────────────────────
@@ -894,6 +906,7 @@ const make = Effect.gen(function* () {
   }
 
   return PoolMembership.of({
+    self,
     status: SubscriptionRef.get(view).pipe(Effect.map(toStatus)),
     statusChanges: SubscriptionRef.changes(view).pipe(
       Stream.map(toStatus),
@@ -924,10 +937,13 @@ const make = Effect.gen(function* () {
     signProof,
     verifyProof,
     awaitRemoved: Effect.fn("PoolMembership.awaitRemoved")(function* (environmentId) {
-      yield* SubscriptionRef.changes(view).pipe(
+      const removed = yield* SubscriptionRef.changes(view).pipe(
         Stream.filter(({ state }) => activeMember(state, environmentId) === undefined),
         Stream.runHead,
       );
+      if (Option.isNone(removed)) return null;
+      const { state, left } = removed.value;
+      return state === null ? removalOf(left, self) : removalOf(state, environmentId);
     }),
     reportPeer,
     reportShareableAgents: Effect.fn("PoolMembership.reportShareableAgents")(function* (shareable) {
@@ -952,27 +968,32 @@ const refusal = (status: number, error: string) =>
   HttpServerResponse.jsonUnsafe({ error }, { status, headers: NO_STORE });
 
 /** Where a machine with an invite joins. The code is its only credential, so browsers are refused. */
-export const joinRoute = HttpRouter.add(
-  "POST",
-  POOL_JOIN_ROUTE,
-  Effect.gen(function* () {
-    const request = yield* HttpServerRequest.HttpServerRequest;
-    if (request.headers.origin !== undefined) return refusal(403, "origin_not_allowed");
-    const membership = yield* PoolMembership;
-    const joining = yield* HttpServerRequest.schemaBodyJson(JoinRequestJson).pipe(Effect.option);
-    if (Option.isNone(joining)) return refusal(400, "invalid_request");
-    return yield* membership.acceptJoin(joining.value).pipe(
-      Effect.flatMap((state) =>
-        HttpServerResponse.schemaJson(StateJson)(state, { headers: NO_STORE }),
-      ),
-      Effect.catchTags({
-        PoolStorageError: (error) =>
-          Effect.logError(error.message, error).pipe(Effect.as(refusal(500, "storage"))),
-        PoolJoinError: () => Effect.succeed(refusal(403, "code_rejected")),
-        PoolNotJoinedError: () => Effect.succeed(refusal(403, "code_rejected")),
-        ManagedPolicyRefusedError: () => Effect.succeed(refusal(403, "code_rejected")),
+export const joinRoute = Layer.unwrap(
+  Effect.map(PoolMembership, (membership) =>
+    HttpRouter.add(
+      "POST",
+      POOL_JOIN_ROUTE,
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        if (request.headers.origin !== undefined) return refusal(403, "origin_not_allowed");
+        const joining = yield* HttpServerRequest.schemaBodyJson(JoinRequestJson).pipe(
+          Effect.option,
+        );
+        if (Option.isNone(joining)) return refusal(400, "invalid_request");
+        return yield* membership.acceptJoin(joining.value).pipe(
+          Effect.flatMap((state) =>
+            HttpServerResponse.schemaJson(StateJson)(state, { headers: NO_STORE }),
+          ),
+          Effect.catchTags({
+            PoolStorageError: (error) =>
+              Effect.logError(error.message, error).pipe(Effect.as(refusal(500, "storage"))),
+            PoolJoinError: () => Effect.succeed(refusal(403, "code_rejected")),
+            PoolNotJoinedError: () => Effect.succeed(refusal(403, "code_rejected")),
+            ManagedPolicyRefusedError: () => Effect.succeed(refusal(403, "code_rejected")),
+          }),
+          Effect.catchTags({ HttpBodyError: Effect.die }),
+        );
       }),
-      Effect.catchTags({ HttpBodyError: Effect.die }),
-    );
-  }),
+    ),
+  ),
 );

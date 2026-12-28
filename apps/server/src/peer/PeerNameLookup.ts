@@ -5,7 +5,10 @@ import type * as NodeNet from "node:net";
 import * as NodeReadline from "node:readline";
 import * as NodeURL from "node:url";
 
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
 import type * as Undici from "undici";
 
 import { loadUndici, makeHttp1Dispatcher } from "../outboundHttp.ts";
@@ -274,6 +277,23 @@ export const make = (resolver: PeerNameResolver, now: () => number) => {
 
   return { lookup };
 };
+
+/** The lookup for connections to peers. Its worker starts with the first name asked for. */
+export const scopedLookup = Effect.gen(function* () {
+  const clock = yield* Clock.clockWith(Effect.succeed);
+  const resolver =
+    (yield* Resolver) ??
+    (yield* Effect.acquireRelease(
+      Effect.all({
+        executable: HostProcess.ExecutablePath,
+        isExecutable: HostProcess.IsExecutable,
+        environment: HostProcess.Environment,
+        platform: HostProcess.Platform,
+      }).pipe(Effect.map(makeWorkerResolver)),
+      (worker) => Effect.sync(worker.close),
+    ));
+  return make(resolver, () => clock.currentTimeMillisUnsafe()).lookup;
+});
 
 /**
  * A fetch for requests to peers whose connections resolve names with `lookup`. A request that

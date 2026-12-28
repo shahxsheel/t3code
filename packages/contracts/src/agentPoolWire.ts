@@ -245,6 +245,9 @@ const PoolAck = Schema.Struct({
   receivedSeq: NonNegativeInt,
 });
 
+/** Sent on a timer both ways. Any frame proves the other side is still there. */
+const PoolPing = Schema.Struct({ type: Schema.Literal("ping") });
+
 export const PoolSessionEndReason = Schema.Literals([
   "ended",
   "not_shared",
@@ -307,6 +310,7 @@ export const PoolFrameToHost = Schema.Union([
     message: PoolMessageToHost,
   }),
   PoolAck,
+  PoolPing,
   /** The thread was archived or deleted. */
   Schema.Struct({ type: Schema.Literal("discard_copy"), threadId: ThreadId }),
 ]);
@@ -329,6 +333,7 @@ export const PoolFrameToProject = Schema.Union([
     message: PoolMessageToProject,
   }),
   PoolAck,
+  PoolPing,
 ]);
 export type PoolFrameToProject = typeof PoolFrameToProject.Type;
 

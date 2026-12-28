@@ -123,11 +123,13 @@ export const start = Effect.fn("GrokPoolAdapter.start")(function* (input: PoolAg
   }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, confined));
   const project = yield* input.readCopyFile("AGENTS.md");
   const instructions = [input.instructions, ...Option.toArray(project)].join("\n\n");
+  // Their options' defaults and context windows, as a local session sends them.
+  const models = yield* input.models;
   return yield* makeCursorAdapter({
     instanceId: input.instance.instanceId,
     // No home: this machine's own skills and MCP servers stay out of the pool.
     environment: { LANG: environment.LANG ?? "en_US.UTF-8", HOME: input.confined.sessions },
-    getModels: () => [],
+    getModels: () => models,
   }).pipe(
     Effect.provideService(
       CursorAgentSdk.CursorAgentSdkRunner,

@@ -15,6 +15,7 @@ import {
   type ProviderSignInCommands,
 } from "../ProviderAuthenticationSection";
 import { SettingsRow, SettingsSection } from "../settingsLayout";
+import { poolAgentRowId } from "./PoolDiagram";
 import { usePoolCommand } from "./usePoolCommand";
 
 /** The pool keeps its own sign-in per agent, apart from the one in Providers. */
@@ -124,6 +125,7 @@ function SharedAgent({
   return (
     <Fragment>
       <SettingsRow
+        id={poolAgentRowId(instanceId)}
         title={
           <label className="flex min-w-0 items-center gap-2.5">
             <Checkbox

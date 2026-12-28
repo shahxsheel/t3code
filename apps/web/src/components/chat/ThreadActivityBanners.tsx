@@ -1,3 +1,4 @@
+import { extensionStatusLine } from "@t3tools/client-runtime/agent-pool";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2PendingBackgroundTask,
@@ -51,7 +52,7 @@ export function extensionStatusBannerItem(
     id: "pi-extension-status",
     variant: "default",
     icon: <span>▸</span>,
-    title: <output>{`Pi · ${statuses.map((status) => status.text).join(" · ")}`}</output>,
+    title: <output>{extensionStatusLine(statuses)}</output>,
   };
 }
 

@@ -1,3 +1,4 @@
+import { isOnThisMachine } from "@t3tools/client-runtime/agent-pool";
 import {
   DEFAULT_MODEL,
   DEFAULT_MODEL_BY_PROVIDER,
@@ -84,7 +85,10 @@ export function resolveSelectableProvider(
   if (requestedEntry?.enabled) {
     return requestedEntry.driver;
   }
-  return providers.find((candidate) => candidate.enabled)?.driver ?? DEFAULT_DRIVER_KIND;
+  return (
+    providers.find((candidate) => candidate.enabled && isOnThisMachine(candidate))?.driver ??
+    DEFAULT_DRIVER_KIND
+  );
 }
 
 export function getProviderModelCapabilities(

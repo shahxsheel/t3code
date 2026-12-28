@@ -1,3 +1,4 @@
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { describe, expect, it } from "vite-plus/test";
@@ -192,6 +193,22 @@ describe("resolveSelectableProviderInstance", () => {
     ];
 
     expect(resolveSelectableProviderInstance(providers, requested)).toBe(requested);
+  });
+
+  it("never picks another machine's agent unless it was asked for", () => {
+    const pooled: ServerProvider = {
+      ...provider({ provider: ProviderDriverKind.make("agentPool"), instanceId: "pool_claude" }),
+      hostedOn: {
+        environmentId: EnvironmentId.make("mac-mini"),
+        instanceId: ProviderInstanceId.make("claudeAgent"),
+        driver: ProviderDriverKind.make("claudeAgent"),
+        label: "mac-mini",
+        online: true,
+      },
+    };
+
+    expect(resolveSelectableProviderInstance([pooled], undefined)).toBeUndefined();
+    expect(resolveSelectableProviderInstance([pooled], pooled.instanceId)).toBe(pooled.instanceId);
   });
 
   // regression: #4117 users without Codex got a broken default provider

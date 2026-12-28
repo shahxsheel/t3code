@@ -9,7 +9,7 @@ import * as Atom from "effect/reactivity/Atom";
 
 export type ThreadListProvider = Pick<
   ServerProvider,
-  "instanceId" | "driver" | "enabled" | "displayName" | "accentColor" | "iconUrl"
+  "instanceId" | "driver" | "enabled" | "displayName" | "accentColor" | "iconUrl" | "hostedOn"
 > & {
   /** Distinct registry agents have distinct logos; local agents share one fallback glyph. */
   readonly acpRegistryAgentId?: string | undefined;
@@ -48,6 +48,8 @@ function sameProviders(
         provider.displayName === other.displayName &&
         provider.accentColor === other.accentColor &&
         provider.iconUrl === other.iconUrl &&
+        provider.hostedOn?.label === other.hostedOn?.label &&
+        provider.hostedOn?.driver === other.hostedOn?.driver &&
         provider.acpRegistryAgentId === other.acpRegistryAgentId
       );
     })
@@ -100,6 +102,7 @@ function selectEnvironment(
     displayName: provider.displayName,
     accentColor: provider.accentColor,
     iconUrl: provider.iconUrl,
+    ...(provider.hostedOn === undefined ? {} : { hostedOn: provider.hostedOn }),
     acpRegistryAgentId: acpRegistryAgentIdFor(config, provider),
   }));
   const providers =

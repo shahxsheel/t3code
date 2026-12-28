@@ -13,8 +13,9 @@ function pathRule(operation: string, filter: "literal" | "subpath", paths: Reado
 }
 
 export function buildMacSandboxProfile(input: {
-  /** All it can read and write: the project's copy, its home, its sessions and its login. */
+  /** All it can write: the project's copy, its home, its sessions and its login. */
   readonly trees: ReadonlyArray<string>;
+  readonly readOnlyTrees: ReadonlyArray<string>;
   readonly programs: ReadonlyArray<string>;
   readonly metadata: ReadonlyArray<string>;
   /** Codex stops at startup when it can't ask for managed preferences. */
@@ -52,7 +53,11 @@ export function buildMacSandboxProfile(input: {
           '(allow ipc-posix-shm-read* (ipc-posix-name-prefix "apple.cfprefs."))',
         ]
       : []),
-    ...pathRule("allow file-read*", "subpath", [...runtimeTrees, ...input.trees]),
+    ...pathRule("allow file-read*", "subpath", [
+      ...runtimeTrees,
+      ...input.trees,
+      ...input.readOnlyTrees,
+    ]),
     ...pathRule("allow file-read*", "literal", [
       "/",
       "/dev/null",

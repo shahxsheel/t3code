@@ -32,7 +32,7 @@ export function createAgentPoolEnvironmentAtoms<R, E>(
     mode: "serial" as const,
     key: ({ environmentId }: { environmentId: string }) => environmentId,
   };
-  /** Walks the whole project to size what Git ignores, so it is read rarely. */
+  /** Unless only checking, walks what Git ignores to size it, so it is read rarely. */
   const ignoredFiles = createEnvironmentRpcQueryAtomFamily(runtime, {
     label: "environment-data:agent-pool:ignored-files",
     tag: WS_METHODS.agentPoolGetIgnoredFiles,
@@ -40,20 +40,21 @@ export function createAgentPoolEnvironmentAtoms<R, E>(
     idleTtlMs: 30 * 60_000,
     refreshTrigger: () => ignoredFilesSaved,
   });
-  const ignoredFilesFor = (target: IgnoredFilesTarget) =>
+  const ignoredFilesFor = (target: IgnoredFilesTarget, checkOnly?: true) =>
     ignoredFiles({
       environmentId: target.environmentId,
       input: {
         projectId: target.projectId,
         environmentId: target.machineId,
         ...(target.threadId === undefined ? {} : { threadId: target.threadId }),
+        ...(checkOnly ? { checkOnly } : {}),
       },
     });
   const gate = Atom.family((key: string) => {
     const targets = JSON.parse(key) as ReadonlyArray<IgnoredFilesTarget>;
     return Atom.make((get): IgnoredFilesGate => {
       for (const target of targets) {
-        const result = get(ignoredFilesFor(target));
+        const result = get(ignoredFilesFor(target, true));
         const listing = Option.getOrNull(AsyncResult.value(result));
         // A listing that fails lets the send through, which then copies no ignored files.
         if (listing === null) {

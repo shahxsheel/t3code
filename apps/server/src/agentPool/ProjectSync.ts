@@ -181,6 +181,7 @@ export class ProjectSync extends Context.Service<
       readonly projectId: ProjectId;
       readonly projectRoot: string;
       readonly host: EnvironmentId;
+      readonly checkOnly?: boolean | undefined;
     }) => Effect.Effect<
       {
         readonly entries: ReadonlyArray<PoolIgnoredEntry>;
@@ -1273,8 +1274,10 @@ const make = Effect.gen(function* () {
     projectId,
     projectRoot,
     host,
+    checkOnly,
   }: Parameters<ProjectSync["Service"]["ignoredFiles"]>[0]) {
     const choice = yield* loadChoice(projectId, host);
+    if (checkOnly && choice) return { entries: [], choice: Option.some(choice), leftOut: [] };
     const withheld = yield* loadWithheld(projectId, host);
     return yield* Effect.scoped(
       Effect.gen(function* () {
@@ -1319,7 +1322,7 @@ const make = Effect.gen(function* () {
             }
             offered.add(path);
             let bytes = own?.kind === "file" ? Number(own.stat.size) : 0;
-            if (directory) {
+            if (directory && !checkOnly) {
               for await (const child of walk(tree, path, { pace, leaveOut: leftOut.add })) {
                 const entry = size(child);
                 if (entry?.kind === "file") bytes += Number(entry.stat.size);

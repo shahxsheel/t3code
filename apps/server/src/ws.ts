@@ -4453,7 +4453,7 @@ const layerWsRpc = (
               .approveServer(input)
               .pipe(Effect.mapError(PoolMembership.toRequestError)),
           [WS_METHODS.agentPoolGetIgnoredFiles]: Effect.fn("ws.agentPool.getIgnoredFiles")(
-            function* ({ projectId, environmentId, threadId }: PoolIgnoredFilesInput) {
+            function* ({ projectId, environmentId, threadId, checkOnly }: PoolIgnoredFilesInput) {
               const worktreePath =
                 threadId === undefined
                   ? null
@@ -4468,6 +4468,7 @@ const layerWsRpc = (
                 projectId,
                 projectRoot,
                 host: environmentId,
+                checkOnly,
               });
               return { entries, choice: Option.getOrNull(choice), leftOut };
             },

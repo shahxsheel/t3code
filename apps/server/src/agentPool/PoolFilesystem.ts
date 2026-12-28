@@ -517,7 +517,15 @@ export class PoolTree {
       if (hasCode(error, "ENOENT", "ENOTDIR", "ELOOP")) return null;
       throw error;
     }
-    return { entry: (name: string) => openEntry(fd, name), close: () => NodeFS.closeSync(fd) };
+    return {
+      entry: (name: string) => openEntry(fd, name),
+      unchanged: (name: string, entry: Leaf) => {
+        const current = openEntry(fd, name);
+        closeEntry(current);
+        return isRegular(current) && equalLeaf(entry, current);
+      },
+      close: () => NodeFS.closeSync(fd),
+    };
   }
 
   /** Deletes what a write left behind when an earlier server stopped in the middle of it. */
@@ -770,3 +778,4 @@ export function stillSame(entry: Extract<Leaf, { kind: "file" }>) {
 
 export { closeEntry };
 export type { Leaf, NodeEntry };
+export type PoolFolder = Exclude<ReturnType<PoolTree["folder"]>, "unreadable" | null>;

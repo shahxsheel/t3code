@@ -4,6 +4,7 @@ import {
   type AcpRegistryListProvidersInput,
   type AcpRegistrySetProviderInput,
 } from "@t3tools/contracts/acpRegistry";
+import { type PoolIgnoredFilesInput, PoolRequestError } from "@t3tools/contracts/agentPool";
 import { AgentToolsListError } from "@t3tools/contracts/agentTools";
 import type { ApplicationStoredEvent } from "@t3tools/contracts/applicationEvent";
 import {
@@ -149,6 +150,7 @@ import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as PoolLogins from "./agentPool/PoolLogins.ts";
 import * as PoolMembership from "./agentPool/PoolMembership.ts";
+import * as ProjectSync from "./agentPool/ProjectSync.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
 
@@ -3558,6 +3560,7 @@ const layerWsRpc = (
         const databaseStorage = yield* DatabaseStorage.DatabaseStorage;
         const serverSettings = yield* ServerSettings.ServerSettingsService;
         const poolMembership = yield* PoolMembership.PoolMembership;
+        const poolProjectSync = yield* ProjectSync.ProjectSync;
         const poolLogins = yield* PoolLogins.PoolLogins;
         const peerLinks = yield* PeerLinks.PeerLinks;
         const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
@@ -4428,6 +4431,7 @@ const layerWsRpc = (
             poolMembership.join(invite).pipe(Effect.mapError(PoolMembership.toRequestError)),
           [WS_METHODS.agentPoolCreateInvite]: () =>
             poolMembership.createInvite.pipe(Effect.mapError(PoolMembership.toRequestError)),
+          [WS_METHODS.agentPoolCancelInvite]: ({ code }) => poolMembership.cancelInvite(code),
           [WS_METHODS.agentPoolLeave]: () =>
             poolMembership.leave.pipe(Effect.mapError(PoolMembership.toRequestError)),
           [WS_METHODS.agentPoolRemoveMember]: ({ environmentId }) =>
@@ -4447,6 +4451,31 @@ const layerWsRpc = (
           [WS_METHODS.agentPoolApproveServer]: (input) =>
             poolMembership
               .approveServer(input)
+              .pipe(Effect.mapError(PoolMembership.toRequestError)),
+          [WS_METHODS.agentPoolGetIgnoredFiles]: Effect.fn("ws.agentPool.getIgnoredFiles")(
+            function* ({ projectId, environmentId, threadId }: PoolIgnoredFilesInput) {
+              const worktreePath =
+                threadId === undefined
+                  ? null
+                  : (yield* threadManagement.getThreadRecords(threadId, [])).thread.worktreePath;
+              const project = yield* projectService.getById(projectId);
+              const projectRoot =
+                worktreePath ?? Option.getOrUndefined(project)?.workspaceRoot ?? null;
+              if (projectRoot === null) {
+                return yield* new PoolRequestError({ message: "That project is gone." });
+              }
+              const { entries, choice, leftOut } = yield* poolProjectSync.ignoredFiles({
+                projectId,
+                projectRoot,
+                host: environmentId,
+              });
+              return { entries, choice: Option.getOrNull(choice), leftOut };
+            },
+            Effect.mapError(PoolMembership.toRequestError),
+          ),
+          [WS_METHODS.agentPoolSaveIgnoredFiles]: (input) =>
+            poolProjectSync
+              .saveIgnoredFilesChoice(input)
               .pipe(Effect.mapError(PoolMembership.toRequestError)),
           [WS_METHODS.agentPoolAuthStart]: (input) => poolLogins.start(input, currentSessionId),
           [WS_METHODS.agentPoolAuthRespond]: (input) => poolLogins.respond(input, currentSessionId),

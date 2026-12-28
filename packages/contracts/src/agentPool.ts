@@ -10,6 +10,7 @@ import {
   EnvironmentId,
   NonNegativeInt,
   ProjectId,
+  ThreadId,
   TrimmedNonEmptyString,
   IsoDateTime,
 } from "./baseSchemas.ts";
@@ -253,6 +254,10 @@ export const PoolStatus = Schema.Struct({
       ),
     }),
   ),
+  /** Whether this machine has an address other machines can use. False while not joined. */
+  hasAddress: Schema.Boolean,
+  /** Changes when the shared setup does, so clients know to read it again. */
+  setupRevision: Schema.String,
   missingSecrets: Schema.Array(PoolSecretRef),
   /** Enabled servers that agents don't get until `approveServer`. */
   unapprovedServers: Schema.Array(PoolUnapprovedServer),
@@ -263,6 +268,7 @@ export const PoolJoinInput = Schema.Struct({
   /** Null starts a new pool. */
   invite: Schema.NullOr(PoolInvite),
 });
+export const PoolCancelInviteInput = Schema.Struct({ code: TrimmedNonEmptyString });
 export const PoolRemoveMemberInput = Schema.Struct({ environmentId: EnvironmentId });
 export const PoolSetSharedModelsInput = Schema.Struct({ models: Schema.Array(PoolSharedModel) });
 export const PoolEditSetupInput = Schema.Struct({ edit: PoolSetupEdit });
@@ -303,3 +309,34 @@ export const PoolIgnoredFilesChoice = Schema.Struct({
   entries: Schema.Array(Schema.Struct({ path: PoolRelativePath, send: Schema.Boolean })),
 });
 export type PoolIgnoredFilesChoice = typeof PoolIgnoredFilesChoice.Type;
+
+export const PoolIgnoredFilesInput = Schema.Struct({
+  projectId: ProjectId,
+  /** The machine that runs the agent. */
+  environmentId: EnvironmentId,
+  /** Lists the thread's worktree instead of the project folder. */
+  threadId: Schema.optionalKey(ThreadId),
+});
+export type PoolIgnoredFilesInput = typeof PoolIgnoredFilesInput.Type;
+
+export const PoolIgnoredFilesResult = Schema.Struct({
+  entries: Schema.Array(PoolIgnoredEntry),
+  /** Null until the user has answered for this project and machine. */
+  choice: Schema.NullOr(PoolIgnoredFilesChoice),
+  /** Paths that can't be sent, whatever the user picks. */
+  leftOut: Schema.Array(
+    Schema.Struct({
+      path: Schema.String,
+      reason: Schema.Literals([
+        "too_large",
+        "unreadable",
+        "not_a_file",
+        "unsupported_name",
+        "changing",
+        "withheld",
+        "nested_repository",
+      ]),
+    }),
+  ),
+});
+export type PoolIgnoredFilesResult = typeof PoolIgnoredFilesResult.Type;

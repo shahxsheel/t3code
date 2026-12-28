@@ -68,10 +68,14 @@ import {
   PoolRemoveMemberInput,
   PoolRequestError,
   PoolApproveServerInput,
+  PoolCancelInviteInput,
   PoolSaveSecretInput,
   PoolSetSharedModelsInput,
   PoolSetupResult,
   PoolStatus,
+  PoolIgnoredFilesChoice,
+  PoolIgnoredFilesInput,
+  PoolIgnoredFilesResult,
 } from "./agentPool.ts";
 import { SecretSourceCheckResult } from "./settingsSecretValue.ts";
 import { SecretReference } from "./secretReference.ts";
@@ -696,12 +700,15 @@ export const WS_METHODS = {
   agentPoolGetSetup: "agentPool.getSetup",
   agentPoolJoin: "agentPool.join",
   agentPoolCreateInvite: "agentPool.createInvite",
+  agentPoolCancelInvite: "agentPool.cancelInvite",
   agentPoolLeave: "agentPool.leave",
   agentPoolRemoveMember: "agentPool.removeMember",
   agentPoolSetSharedModels: "agentPool.setSharedModels",
   agentPoolEditSetup: "agentPool.editSetup",
   agentPoolSaveSecret: "agentPool.saveSecret",
   agentPoolApproveServer: "agentPool.approveServer",
+  agentPoolGetIgnoredFiles: "agentPool.getIgnoredFiles",
+  agentPoolSaveIgnoredFiles: "agentPool.saveIgnoredFiles",
   agentPoolAuthStart: "agentPool.auth.start",
   agentPoolAuthRespond: "agentPool.auth.respond",
   agentPoolAuthComplete: "agentPool.auth.complete",
@@ -1241,6 +1248,11 @@ const WsAgentPoolCreateInviteRpc = Rpc.make(WS_METHODS.agentPoolCreateInvite, {
   error: agentPoolError,
 });
 
+const WsAgentPoolCancelInviteRpc = Rpc.make(WS_METHODS.agentPoolCancelInvite, {
+  payload: PoolCancelInviteInput,
+  error: agentPoolError,
+});
+
 const WsAgentPoolLeaveRpc = Rpc.make(WS_METHODS.agentPoolLeave, {
   payload: Schema.Struct({}),
   error: agentPoolError,
@@ -1272,6 +1284,17 @@ const WsAgentPoolApproveServerRpc = Rpc.make(WS_METHODS.agentPoolApproveServer, 
 });
 
 // Apart from `provider.auth.*`, so no server mistakes the pool's sign-in for the user's own.
+const WsAgentPoolGetIgnoredFilesRpc = Rpc.make(WS_METHODS.agentPoolGetIgnoredFiles, {
+  payload: PoolIgnoredFilesInput,
+  success: PoolIgnoredFilesResult,
+  error: agentPoolError,
+});
+
+const WsAgentPoolSaveIgnoredFilesRpc = Rpc.make(WS_METHODS.agentPoolSaveIgnoredFiles, {
+  payload: PoolIgnoredFilesChoice,
+  error: agentPoolError,
+});
+
 const WsAgentPoolAuthStartRpc = Rpc.make(WS_METHODS.agentPoolAuthStart, {
   payload: ProviderAuthStartInput,
   success: ProviderAuthState,
@@ -3002,12 +3025,15 @@ export const WsRpcGroup = RpcGroup.make(
   WsAgentPoolGetSetupRpc,
   WsAgentPoolJoinRpc,
   WsAgentPoolCreateInviteRpc,
+  WsAgentPoolCancelInviteRpc,
   WsAgentPoolLeaveRpc,
   WsAgentPoolRemoveMemberRpc,
   WsAgentPoolSetSharedModelsRpc,
   WsAgentPoolEditSetupRpc,
   WsAgentPoolSaveSecretRpc,
   WsAgentPoolApproveServerRpc,
+  WsAgentPoolGetIgnoredFilesRpc,
+  WsAgentPoolSaveIgnoredFilesRpc,
   WsAgentPoolAuthStartRpc,
   WsAgentPoolAuthRespondRpc,
   WsAgentPoolAuthCompleteRpc,

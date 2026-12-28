@@ -1,5 +1,6 @@
 import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
 import {
+  AGENT_POOL_DRIVER,
   defaultInstanceIdForDriver,
   type ProviderDriverKind,
 } from "@t3tools/contracts/providerInstance";
@@ -14,11 +15,33 @@ function humanizeSlug(slug: string): string {
     .replace(/\b\w/g, (char) => char.toUpperCase());
 }
 
+/** Whose logo an instance shows: an agent on another machine shows its own, not the pool's. */
+export const providerBrandDriver = (snapshot: Pick<ServerProvider, "driver" | "hostedOn">) =>
+  snapshot.hostedOn?.driver ?? snapshot.driver;
+
+/** An agent on another machine is named after it: "Claude · mac-mini". */
 export function resolveProviderInstanceDisplayName(
+  snapshot: Pick<ServerProvider, "instanceId" | "driver" | "displayName" | "hostedOn">,
+): string {
+  const { hostedOn } = snapshot;
+  if (hostedOn !== undefined) {
+    const agent = resolveOwnDisplayName({
+      instanceId: hostedOn.instanceId,
+      driver: hostedOn.driver,
+      displayName: snapshot.displayName,
+    });
+    return `${agent} · ${hostedOn.label}`;
+  }
+  return resolveOwnDisplayName(snapshot);
+}
+
+function resolveOwnDisplayName(
   snapshot: Pick<ServerProvider, "instanceId" | "driver" | "displayName">,
 ): string {
   const trimmedSnapshotName = snapshot.displayName?.trim();
   const kindLabel = PROVIDER_DISPLAY_NAMES[snapshot.driver] ?? humanizeSlug(snapshot.driver);
+  // A pooled instance that lost its machine has only a generated id to go by.
+  if (snapshot.driver === AGENT_POOL_DRIVER) return trimmedSnapshotName || kindLabel;
   if (trimmedSnapshotName && trimmedSnapshotName !== kindLabel) return trimmedSnapshotName;
   if (snapshot.instanceId !== defaultInstanceIdForDriver(snapshot.driver)) {
     const humanized = humanizeSlug(snapshot.instanceId);
@@ -163,18 +186,19 @@ export function providerInstanceTabMetrics(iconSize: number) {
 
 interface ProviderInstanceBadgeEntry {
   readonly driverKind: ProviderDriverKind;
+  /** Set where the logo isn't the driver's own. */
+  readonly brandDriverKind?: ProviderDriverKind | undefined;
   readonly acpRegistryAgentId?: string | undefined;
   readonly enabled: boolean;
 }
 
 /** Instances whose logos look alike, so only their badges tell them apart. */
 function isBadgeSibling(entry: ProviderInstanceBadgeEntry, candidate: ProviderInstanceBadgeEntry) {
-  if (candidate.driverKind !== entry.driverKind) return false;
+  const brand = entry.brandDriverKind ?? entry.driverKind;
+  if ((candidate.brandDriverKind ?? candidate.driverKind) !== brand) return false;
   // Historical threads still need to distinguish accounts that are all disabled.
   if (entry.enabled && !candidate.enabled) return false;
-  return (
-    entry.driverKind !== "acpRegistry" || candidate.acpRegistryAgentId === entry.acpRegistryAgentId
-  );
+  return brand !== "acpRegistry" || candidate.acpRegistryAgentId === entry.acpRegistryAgentId;
 }
 
 export function shouldShowInstanceBadge(

@@ -119,6 +119,9 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.agentPoolLeave]: AuthAccessWriteScope,
   [WS_METHODS.agentPoolRemoveMember]: AuthAccessWriteScope,
   [WS_METHODS.agentPoolSetSharedModels]: AuthAccessWriteScope,
+  [WS_METHODS.agentPoolSetEnabled]: AuthAccessWriteScope,
+  [WS_METHODS.agentPoolStopTask]: AuthAccessWriteScope,
+  [WS_METHODS.agentPoolCancelPendingChange]: AuthAccessWriteScope,
   [WS_METHODS.agentPoolSaveIgnoredFiles]: AuthOrchestrationOperateScope,
   // The setup holds MCP servers, which are commands, and instructions for every agent.
   [WS_METHODS.agentPoolGetSetup]: AuthProvidersManageScope,
@@ -130,6 +133,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.agentPoolAuthComplete]: AuthProvidersManageScope,
   [WS_METHODS.agentPoolAuthCancel]: AuthProvidersManageScope,
   [WS_METHODS.agentPoolAuthLogout]: AuthProvidersManageScope,
+  [WS_METHODS.agentPoolSignOut]: AuthProvidersManageScope,
   // Moving a thread ends its work here and starts it on the linked environment.
   [WS_METHODS.threadHandoffStart]: AuthOrchestrationOperateScope,
   [WS_METHODS.threadHandoffCancel]: AuthOrchestrationOperateScope,

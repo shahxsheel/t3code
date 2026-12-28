@@ -10,7 +10,7 @@ import * as Struct from "effect/Struct";
 import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 
-import { AgentPoolId, PoolRelativePath, PoolState } from "./agentPool.ts";
+import { AgentPoolId, PoolMachineAgent, PoolRelativePath, PoolState } from "./agentPool.ts";
 import {
   CheckpointId,
   MessageId,
@@ -48,7 +48,7 @@ import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 import { ServerProvider } from "./server.ts";
 import { AgentFeedbackMode } from "./settings.ts";
 
-export const POOL_PROTOCOL_VERSION = 1;
+export const POOL_PROTOCOL_VERSION = 2;
 
 /** Frames are JSON text; bytes travel as base64 inside them. */
 export const MAX_POOL_FRAME_BYTES = 16 * 1024 * 1024;
@@ -237,6 +237,14 @@ export const PoolMessageToProject = Schema.Union([
    * while the copy isn't ready, and then nothing may be dropped.
    */
   Schema.Struct({ type: Schema.Literal("pruned"), done: Schema.Boolean }),
+  /** Where the session's task stands on this host. Each one replaces the one before. */
+  Schema.Struct({
+    type: Schema.Literal("task_state"),
+    /** Set while the turn waits for a place under the agent's limit. */
+    waiting: Schema.NullOr(Schema.Struct({ running: NonNegativeInt, limit: PositiveInt })),
+    /** Whether the host stops sharing the model once this turn ends. */
+    ending: Schema.Boolean,
+  }),
   PoolBlobChunk,
   PoolFiles,
   PoolAttachment,
@@ -299,6 +307,8 @@ const PoolPing = Schema.Struct({ type: Schema.Literal("ping") });
 export const PoolSessionEndReason = Schema.Literals([
   "ended",
   "not_shared",
+  /** The host's user stopped this task. The agent is still shared. */
+  "stopped_by_host",
   "agent_not_supported",
   /** The agent's own sign-in for the pool is missing or has expired. */
   "signed_out",
@@ -338,6 +348,8 @@ export const PoolSharedAgent = Schema.Struct({
     reportsContextWindow: ServerProvider.fields.reportsContextWindow,
     supportsConversationRollback: ServerProvider.fields.supportsConversationRollback,
   }),
+  /** Models that only finish what runs on them: the host stops sharing them after that. */
+  endingModels: Schema.Array(TrimmedNonEmptyString),
 });
 export type PoolSharedAgent = typeof PoolSharedAgent.Type;
 
@@ -371,10 +383,11 @@ export const PoolFrameToProject = Schema.Union([
   PoolWelcome,
   PoolRefused,
   PoolStateFrame,
-  /** Everything this host shares now; replaces the previous list. */
+  /** Everything this host shares now, and all the agents it has; replaces the previous lists. */
   Schema.Struct({
     type: Schema.Literal("shared_agents"),
     agents: Schema.Array(PoolSharedAgent),
+    machineAgents: Schema.Array(PoolMachineAgent),
   }),
   /**
    * Threads this host still holds a copy for, sent once the two are linked. The answer is a

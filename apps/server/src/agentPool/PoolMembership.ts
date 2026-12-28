@@ -11,6 +11,7 @@ import {
   type PoolSetupEdit,
   PoolSetupEntry,
   type PoolSharedModel,
+  type PoolTaskLimit,
   PoolState,
   PoolStatus,
   PoolUnapprovedServer,
@@ -223,6 +224,7 @@ export class PoolMembership extends Context.Service<
     ) => Effect.Effect<void, PoolNotJoinedError | PoolStorageError>;
     readonly setSharedModels: (
       models: ReadonlyArray<PoolSharedModel>,
+      taskLimits?: ReadonlyArray<PoolTaskLimit>,
     ) => Effect.Effect<void, PoolNotJoinedError | PoolStorageError>;
     readonly setup: Effect.Effect<ReadonlyArray<PoolSetupEntry>, PoolNotJoinedError>;
     /** Keeps on this machine every MCP value the user didn't mark safe, and shares only its name. */
@@ -1007,6 +1009,7 @@ const make = Effect.gen(function* () {
 
   const toStatus = (current: View): PoolStatus => ({
     poolId: current.state?.poolId ?? null,
+    enabled: true,
     members: (current.state?.members ?? []).flatMap((member) =>
       member.removed
         ? []
@@ -1016,12 +1019,18 @@ const make = Effect.gen(function* () {
               label: member.label,
               self: member.environmentId === self,
               online: member.environmentId === self || current.online.has(member.environmentId),
+              off: member.off === true,
+              agents: [],
               encrypted: current.online.get(member.environmentId) ?? null,
               sharedModels: member.sharedModels,
             },
           ],
     ),
     shareableAgents: current.shareable,
+    taskLimits: activeMember(current.state, self)?.taskLimits ?? [],
+    tasks: [],
+    pendingChange: null,
+    formerAgents: [],
     hasAddress: (activeMember(current.state, self)?.urls.length ?? 0) > 0,
     setupRevision: (current.state?.setup ?? [])
       .map(({ version }) => `${version.counter}.${version.environmentId}`)
@@ -1124,9 +1133,14 @@ const make = Effect.gen(function* () {
     removeMember: Effect.fn("PoolMembership.removeMember")(function* (environmentId) {
       yield* editMember(environmentId, { removed: true, sharedModels: [] });
     }),
-    setSharedModels: Effect.fn("PoolMembership.setSharedModels")(function* (sharedModels) {
-      yield* editMember(self, { sharedModels });
-    }),
+    setSharedModels: Effect.fn("PoolMembership.setSharedModels")(
+      function* (sharedModels, taskLimits) {
+        yield* editMember(self, {
+          sharedModels,
+          ...(taskLimits === undefined ? {} : { taskLimits }),
+        });
+      },
+    ),
     setup: joined.pipe(Effect.map(({ state }) => state.setup)),
     editSetup,
     saveSecret,

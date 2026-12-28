@@ -3,6 +3,7 @@ import {
   MAX_POOL_COPIES_PER_FRAME,
   type PoolCommandEvent,
   POOL_CONNECT_JWT_TYP,
+  POOL_PROTOCOL_VERSION,
   POOL_RECONNECT_WINDOW_MS,
   type PoolSharedAgent,
 } from "@t3tools/contracts/agentPoolWire";
@@ -36,6 +37,7 @@ const agent: PoolSharedAgent = {
   driver: ProviderDriverKind.make("codex"),
   capabilities: CodexProviderCapabilities,
   provider: { status: "ready", version: "1.0.0", models: [] } as never,
+  endingModels: [],
 };
 
 /** Waits for the first value that passes. */
@@ -316,18 +318,18 @@ it.live("machines on different versions say which one needs the update", () =>
   Effect.gen(function* () {
     const [a, b] = yield* Effect.all([
       startMachine("a"),
-      startMachine("b", { protocolVersion: 2 }),
+      startMachine("b", { protocolVersion: POOL_PROTOCOL_VERSION + 1 }),
     ]);
     yield* joinPool(a, b);
     expect(yield* Effect.flip(openSession(a, b))).toMatchObject({
       _tag: "PoolVersionMismatchError",
-      ownVersion: 1,
-      peerVersion: 2,
+      ownVersion: POOL_PROTOCOL_VERSION,
+      peerVersion: POOL_PROTOCOL_VERSION + 1,
     });
     expect(yield* Effect.flip(openSession(b, a))).toMatchObject({
       _tag: "PoolVersionMismatchError",
-      ownVersion: 2,
-      peerVersion: 1,
+      ownVersion: POOL_PROTOCOL_VERSION + 1,
+      peerVersion: POOL_PROTOCOL_VERSION,
     });
   }),
 );

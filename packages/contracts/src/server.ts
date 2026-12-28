@@ -386,6 +386,8 @@ export const ServerProvider = Schema.Struct({
       ...ProviderInstanceHostedOn.fields,
       label: TrimmedNonEmptyString,
       online: Schema.Boolean,
+      /** Slugs of `models` that take no new work: the machine is about to stop sharing them. */
+      endingModels: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
     }),
   ),
 });

@@ -126,6 +126,30 @@ export function createAgentPoolEnvironmentAtoms<R, E>(
       scheduler,
       concurrency,
     }),
+    setEnabled: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:agent-pool:set-enabled",
+      tag: WS_METHODS.agentPoolSetEnabled,
+      scheduler,
+      concurrency,
+    }),
+    /** Not in line behind the others: a change may be waiting for this very task. */
+    stopTask: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:agent-pool:stop-task",
+      tag: WS_METHODS.agentPoolStopTask,
+    }),
+    cancelPendingChange: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:agent-pool:cancel-pending-change",
+      tag: WS_METHODS.agentPoolCancelPendingChange,
+      scheduler,
+      concurrency,
+    }),
+    /** `signOut`, but it can wait for running tasks. */
+    signOutWhenIdle: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:agent-pool:sign-out",
+      tag: WS_METHODS.agentPoolSignOut,
+      scheduler,
+      concurrency,
+    }),
     editSetup: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:agent-pool:edit-setup",
       tag: WS_METHODS.agentPoolEditSetup,

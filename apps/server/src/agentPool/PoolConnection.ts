@@ -854,7 +854,8 @@ const make = Effect.gen(function* () {
         session.end(new PoolSessionEndedError({ reason: "ended" }), false);
       }
       link.send(encodeToProject({ ...welcome, linked: true, sessions: openSessions(project) }));
-      if (shared !== null) link.send(encodeToProject({ type: "shared_agents", agents: shared }));
+      if (shared !== null)
+        link.send(encodeToProject({ type: "shared_agents", agents: shared, machineAgents: [] }));
       // It is awake and on a network, so it may answer now too.
       wake(environmentId);
       const readFrame = next.pipe(
@@ -1017,7 +1018,7 @@ const make = Effect.gen(function* () {
     announceAgents: Effect.fn("PoolConnection.announceAgents")(function* (agents) {
       yield* Effect.sync(() => {
         shared = agents;
-        const frame = encodeToProject({ type: "shared_agents", agents });
+        const frame = encodeToProject({ type: "shared_agents", agents, machineAgents: [] });
         for (const project of projects.values()) project.link?.send(frame);
       });
     }),

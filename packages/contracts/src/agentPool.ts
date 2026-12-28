@@ -9,12 +9,13 @@ import {
 import {
   EnvironmentId,
   NonNegativeInt,
+  PositiveInt,
   ProjectId,
   ThreadId,
   TrimmedNonEmptyString,
   IsoDateTime,
 } from "./baseSchemas.ts";
-import { ProviderInstanceId } from "./providerInstance.ts";
+import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 import { ServerProviderModel } from "./server.ts";
 
 export const AgentPoolId = TrimmedNonEmptyString.check(Schema.isMaxLength(64)).pipe(
@@ -68,6 +69,10 @@ export const PoolSharedModel = Schema.Struct({
 });
 export type PoolSharedModel = typeof PoolSharedModel.Type;
 
+/** How many tasks of other machines one of a machine's agents runs at a time. */
+export const PoolTaskLimit = Schema.Struct({ instanceId: ProviderInstanceId, max: PositiveInt });
+export type PoolTaskLimit = typeof PoolTaskLimit.Type;
+
 export const PoolMember = Schema.Struct({
   environmentId: EnvironmentId,
   label: TrimmedNonEmptyString,
@@ -76,6 +81,13 @@ export const PoolMember = Schema.Struct({
   /** Where the machine answers, best first: local network, Tailscale or T3 Connect. */
   urls: Schema.Array(TrimmedNonEmptyString),
   sharedModels: Schema.Array(PoolSharedModel),
+  /** Agents without an entry have no limit. Only the machine itself enforces them. */
+  taskLimits: Schema.optionalKey(Schema.Array(PoolTaskLimit)),
+  /**
+   * The user turned the pool off on this machine. It stays a member and keeps what it shared, but
+   * until it is on again it shares nothing and uses nothing.
+   */
+  off: Schema.optionalKey(Schema.Boolean),
   /**
    * Counts how often the machine was let in. Only accepting an invite raises it, which is what
    * separates joining again from a member that hasn't heard of the removal.
@@ -217,16 +229,96 @@ export const PoolUnapprovedServer = Schema.Struct({
 });
 export type PoolUnapprovedServer = typeof PoolUnapprovedServer.Type;
 
+/** One of a machine's agents, as the whole pool may know it: whether it is shared, and as what. */
+export const PoolMachineAgent = Schema.Struct({
+  instanceId: ProviderInstanceId,
+  driver: ProviderDriverKind,
+  name: TrimmedNonEmptyString,
+  /** `unavailable`: ticked, but it can't run now, such as while signed out. */
+  state: Schema.Literals(["shared", "not_shared", "unavailable"]),
+  /** Only the shared ones, in the machine's own order. */
+  models: Schema.Array(Schema.Struct({ slug: TrimmedNonEmptyString, name: TrimmedNonEmptyString })),
+});
+export type PoolMachineAgent = typeof PoolMachineAgent.Type;
+
+/** A turn another machine runs on this one's agent. Says nothing about its project. */
+export const PoolTask = Schema.Struct({
+  taskId: TrimmedNonEmptyString,
+  instanceId: ProviderInstanceId,
+  model: TrimmedNonEmptyString,
+  /** The machine it works for. */
+  environmentId: EnvironmentId,
+  machineLabel: TrimmedNonEmptyString,
+  /** `waiting` for a place under the agent's limit. */
+  state: Schema.Literals(["running", "waiting"]),
+  /** When it started, or started waiting. */
+  since: IsoDateTime,
+});
+export type PoolTask = typeof PoolTask.Type;
+
+/**
+ * What to do when a change would stop tasks of other machines: say which and change nothing, apply
+ * it once they finish while refusing new ones, or stop them. Absent means `stop`.
+ */
+export const PoolWhenBusy = Schema.Literals(["ask", "wait", "stop"]);
+export type PoolWhenBusy = typeof PoolWhenBusy.Type;
+
+/** `busy` answers `ask`: nothing changed. `waiting`: it is now the status's `pendingChange`. */
+export const PoolChangeResult = Schema.Struct({
+  outcome: Schema.Literals(["done", "waiting", "busy"]),
+  /** The running tasks it would stop or waits for. */
+  tasks: Schema.Array(PoolTask),
+});
+export type PoolChangeResult = typeof PoolChangeResult.Type;
+
+/** A change that waits for running tasks. A newer change replaces it. */
+export const PoolPendingChange = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("sharing"),
+    models: Schema.Array(PoolSharedModel),
+    taskLimits: Schema.Array(PoolTaskLimit),
+  }),
+  Schema.Struct({ kind: Schema.Literal("off") }),
+  Schema.Struct({ kind: Schema.Literal("leave") }),
+  Schema.Struct({ kind: Schema.Literal("remove_member"), environmentId: EnvironmentId }),
+  Schema.Struct({ kind: Schema.Literal("sign_out"), instanceId: ProviderInstanceId }),
+]);
+export type PoolPendingChange = typeof PoolPendingChange.Type;
+
+/**
+ * An agent or model of another machine that this one could use and no longer can, so a thread that
+ * has it picked can say what happened instead of quietly moving to another agent.
+ */
+export const PoolFormerAgent = Schema.Struct({
+  /** The provider instance it had on this machine. */
+  instanceId: ProviderInstanceId,
+  driver: ProviderDriverKind,
+  name: TrimmedNonEmptyString,
+  machineLabel: TrimmedNonEmptyString,
+  /** The models that went away. */
+  models: Schema.Array(Schema.Struct({ slug: TrimmedNonEmptyString, name: TrimmedNonEmptyString })),
+  /** `off`: its machine turned the pool off. `self_off` and `self_left` are about this machine. */
+  reason: Schema.Literals(["not_shared", "off", "removed", "self_off", "self_left"]),
+  endedAt: IsoDateTime,
+});
+export type PoolFormerAgent = typeof PoolFormerAgent.Type;
+
 /** What this machine's clients see of the pool. Live, never saved. */
 export const PoolStatus = Schema.Struct({
   /** Null when this machine hasn't joined. */
   poolId: Schema.NullOr(AgentPoolId),
+  /** False while this machine is in a pool and the user has it turned off here. */
+  enabled: Schema.Boolean,
   members: Schema.Array(
     Schema.Struct({
       environmentId: EnvironmentId,
       label: TrimmedNonEmptyString,
       self: Schema.Boolean,
       online: Schema.Boolean,
+      /** The user turned the pool off there. */
+      off: Schema.Boolean,
+      /** As last heard from the machine. Empty until then, unlike `sharedModels`. */
+      agents: Schema.Array(PoolMachineAgent),
       /**
        * Whether everything between the two machines travels encrypted, over https or Tailscale.
        * Null for this machine and while offline.
@@ -256,6 +348,13 @@ export const PoolStatus = Schema.Struct({
       ),
     }),
   ),
+  /** This machine's own limits. */
+  taskLimits: Schema.Array(PoolTaskLimit),
+  /** What other machines run on this one's agents now, oldest first. */
+  tasks: Schema.Array(PoolTask),
+  pendingChange: Schema.NullOr(PoolPendingChange),
+  /** Kept after leaving the pool too. An agent that is shared again is taken off. */
+  formerAgents: Schema.Array(PoolFormerAgent),
   /** Whether this machine has an address other machines can use. False while not joined. */
   hasAddress: Schema.Boolean,
   /** Changes when the shared setup does, so clients know to read it again. */
@@ -271,8 +370,18 @@ export const PoolJoinInput = Schema.Struct({
   invite: Schema.NullOr(PoolInvite),
 });
 export const PoolCancelInviteInput = Schema.Struct({ code: TrimmedNonEmptyString });
-export const PoolRemoveMemberInput = Schema.Struct({ environmentId: EnvironmentId });
-export const PoolSetSharedModelsInput = Schema.Struct({ models: Schema.Array(PoolSharedModel) });
+const whenBusy = Schema.optionalKey(PoolWhenBusy);
+export const PoolLeaveInput = Schema.Struct({ whenBusy });
+export const PoolSetEnabledInput = Schema.Struct({ enabled: Schema.Boolean, whenBusy });
+export const PoolRemoveMemberInput = Schema.Struct({ environmentId: EnvironmentId, whenBusy });
+export const PoolSignOutInput = Schema.Struct({ instanceId: ProviderInstanceId, whenBusy });
+export const PoolStopTaskInput = Schema.Struct({ taskId: TrimmedNonEmptyString });
+export const PoolSetSharedModelsInput = Schema.Struct({
+  models: Schema.Array(PoolSharedModel),
+  /** Absent keeps the limits there are. */
+  taskLimits: Schema.optionalKey(Schema.Array(PoolTaskLimit)),
+  whenBusy,
+});
 export const PoolEditSetupInput = Schema.Struct({ edit: PoolSetupEdit });
 export const PoolSaveSecretInput = Schema.Struct({
   ref: PoolSecretRef,

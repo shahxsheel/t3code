@@ -3560,6 +3560,8 @@ const layerWsRpc = (
         const databaseStorage = yield* DatabaseStorage.DatabaseStorage;
         const serverSettings = yield* ServerSettings.ServerSettingsService;
         const poolMembership = yield* PoolMembership.PoolMembership;
+        const poolChangeDone = { outcome: "done" as const, tasks: [] };
+        const poolNotBuilt = new PoolRequestError({ message: "This isn't available yet." });
         const poolProjectSync = yield* ProjectSync.ProjectSync;
         const poolLogins = yield* PoolLogins.PoolLogins;
         const peerLinks = yield* PeerLinks.PeerLinks;
@@ -4433,15 +4435,22 @@ const layerWsRpc = (
             poolMembership.createInvite.pipe(Effect.mapError(PoolMembership.toRequestError)),
           [WS_METHODS.agentPoolCancelInvite]: ({ code }) => poolMembership.cancelInvite(code),
           [WS_METHODS.agentPoolLeave]: () =>
-            poolMembership.leave.pipe(Effect.mapError(PoolMembership.toRequestError)),
+            poolMembership.leave.pipe(
+              Effect.as(poolChangeDone),
+              Effect.mapError(PoolMembership.toRequestError),
+            ),
           [WS_METHODS.agentPoolRemoveMember]: ({ environmentId }) =>
             poolMembership
               .removeMember(environmentId)
-              .pipe(Effect.mapError(PoolMembership.toRequestError)),
-          [WS_METHODS.agentPoolSetSharedModels]: ({ models }) =>
+              .pipe(Effect.as(poolChangeDone), Effect.mapError(PoolMembership.toRequestError)),
+          [WS_METHODS.agentPoolSetSharedModels]: ({ models, taskLimits }) =>
             poolMembership
-              .setSharedModels(models)
-              .pipe(Effect.mapError(PoolMembership.toRequestError)),
+              .setSharedModels(models, taskLimits)
+              .pipe(Effect.as(poolChangeDone), Effect.mapError(PoolMembership.toRequestError)),
+          [WS_METHODS.agentPoolSetEnabled]: () => poolNotBuilt,
+          [WS_METHODS.agentPoolStopTask]: () => poolNotBuilt,
+          [WS_METHODS.agentPoolCancelPendingChange]: () => poolNotBuilt,
+          [WS_METHODS.agentPoolSignOut]: () => poolNotBuilt,
           [WS_METHODS.agentPoolEditSetup]: ({ edit }) =>
             poolMembership.editSetup(edit).pipe(Effect.mapError(PoolMembership.toRequestError)),
           [WS_METHODS.agentPoolSaveSecret]: ({ ref, value }) =>

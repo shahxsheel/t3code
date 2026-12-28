@@ -62,15 +62,20 @@ import {
   TurnItemId,
 } from "./baseSchemas.ts";
 import {
+  PoolChangeResult,
   PoolEditSetupInput,
   PoolInvite,
   PoolJoinInput,
+  PoolLeaveInput,
   PoolRemoveMemberInput,
   PoolRequestError,
   PoolApproveServerInput,
   PoolCancelInviteInput,
   PoolSaveSecretInput,
+  PoolSetEnabledInput,
   PoolSetSharedModelsInput,
+  PoolSignOutInput,
+  PoolStopTaskInput,
   PoolSetupResult,
   PoolStatus,
   PoolIgnoredFilesChoice,
@@ -704,6 +709,10 @@ export const WS_METHODS = {
   agentPoolLeave: "agentPool.leave",
   agentPoolRemoveMember: "agentPool.removeMember",
   agentPoolSetSharedModels: "agentPool.setSharedModels",
+  agentPoolSetEnabled: "agentPool.setEnabled",
+  agentPoolStopTask: "agentPool.stopTask",
+  agentPoolCancelPendingChange: "agentPool.cancelPendingChange",
+  agentPoolSignOut: "agentPool.signOut",
   agentPoolEditSetup: "agentPool.editSetup",
   agentPoolSaveSecret: "agentPool.saveSecret",
   agentPoolApproveServer: "agentPool.approveServer",
@@ -1254,17 +1263,43 @@ const WsAgentPoolCancelInviteRpc = Rpc.make(WS_METHODS.agentPoolCancelInvite, {
 });
 
 const WsAgentPoolLeaveRpc = Rpc.make(WS_METHODS.agentPoolLeave, {
-  payload: Schema.Struct({}),
+  payload: PoolLeaveInput,
+  success: PoolChangeResult,
   error: agentPoolError,
 });
 
 const WsAgentPoolRemoveMemberRpc = Rpc.make(WS_METHODS.agentPoolRemoveMember, {
   payload: PoolRemoveMemberInput,
+  success: PoolChangeResult,
   error: agentPoolError,
 });
 
 const WsAgentPoolSetSharedModelsRpc = Rpc.make(WS_METHODS.agentPoolSetSharedModels, {
   payload: PoolSetSharedModelsInput,
+  success: PoolChangeResult,
+  error: agentPoolError,
+});
+
+const WsAgentPoolSetEnabledRpc = Rpc.make(WS_METHODS.agentPoolSetEnabled, {
+  payload: PoolSetEnabledInput,
+  success: PoolChangeResult,
+  error: agentPoolError,
+});
+
+const WsAgentPoolStopTaskRpc = Rpc.make(WS_METHODS.agentPoolStopTask, {
+  payload: PoolStopTaskInput,
+  error: agentPoolError,
+});
+
+const WsAgentPoolCancelPendingChangeRpc = Rpc.make(WS_METHODS.agentPoolCancelPendingChange, {
+  payload: Schema.Struct({}),
+  error: agentPoolError,
+});
+
+/** `agentPoolAuthLogout`, but it can wait for running tasks. */
+const WsAgentPoolSignOutRpc = Rpc.make(WS_METHODS.agentPoolSignOut, {
+  payload: PoolSignOutInput,
+  success: PoolChangeResult,
   error: agentPoolError,
 });
 
@@ -3029,6 +3064,10 @@ export const WsRpcGroup = RpcGroup.make(
   WsAgentPoolLeaveRpc,
   WsAgentPoolRemoveMemberRpc,
   WsAgentPoolSetSharedModelsRpc,
+  WsAgentPoolSetEnabledRpc,
+  WsAgentPoolStopTaskRpc,
+  WsAgentPoolCancelPendingChangeRpc,
+  WsAgentPoolSignOutRpc,
   WsAgentPoolEditSetupRpc,
   WsAgentPoolSaveSecretRpc,
   WsAgentPoolApproveServerRpc,

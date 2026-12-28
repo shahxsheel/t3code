@@ -373,6 +373,7 @@ const make = Effect.gen(function* () {
                   : upstreams.send(message.server, message.client, message.message),
               );
             case "attachment":
+            case "task_state":
               return Effect.void;
             default:
               return Deferred.await(project).pipe(

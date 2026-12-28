@@ -970,6 +970,7 @@ const make = Effect.gen(function* () {
           reportsContextWindow: provider.reportsContextWindow,
           supportsConversationRollback: provider.supportsConversationRollback,
         },
+        endingModels: [],
       });
     }
     return revision === loginRevision ? [{ shareable, shared }] : [];

@@ -19,6 +19,20 @@ const present = (paths: ReadonlyArray<string>) =>
 
 /** The code the worker loads, and nothing else of a source checkout (its `.env` and `.git`). */
 const codeOf = (entry: string) => {
+  // The desktop app: its archive and the native parts beside it, not the rest of the bundle.
+  const packed = entry.indexOf(`${NodePath.sep}app.asar${NodePath.sep}`);
+  if (packed >= 0) {
+    const resources = entry.slice(0, packed);
+    return present(
+      [
+        "app.asar",
+        "app.asar.unpacked",
+        "node_modules",
+        // Electron checks the archive against the hash in here.
+        "../Info.plist",
+      ].map((name) => NodePath.join(resources, name)),
+    );
+  }
   const installed = entry.indexOf(`${NodePath.sep}node_modules${NodePath.sep}`);
   if (installed >= 0) return [entry.slice(0, installed + `${NodePath.sep}node_modules`.length)];
   const server = NodePath.resolve(entry, "../..");
@@ -32,11 +46,15 @@ const codeOf = (entry: string) => {
   ]);
 };
 
-/** Homebrew's Node loads libraries from beside it. */
-const sharedLibraries = (program: string) =>
-  ["/opt/homebrew", "/usr/local"].flatMap((prefix) =>
+/** The desktop app's Electron and Homebrew's Node load libraries from beside them. */
+const sharedLibraries = (program: string) => [
+  ...present([NodePath.resolve(program, "../../Frameworks")]).filter((folder) =>
+    NodeFS.existsSync(NodePath.join(folder, "Electron Framework.framework")),
+  ),
+  ...["/opt/homebrew", "/usr/local"].flatMap((prefix) =>
     program.startsWith(`${prefix}/Cellar/`) ? present([`${prefix}/Cellar`, `${prefix}/opt`]) : [],
-  );
+  ),
+];
 
 /** Throws where the SDK is not installed. */
 export const grokRuntime = (program: string, platform: NodeJS.Platform, arch: string) => {

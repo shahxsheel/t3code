@@ -412,13 +412,31 @@ const make = Effect.gen(function* () {
 
     const folder = yield* privateDirectory(path.join(agentsFolder, instanceId));
     const loginFolder = yield* privateDirectory(path.join(folder, "login"));
-    // Only Node from a plain install: the desktop app and the standalone server aren't supported.
+    // This server's own Node or Electron. The standalone server has neither to give.
     let runtime: ReturnType<typeof grokRuntime> | undefined;
     if (driver === "cursor") {
-      if (platform !== "darwin" || electron || standalone || executable !== executablePath) {
+      if (platform !== "darwin" || standalone || executable !== executablePath) {
         return yield* new AgentSandboxUnavailableError({
           driver,
           reason: "agent_not_supported",
+        });
+      }
+      // The SDK names a folder after the copy's whole path, and a name holds 255 bytes. A copy
+      // is two hashes and `work` under `agent-pool/copies`.
+      const copyPath = path.join(
+        stateDir,
+        "agent-pool",
+        "copies",
+        "0".repeat(64),
+        "0".repeat(64),
+        "work",
+      );
+      if (Buffer.byteLength(copyPath) > 256) {
+        return yield* new AgentSandboxUnavailableError({
+          driver,
+          reason: "setup_needed",
+          setupStep:
+            "The path of T3 Code's data folder on this machine is too long for Grok Build. Move it to a shorter path.",
         });
       }
       runtime = yield* Effect.try({
@@ -533,6 +551,8 @@ const make = Effect.gen(function* () {
       state,
       copied,
       linked,
+      // An argument: a packaged Electron ignores it in NODE_OPTIONS.
+      preload: driver === "cursor" ? ["--require", path.join(state, "t3-pool-preload.cjs")] : [],
       env: (lang: string | undefined) => ({
         HOME: home,
         PATH: "/usr/bin:/bin",
@@ -557,7 +577,8 @@ const make = Effect.gen(function* () {
           : {}),
         ...(driver === "cursor"
           ? {
-              NODE_OPTIONS: `--require ${JSON.stringify(path.join(state, "t3-pool-preload.cjs"))}`,
+              // Without it the desktop app's program starts the app, not Node.
+              ...(electron ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
               // Homebrew's Node stops if it may not read its OpenSSL settings in /opt/homebrew.
               OPENSSL_CONF: "/dev/null",
               ...(purpose === "run" && token !== undefined ? { CURSOR_API_KEY: token } : {}),
@@ -753,7 +774,7 @@ const make = Effect.gen(function* () {
       };
       wrap = (home, args, lang) => ({
         command: macSandbox,
-        args: ["-f", writeProfile(home), executable, ...args],
+        args: ["-f", writeProfile(home), executable, ...home.preload, ...args],
         cwd: copyRoot,
         env: home.env(lang),
       });

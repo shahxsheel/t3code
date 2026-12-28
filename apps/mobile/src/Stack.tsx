@@ -118,6 +118,10 @@ import { SettingsProviderModelsRouteScreen } from "./features/settings/SettingsP
 import { SettingsProviderRouteScreen } from "./features/settings/SettingsProviderRouteScreen";
 import { SettingsProviderSessionsRouteScreen } from "./features/settings/SettingsProviderSessionsRouteScreen";
 import { AccountRouteScreen, AccountSheetHost } from "./features/layout/account-presentation";
+import {
+  SettingsAgentPoolJoinRouteScreen,
+  SettingsAgentPoolRouteScreen,
+} from "./features/settings/pool/SettingsAgentPoolRouteScreen";
 import { SettingsAccessClientRouteScreen } from "./features/settings/access/SettingsAccessClientRouteScreen";
 import {
   SettingsAccessPermissionsRouteScreen,
@@ -212,6 +216,8 @@ const ROUTE_TITLES: Readonly<Record<string, string | Msg>> = {
   SettingsWorktrees: msg("Worktrees"),
   SettingsLabs: msg("Labs"),
   SettingsProviderAccounts: msg("Providers"),
+  SettingsAgentPool: msg("Agent pool"),
+  SettingsAgentPoolJoin: msg("Join an agent pool"),
   SettingsProviderEnvironments: msg("Account"),
   SettingsUsageSource: msg("Usage source"),
   SettingsTextGenerator: msg("Text generator"),
@@ -313,6 +319,15 @@ const SETTINGS_SCREENS = {
   }),
   SettingsPairingLink: createNativeStackScreen({
     screen: SettingsPairingLinkRouteScreen,
+    options: settingsPage(),
+  }),
+  SettingsAgentPool: createNativeStackScreen({
+    screen: SettingsAgentPoolRouteScreen,
+    linking: "settings/agent-pool",
+    options: settingsPage(),
+  }),
+  SettingsAgentPoolJoin: createNativeStackScreen({
+    screen: SettingsAgentPoolJoinRouteScreen,
     options: settingsPage(),
   }),
   // Old links to New threads and Agent behavior open Threads, which absorbed them.

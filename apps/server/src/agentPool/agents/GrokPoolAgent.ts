@@ -1,15 +1,11 @@
 import { type ProviderAuthMethod, ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import { loadCursorSdk } from "@t3tools/provider-cursor/server/sdk";
-import { CursorSettings } from "@t3tools/provider-cursor/settings";
 import * as ProviderAuthFlow from "@t3tools/provider-core/server/providerAuthFlow";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import * as Redacted from "effect/Redacted";
-import * as Schema from "effect/Schema";
 
 import type { PoolAgent, PoolSignInInput } from "../PoolAgents.ts";
-
-export const decodeGrokConfig = Schema.decodeUnknownOption(CursorSettings);
 
 const METHODS: ReadonlyArray<ProviderAuthMethod> = [
   {

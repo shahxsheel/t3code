@@ -56,9 +56,11 @@ import type * as RpcGroup from "effect/rpc/RpcGroup";
 import type * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import { ServerConfig } from "../config.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { forkParked } from "../serverActivation.ts";
+import { makeAttachmentSender } from "./poolAttachments.ts";
 import * as PoolConnection from "./PoolConnection.ts";
 import { type PoolProjectSession, PoolSessionEndedError } from "./PoolConnection.ts";
 import { makePoolMcpUpstreams } from "./PoolMcpUpstreams.ts";
@@ -80,7 +82,6 @@ type CallPayload<Tag extends RpcGroup.Rpcs<typeof PoolHostRpcs>["_tag"]> = Param
   PoolProjectSession["call"][Tag]
 >[0];
 type StartKind = CallPayload<"startTurn">["kind"];
-type TurnMessage = ProviderAdapterTurnInput["message"];
 
 interface Turn {
   readonly input: ProviderAdapterTurnInput;
@@ -124,7 +125,6 @@ const pooledCapabilities = (
 ): OrchestrationV2ProviderCapabilities => ({
   ...capabilities,
   sessions: { ...capabilities.sessions, supportsMultipleProviderThreadsPerSession: false },
-  turns: { ...capabilities.turns, activeSteeringAcceptsAttachments: false },
   tools: { ...capabilities.tools, supportsBackgroundWait: false },
 });
 
@@ -140,12 +140,8 @@ const runPolicy = (policy: ProviderAdapterRuntimePolicy) =>
         refuse("Agents on other machines run with Full access or Ask first. Pick one of the two."),
       );
 
-const withoutAttachments = ({ attachments }: Pick<TurnMessage, "attachments">) =>
-  attachments.length === 0
-    ? Effect.void
-    : Effect.fail(refuse("Agents on other machines can't receive attachments yet."));
-
 const make = Effect.gen(function* () {
+  const { attachmentsDir } = yield* ServerConfig;
   const connection = yield* PoolConnection.PoolConnection;
   const membership = yield* PoolMembership.PoolMembership;
   const sync = yield* ProjectSync.ProjectSync;
@@ -392,6 +388,7 @@ const make = Effect.gen(function* () {
         projectRoot: cwd,
         handlers,
       });
+      const sendAttachments = yield* makeAttachmentSender(session, attachmentsDir);
       yield* Effect.addFinalizer(() => Effect.sync(() => (closing = true)));
 
       const call = <A>(
@@ -592,7 +589,7 @@ const make = Effect.gen(function* () {
               cause,
             });
           policyNow = yield* runPolicy(start.runtimePolicy).pipe(Effect.mapError(failed));
-          yield* withoutAttachments(start.message).pipe(Effect.mapError(failed));
+          yield* call(sendAttachments(start.message.attachments), failed);
           const started: Turn = {
             input: start,
             active: true,
@@ -768,7 +765,7 @@ const make = Effect.gen(function* () {
               providerTurnId,
               cause,
             });
-          yield* withoutAttachments(message).pipe(Effect.mapError(wrap));
+          yield* call(sendAttachments(message.attachments), wrap);
           yield* call(
             session.call.steerTurn(
               toHost({

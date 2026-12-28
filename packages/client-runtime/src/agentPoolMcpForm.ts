@@ -93,6 +93,11 @@ export function poolMcpServer(
   },
 ): { readonly server: PoolMcpServer; readonly clientSecret: string | null } {
   const names = secretNames(options.saved);
+  // A blank row isn't an argument, but a saved server can have an empty one.
+  const keptEmpty =
+    options.saved?.transport.type === "stdio" &&
+    options.saved.transport.args.some((argument) => argument.length === 0);
+  const rows = draft.args.filter((row) => keptEmpty || row.value.trim() !== "");
   const variables = draft.variables.map((variable) => {
     const name = variable.name.trim();
     return variable.savedAs !== undefined && variable.value === ""
@@ -107,7 +112,7 @@ export function poolMcpServer(
       ? {
           type: "stdio",
           command: draft.command.trim(),
-          args: draft.args.map((row) => parseText(row.value, names)),
+          args: rows.map((row) => parseText(row.value, names)),
           env: variables,
         }
       : {

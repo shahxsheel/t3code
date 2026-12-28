@@ -203,8 +203,8 @@ export function ComposerControlsBar(props: {
       // The trigger grows away from this edge when its model or effort label changes.
       popupAlign={composerControlsCollapsed ? "start" : "end"}
       disabled={providerCatalogPending || isSendBusy}
-      // With nothing selected there is no first model to add another to.
-      multipleModelsEnabled={multipleModelsEnabled && !needsModelPick}
+      // With nothing usable selected there is no first model to add another to.
+      multipleModelsEnabled={multipleModelsEnabled && !needsModelPick && pickProblem === null}
       multipleModelSelections={multipleModelSelections}
       {...(needsModelPick ? { triggerLabel: gt`Pick a model` } : {})}
       {...(pickProblem === null ? {} : { pickProblem })}

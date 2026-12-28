@@ -29,14 +29,14 @@ export function resolvePoolPresence(
 export const resolveAgentSpace = (saved: AgentSpace, presence: PoolPresence): AgentSpace =>
   presence === "no" ? "both" : saved;
 
-export const instanceAgentSpace = (instanceId: ProviderInstanceId): ThreadAgentSpace =>
+const instanceAgentSpace = (instanceId: ProviderInstanceId): ThreadAgentSpace =>
   isPooledInstanceId(instanceId) ? "pool" : "local";
 
 export const isInstanceInAgentSpace = (instanceId: ProviderInstanceId, space: AgentSpace) =>
   space === "both" || instanceAgentSpace(instanceId) === space;
 
 /** The agent a thread uses now. */
-export const threadAgentInstanceId = (
+const threadAgentInstanceId = (
   thread: Pick<EnvironmentThreadShell, "modelSelection" | "runtime">,
 ): ProviderInstanceId => thread.runtime?.providerInstanceId ?? thread.modelSelection.instanceId;
 

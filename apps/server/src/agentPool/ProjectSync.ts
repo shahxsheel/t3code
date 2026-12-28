@@ -115,10 +115,13 @@ export class ProjectSyncError extends Schema.TaggedError<ProjectSyncError>()("Pr
         return `${file} changed while it was being synced. Retry when it stops changing.`;
       case "mass_deletion":
         return `The agent's copy of the project lost ${this.lost ?? "many"} of ${this.total ?? "its"} files, so syncing stopped before removing them here. The copy starts over next time.`;
+      // Either machine can be the one that says these.
       case "disk_full":
-        return "The machine this agent runs on has no room for a copy of the project.";
+        return "Couldn't sync the project: a disk is full. Free up space on the project's machine or the agent's.";
       case "file_system":
-        return "Could not sync the project with the machine this agent runs on.";
+        return this.path === undefined
+          ? "Couldn't sync the project between its machine and the agent's."
+          : `Couldn't sync ${this.path} between the project's machine and the agent's.`;
     }
   }
 }
@@ -127,6 +130,8 @@ export interface ProjectSyncConflict {
   readonly path: PoolRelativePath;
   /** What the agent wrote, kept for the thread. Null when it deleted the file. */
   readonly agentVersion: ChatAttachment | null;
+  /** The project can't take any edit there, so the agent mustn't just try again. */
+  readonly refused: boolean;
 }
 
 /** A path that isn't synced, and why. */
@@ -369,8 +374,9 @@ const saveConflict = Effect.fn("ProjectSync.saveConflict")(function* (
   snapshot: PoolSnapshot,
   path: PoolRelativePath,
   file: PoolFile | null,
+  refused: boolean,
 ) {
-  if (file === null) return { path, agentVersion: null };
+  if (file === null) return { path, agentVersion: null, refused };
   return yield* io(async () => {
     const descriptor =
       file.type === "link"
@@ -397,7 +403,7 @@ const saveConflict = Effect.fn("ProjectSync.saveConflict")(function* (
       const source = snapshot.blobs.path(file.hash);
       await NodeFSP.copyFile(source, destination, NodeFSP.constants.COPYFILE_EXCL);
     }
-    return { path, agentVersion: attachment };
+    return { path, agentVersion: attachment, refused };
   }, path);
 });
 
@@ -563,12 +569,19 @@ const projectSession = Effect.fn("ProjectSync.projectSession")(function* (input:
   });
   yield* lock.withPermit(start);
 
+  const inUse = (folder: string) => {
+    for (const path of advertised.keys())
+      if (!late.has(path) && path.startsWith(`${folder}/`)) return true;
+    return false;
+  };
   const mergeFile = Effect.fnUntraced(function* (change: PoolFileChange, names: NameCache) {
     const { path, base, file: agent } = change;
-    const refused: PoolMergedFile = { path, file: null, conflict: true };
+    const refused = { path, file: null, conflict: true, refused: true };
+    if (agent) yield* io(async () => tree.respell(path, names, inUse), path);
     for (let attempt = 0; attempt < 4; attempt++) {
       // Another spelling of a name can open a file the agent may not have.
-      if (!(yield* io(async () => tree.exact(path, names), path))) return refused;
+      if (!(yield* io(async () => tree.exact(path, names), path)))
+        return agent ? refused : { path, file: null, conflict: false };
       const inspected = yield* io(() => snapshot.inspect(path, { hold: true }), path).pipe(
         Effect.result,
       );
@@ -595,7 +608,7 @@ const projectSession = Effect.fn("ProjectSync.projectSession")(function* (input:
         const { cause, reason } = applied.failure;
         if (isUnsafePoolPath(cause)) return refused;
         if (isBlockedPoolPath(cause) || hasCode(cause, "EACCES", "EPERM", "ENAMETOOLONG"))
-          return { path, file: project, conflict: true };
+          return { path, file: project, conflict: true, refused: true };
         if (reason === "file_changed") return undefined;
         return yield* applied.failure;
       }).pipe(Effect.ensuring(Effect.sync(() => closeEntry(entry))));
@@ -673,16 +686,22 @@ const projectSession = Effect.fn("ProjectSync.projectSession")(function* (input:
             yield* input.saveWithheld;
           }
           for (const change of message.changes) {
-            const result = accepted.has(change.path)
+            const outcome = accepted.has(change.path)
               ? yield* mergeFile(change, names)
-              : { path: change.path, file: null, conflict: true };
-            if (result.conflict) {
+              : { path: change.path, file: null, conflict: true, refused: true };
+            const result: PoolMergedFile = {
+              path: outcome.path,
+              file: outcome.file,
+              conflict: outcome.conflict,
+            };
+            if (outcome.conflict) {
               const conflict = yield* saveConflict(
                 input.attachmentsDir,
                 session.threadId,
                 snapshot,
                 change.path,
                 change.file,
+                "refused" in outcome,
               );
               yield* Queue.offer(conflicts, conflict);
             }
@@ -872,6 +891,11 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
       await atomicText(journal, lines.map((line) => `${line}\n`).join(""));
     });
 
+  const inUse = (folder: string) => {
+    for (const path of baseline.keys())
+      if (!isLate(path) && path.startsWith(`${folder}/`)) return true;
+    return false;
+  };
   const reconcile = Effect.fnUntraced(function* (
     path: PoolRelativePath,
     file: PoolFile | null,
@@ -893,7 +917,11 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
     const settled: JournalEntry = held ? { path, file, blocked: true } : { path, file };
     // Whatever can't be replaced now is taken for the agent's edit, which the project judges.
     let entry: JournalEntry = { path, file, editBase: expected ?? null };
-    for (let attempt = 0; attempt < 4; attempt++) {
+    if (wanted) yield* io(async () => tree.respell(path, names, inUse), path);
+    // A file to delete whose folder was since renamed in case only is gone already.
+    const gone = !wanted && !(yield* io(async () => tree.exact(path, names), path));
+    if (gone) entry = settled;
+    for (let attempt = 0; !gone && attempt < 4; attempt++) {
       const inspected = yield* io(() => snapshot.inspect(path, { hold: true }), path).pipe(
         Effect.result,
       );
@@ -1297,8 +1325,9 @@ const make = Effect.gen(function* () {
 
   const choiceFile = (project: ProjectId, host: EnvironmentId) =>
     NodePath.join(choices, key(JSON.stringify([project, host])));
-  const withheldFile = (project: ProjectId, host: EnvironmentId) =>
-    `${choiceFile(project, host)}.withheld`;
+  // One per project: an agent on any machine can expose a file to all the others.
+  const withheldFile = (project: ProjectId) => NodePath.join(choices, `${key(project)}.withheld`);
+  const withholding = yield* Semaphore.make(1);
   const rebuildFile = (project: ProjectId, host: EnvironmentId, thread: ThreadId) =>
     NodePath.join(rebuilds, key(JSON.stringify([project, host, thread])));
   const copyDir = (project: EnvironmentId, thread: ThreadId) =>
@@ -1336,8 +1365,20 @@ const make = Effect.gen(function* () {
       return text === undefined ? undefined : parseChoice(text);
     });
 
-  const loadWithheld = (project: ProjectId, host: EnvironmentId) =>
-    io(async () => new Set(parsePaths((await optionalText(withheldFile(project, host))) ?? "[]")));
+  const loadWithheld = (project: ProjectId) =>
+    io(async () => new Set(parsePaths((await optionalText(withheldFile(project))) ?? "[]")));
+
+  /** Adds to what is stored, which other sessions of the project write too. */
+  const saveWithheld = (project: ProjectId, paths: ReadonlySet<PoolRelativePath>) =>
+    loadWithheld(project).pipe(
+      Effect.flatMap((stored) =>
+        io(async () => {
+          await privateDirectory(choices);
+          await atomicText(withheldFile(project), JSON.stringify([...stored.union(paths)]));
+        }),
+      ),
+      withholding.withPermit,
+    );
 
   const requireGit = Effect.fnUntraced(function* (root: string) {
     const result = yield* git
@@ -1356,7 +1397,7 @@ const make = Effect.gen(function* () {
   }: Parameters<ProjectSync["Service"]["ignoredFiles"]>[0]) {
     const choice = yield* loadChoice(projectId, host);
     if (checkOnly && choice) return { entries: [], choice: Option.some(choice), leftOut: [] };
-    const withheld = yield* loadWithheld(projectId, host);
+    const withheld = yield* loadWithheld(projectId);
     return yield* Effect.scoped(
       Effect.gen(function* () {
         const tree = yield* openTree(projectRoot);
@@ -1427,7 +1468,6 @@ const make = Effect.gen(function* () {
       for (const { path } of choice.entries) poolPath(path);
       await privateDirectory(choices);
       await atomicText(choiceFile(choice.projectId, choice.environmentId), JSON.stringify(choice));
-      await NodeFSP.rm(withheldFile(choice.projectId, choice.environmentId), { force: true });
     });
   });
 
@@ -1447,7 +1487,7 @@ const make = Effect.gen(function* () {
     );
     const blobRoot = NodePath.join(directory, "blobs");
     yield* io(() => privateDirectory(blobRoot));
-    const withheld = yield* loadWithheld(projectId, session.peer);
+    const withheld = yield* loadWithheld(projectId);
     const rebuild = rebuildFile(projectId, session.peer, session.threadId);
     return yield* projectSession({
       session,
@@ -1456,10 +1496,7 @@ const make = Effect.gen(function* () {
       rulesDir: NodePath.join(directory, "rules"),
       loadChoice: loadChoice(projectId, session.peer),
       withheld,
-      saveWithheld: io(async () => {
-        await privateDirectory(choices);
-        await atomicText(withheldFile(projectId, session.peer), JSON.stringify([...withheld]));
-      }),
+      saveWithheld: saveWithheld(projectId, withheld),
       rebuild: (yield* io(() => optionalText(rebuild))) ?? null,
       requestRebuild: io(async () => {
         await privateDirectory(rebuilds);

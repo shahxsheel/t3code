@@ -92,14 +92,22 @@ const channel = <Message>() =>
     };
   });
 
-const pair = Effect.fn("ProjectSyncTest.pair")(function* (root: string) {
+const pair = Effect.fn("ProjectSyncTest.pair")(function* (
+  root: string,
+  { thread = threadId, host = hostPeer } = {},
+) {
   const service = yield* ProjectSync.ProjectSync;
   const toHost = yield* channel<PoolToHost>();
   const toProject = yield* channel<PoolToProject>();
-  const common = { sessionId, threadId, connected: Stream.succeed(true), ended: Effect.never };
+  const common = {
+    sessionId,
+    threadId: thread,
+    connected: Stream.succeed(true),
+    ended: Effect.never,
+  };
   const projectSession: PoolProjectSession = {
     ...common,
-    peer: hostPeer,
+    peer: host,
     call: {} as PoolProjectSession["call"],
     send: toHost.send,
     settled: toHost.settled,
@@ -386,7 +394,7 @@ it.live("converges across seeded delayed concurrent edits without losing project
           yield* session.settle;
           if (overlaps) {
             const conflict = yield* Stream.runHead(session.project.conflicts);
-            assert.equal(conflict._tag, "Some");
+            assert.equal(Option.getOrThrow(conflict).refused, false);
           } else projectRows[4] = copyRows[4]!;
           expected.set(path, projectRows);
           for (const [path, text] of expected) {
@@ -419,7 +427,9 @@ it.live(
           yield* write(session.copy.root, "folder/target", "agent edit");
           yield* session.copy.flush;
           yield* session.toProject.settled;
-          assert.equal((yield* Stream.runHead(session.project.conflicts))._tag, "Some");
+          const conflict = yield* Stream.runHead(session.project.conflicts);
+          // Nothing the agent writes there can get through, so it mustn't be asked to redo it.
+          assert.equal(Option.getOrThrow(conflict).refused, true);
           assert.equal(yield* read(outside, "target"), "outside contents");
           const tools = yield* CopyFileTools.CopyFileTools;
           yield* disk(() => NodeFSP.symlink(outside, NodePath.join(session.copy.root, "outside")));
@@ -431,6 +441,15 @@ it.live(
           assert.deepEqual(
             (yield* tools.search(session.copy.root, { pattern: "^needle$" })).matches,
             [{ path: poolPath("notes"), line: 2, text: "needle" }],
+          );
+          // Installed packages come after the project's own files, or they use up the limit.
+          yield* disk(() => NodeFSP.mkdir(NodePath.join(session.copy.root, "node_modules")));
+          yield* write(session.copy.root, "node_modules/many", "noisy\n".repeat(300));
+          yield* disk(() => NodeFSP.mkdir(NodePath.join(session.copy.root, "src")));
+          yield* write(session.copy.root, "src/own", "noisy\n");
+          assert.equal(
+            (yield* tools.search(session.copy.root, { pattern: "noisy" })).matches[0]?.path,
+            "src/own",
           );
           const inaccessible = yield* tools
             .read(session.copy.root, { path: poolPath("outside/target") })
@@ -701,14 +720,20 @@ it.live("keeps an ignored secret from an agent that edits the ignore file, until
       Effect.gen(function* () {
         yield* write(root, ".gitignore", ".env\nlater\n");
         yield* write(root, ".env", "secret");
-        const visit = (exposeSecrets = false) =>
+        const visit = (exposeSecrets = false, host = hostPeer) =>
           Effect.scoped(
             Effect.gen(function* () {
-              const session = yield* pair(root);
+              // A second thread that is open meanwhile and writes the list too.
+              const other = exposeSecrets
+                ? yield* pair(root, { thread: ThreadId.make("other") })
+                : undefined;
+              const session = yield* pair(root, { host });
               if (exposeSecrets) {
                 yield* write(session.copy.root, ".gitignore", "# nothing\n");
                 yield* session.settle;
                 yield* write(root, "later", "secret");
+                yield* write(other!.copy.root, ".gitignore", "# mine\n");
+                yield* other!.settle;
               }
               yield* session.settle;
               yield* session.project.beforeTurn;
@@ -721,10 +746,10 @@ it.live("keeps an ignored secret from an agent that edits the ignore file, until
           );
         const hidden = [".git", ".gitignore"];
         const exposed = yield* visit(true);
-        assert.equal(yield* read(root, ".gitignore"), "# nothing\n");
         assert.deepEqual(exposed, { copy: hidden, leftOut: [".env", "later"] });
         yield* disk(() => NodeFSP.rm(NodePath.join(root, "later")));
         assert.deepEqual((yield* visit()).copy, hidden);
+        assert.deepEqual((yield* visit(false, EnvironmentId.make("machine-c"))).copy, hidden);
         const service = yield* ProjectSync.ProjectSync;
         const { entries } = yield* service.ignoredFiles({
           projectId,
@@ -777,6 +802,45 @@ it.live("drops old versions on both machines, and sends one again when a file re
           assert.equal(yield* read(root, "file"), "version 1\n");
         }),
       0,
+    ),
+  ),
+);
+
+it.live("syncs a folder renamed in case only, from either machine", () =>
+  live(
+    fixture((root) =>
+      Effect.gen(function* () {
+        yield* disk(() => NodeFSP.mkdir(NodePath.join(root, "Parts")));
+        yield* write(root, "Parts/a", "a");
+        yield* write(root, ".gitignore", ".DS_Store\n");
+        const session = yield* pair(root);
+        const rename = (folder: string, from: string, to: string) =>
+          disk(() => NodeFSP.rename(NodePath.join(folder, from), NodePath.join(folder, to))).pipe(
+            Effect.andThen(session.settle),
+            Effect.andThen(session.settle),
+          );
+        yield* rename(root, "Parts", "parts");
+        assert.deepEqual(yield* names(session.copy.root), [".git", ".gitignore", "parts"]);
+        // Nothing syncs this file, yet the folder has to take the new spelling around it.
+        yield* write(root, "parts/.DS_Store", "junk");
+        yield* rename(session.copy.root, "parts", "PARTS");
+        assert.deepEqual(yield* names(root), [".git", ".gitignore", "PARTS"]);
+        assert.equal(yield* read(root, "PARTS/a"), "a");
+        // A folder emptied by a move doesn't stay behind on the other machine.
+        yield* disk(() => NodeFSP.mkdir(NodePath.join(session.copy.root, "moved")));
+        yield* rename(session.copy.root, "PARTS/a", "moved/a");
+        yield* disk(() =>
+          NodeFSP.rm(NodePath.join(session.copy.root, "PARTS"), { recursive: true }),
+        );
+        yield* session.settle;
+        assert.deepEqual(yield* names(root), [".git", ".gitignore", "PARTS", "moved"]);
+        yield* disk(() => NodeFSP.rm(NodePath.join(root, "PARTS/.DS_Store")));
+        yield* write(root, "PARTS/b", "b");
+        yield* session.settle;
+        yield* disk(() => NodeFSP.rm(NodePath.join(root, "PARTS/b")));
+        yield* session.settle;
+        assert.deepEqual(yield* names(session.copy.root), [".git", ".gitignore", "moved"]);
+      }),
     ),
   ),
 );

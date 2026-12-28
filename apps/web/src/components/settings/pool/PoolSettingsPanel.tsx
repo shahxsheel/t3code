@@ -333,7 +333,7 @@ function InviteDetails({
 }) {
   const gt = useGT();
   const text = formatPoolInvite(invite);
-  const expired = Date.parse(useNowMinute()) >= Date.parse(invite.expiresAt);
+  const expired = Date.parse(`${useNowMinute()}:00Z`) >= Date.parse(invite.expiresAt);
   const { copyToClipboard, isCopied } = useCopyToClipboard({
     target: {
       target: "agent pool invite",
@@ -345,7 +345,7 @@ function InviteDetails({
     new Date(invite.expiresAt),
   );
   return (
-    <div className="grid min-w-0 gap-2 pb-2">
+    <div className="grid min-w-0 gap-2 py-2">
       {expired ? (
         <p role="status" className="text-sm text-muted-foreground">
           <T>This invite has expired.</T>

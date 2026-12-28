@@ -4,6 +4,7 @@ import {
   PoolRelativePath,
   type PoolIgnoredEntry,
   type PoolIgnoredFilesChoice,
+  type PoolFormerAgent,
   type PoolIgnoredFilesResult,
   type PoolSharedModel,
   type PoolSkillFile,
@@ -14,14 +15,19 @@ import {
   ORCHESTRATION_V2_POOL_DISCONNECTED_CODE,
   type OrchestrationV2Run,
 } from "@t3tools/contracts/orchestrationV2";
-import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
+  isPooledInstanceId,
+  type ProviderDriverKind,
+  type ProviderInstanceId,
+} from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import type { EnvironmentThreadShell } from "./state/models.ts";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import { msg } from "gt-i18n";
+import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
+import { mSource, msg, type M } from "gt-i18n";
 
 /** The whole list of what a machine shares, with some of one agent's models ticked or unticked. */
 export function withSharedModels(
@@ -316,4 +322,203 @@ export function poolContinueOffer(
   const hostedOn = providers.find((provider) => provider.instanceId === instanceId)?.hostedOn;
   if (hostedOn === undefined) return null;
   return { runId: latest.runId, machineLabel: hostedOn.label, offline: !hostedOn.online };
+}
+
+/** Names the machine after whatever is another machine's: "GPT-6 Sol · mox WSL". */
+export const withMachineLabel = (
+  label: string,
+  provider: Pick<ServerProvider, "hostedOn"> | null | undefined,
+) => (provider?.hostedOn === undefined ? label : `${label} · ${provider.hostedOn.label}`);
+
+export interface PoolPickProblem {
+  /** `ending`: still there, but its machine takes no new work on it. */
+  readonly kind: "agent" | "model" | "ending";
+  readonly instanceId: ProviderInstanceId;
+  readonly model: string;
+  /** Null when the pool hasn't said why. */
+  readonly reason: PoolFormerAgent["reason"] | null;
+  readonly agentName: string | null;
+  readonly machineLabel: string | null;
+  readonly modelName: string;
+  readonly driver: ProviderDriverKind | null;
+}
+
+/**
+ * Why the picked model of another machine can't take the next message, or null. The app never
+ * picks another agent for the user, so the composer keeps this one and says why.
+ */
+export function poolPickProblem(input: {
+  readonly instanceId: ProviderInstanceId | null | undefined;
+  readonly model: string | null | undefined;
+  readonly providers: ReadonlyArray<
+    Pick<
+      ServerProvider,
+      "instanceId" | "displayName" | "enabled" | "availability" | "hostedOn" | "models"
+    >
+  >;
+  readonly formerAgents: ReadonlyArray<PoolFormerAgent>;
+}): PoolPickProblem | null {
+  const { instanceId } = input;
+  // This machine's own agents keep their old behavior.
+  if (instanceId == null || !isPooledInstanceId(instanceId)) return null;
+  const model = input.model?.trim() ?? "";
+  const former = input.formerAgents.findLast((agent) => agent.instanceId === instanceId);
+  const provider = input.providers.find((candidate) => candidate.instanceId === instanceId);
+  const hostedOn = provider?.hostedOn;
+  const formerModel = former?.models.find((candidate) => candidate.slug === model);
+  const slug =
+    hostedOn === undefined
+      ? null
+      : resolveSelectableModel(hostedOn.driver, model, provider!.models);
+  const listed = provider?.models.find((candidate) => candidate.slug === slug);
+  const problem = (kind: PoolPickProblem["kind"]): PoolPickProblem => ({
+    kind,
+    instanceId,
+    model,
+    reason: kind === "ending" ? null : (former?.reason ?? null),
+    agentName: former?.name ?? provider?.displayName ?? null,
+    machineLabel: former?.machineLabel ?? hostedOn?.label ?? null,
+    modelName: listed?.name ?? formerModel?.name ?? (model ? formatModelSlugName(model) : ""),
+    driver: former?.driver ?? hostedOn?.driver ?? null,
+  });
+  const gone =
+    provider === undefined ||
+    !provider.enabled ||
+    provider.availability === "unavailable" ||
+    // Without its machine there is only a placeholder. Unexplained, that is a sign-in to renew.
+    (hostedOn === undefined && former !== undefined);
+  if (gone) return problem("agent");
+  if (hostedOn === undefined || model === "") return null;
+  if (slug === null) {
+    return provider.models.length > 0 || formerModel !== undefined ? problem("model") : null;
+  }
+  return hostedOn.endingModels?.includes(slug) ? problem("ending") : null;
+}
+
+export function poolPickProblemCopy(
+  problem: PoolPickProblem,
+  resolve: M = mSource,
+): { readonly title: string; readonly badge: string; readonly hint: string } {
+  const machine = problem.machineLabel ?? resolve(msg("the other machine"));
+  const what =
+    problem.kind === "agent"
+      ? (problem.agentName ?? resolve(msg("This agent")))
+      : problem.modelName;
+  const pickOther =
+    problem.kind === "agent"
+      ? resolve(msg("Pick another agent to send your message."))
+      : resolve(msg("Pick another model to send your message."));
+  if (problem.kind === "ending") {
+    return {
+      title: resolve(msg`${{ machine }} is about to stop sharing ${{ name: what }}`),
+      badge: resolve(msg({ context: "badge on a model about to be taken away" })`Ending`),
+      hint: pickOther,
+    };
+  }
+  switch (problem.reason) {
+    case "off":
+      return {
+        title: resolve(msg`The pool is off on ${{ machine }}`),
+        badge: resolve(msg({ context: "badge on a model that can't be used" })`Off`),
+        hint: pickOther,
+      };
+    case "self_off":
+      return {
+        title: resolve(msg("The pool is off on this machine")),
+        badge: resolve(msg({ context: "badge on a model that can't be used" })`Off`),
+        hint: resolve(msg("Turn the pool on in Settings, or pick another agent.")),
+      };
+    case "self_left":
+      return {
+        title: resolve(msg("This machine left the pool")),
+        badge: resolve(msg({ context: "badge on a model that can't be used" })`Not shared`),
+        hint: pickOther,
+      };
+    case "removed":
+      return {
+        title: resolve(msg`${{ machine }} is no longer in the pool`),
+        badge: resolve(msg({ context: "badge on a model that can't be used" })`Not shared`),
+        hint: pickOther,
+      };
+    case "not_shared":
+      return {
+        title: resolve(msg`${{ name: what }} is no longer shared by ${{ machine }}`),
+        badge: resolve(msg({ context: "badge on a model that can't be used" })`Not shared`),
+        hint: pickOther,
+      };
+    case null:
+      return {
+        title:
+          problem.machineLabel === null
+            ? resolve(msg`${{ name: what }} isn't available`)
+            : resolve(msg`${{ name: what }} isn't available from ${{ machine }}`),
+        badge: resolve(msg({ context: "badge on a model that can't be used" })`Unavailable`),
+        hint: pickOther,
+      };
+  }
+}
+
+export interface PoolDepartureWatch {
+  /** What was last seen over this connection. Null until it first answers. */
+  readonly seen: ReadonlyArray<PoolFormerAgent> | null;
+  /** The status from before a disconnect, which says nothing new. */
+  readonly stale: PoolStatus | null;
+}
+
+export const emptyPoolDepartureWatch: PoolDepartureWatch = { seen: null, stale: null };
+
+export interface PoolDeparture {
+  readonly agent: PoolFormerAgent;
+  /** Set when the agent stayed and only these models went. */
+  readonly models: PoolFormerAgent["models"] | null;
+}
+
+/**
+ * Agents and models of other machines that went away while connected. Nothing on load or
+ * reconnect, and nothing for this machine's own switch or leave.
+ */
+export function watchPoolDepartures(
+  watch: PoolDepartureWatch,
+  input: {
+    readonly connected: boolean;
+    readonly status: PoolStatus | null;
+    readonly providers: ReadonlyArray<Pick<ServerProvider, "instanceId" | "hostedOn" | "models">>;
+  },
+): { readonly watch: PoolDepartureWatch; readonly departures: ReadonlyArray<PoolDeparture> } {
+  const { status } = input;
+  if (!input.connected) return { watch: { seen: null, stale: status }, departures: [] };
+  if (status === null || status === watch.stale) return { watch, departures: [] };
+  const departures = (watch.seen === null ? [] : status.formerAgents).flatMap((agent) => {
+    if (agent.reason === "self_off" || agent.reason === "self_left") return [];
+    const before = watch.seen!.find((held) => held.instanceId === agent.instanceId);
+    const added = agent.models.filter(
+      (model) => !before?.models.some((held) => held.slug === model.slug),
+    );
+    if (before !== undefined && before.reason === agent.reason && added.length === 0) return [];
+    const provider = input.providers.find((held) => held.instanceId === agent.instanceId);
+    // A list that may not have caught up still holds what went, so look for anything besides it.
+    const stays =
+      provider?.hostedOn !== undefined &&
+      provider.models.some(({ slug }) => !agent.models.some((model) => model.slug === slug));
+    return [{ agent, models: stays ? added : null }];
+  });
+  return { watch: { seen: status.formerAgents, stale: null }, departures };
+}
+
+export function poolDepartureTitle(departure: PoolDeparture, resolve: M = mSource): string {
+  const { agent, models } = departure;
+  const machine = agent.machineLabel;
+  if (models !== null) {
+    return models.length === 1
+      ? resolve(msg`${{ machine }} stopped sharing ${{ name: models[0]!.name }}`)
+      : resolve(msg`${{ machine }} stopped sharing some ${{ name: agent.name }} models`);
+  }
+  switch (agent.reason) {
+    case "off":
+      return resolve(msg`${{ machine }} turned the pool off`);
+    case "removed":
+      return resolve(msg`${{ machine }} is no longer in the pool`);
+    default:
+      return resolve(msg`${{ machine }} stopped sharing ${{ name: agent.name }}`);
+  }
 }

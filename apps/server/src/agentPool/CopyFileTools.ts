@@ -1,7 +1,21 @@
+// oxlint-disable effecttsgo/node-builtin-import -- search uses a bounded regex worker and descriptor-relative reads
+import * as NodePath from "node:path";
+import * as NodeWorkerThreads from "node:worker_threads";
 import { PoolRelativePath } from "@t3tools/contracts/agentPool";
 import * as Context from "effect/Context";
-import type * as Effect from "effect/Effect";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as Layer from "effect/Layer";
+import {
+  isBlockedPoolPath,
+  closeEntry,
+  fdChunks,
+  hasCode,
+  poolPath,
+  PoolTree,
+  isUnsafePoolPath,
+} from "./PoolFilesystem.ts";
+import { walk } from "./PoolSyncSession.ts";
 
 export class CopyFileToolError extends Schema.TaggedError<CopyFileToolError>()(
   "CopyFileToolError",
@@ -104,3 +118,297 @@ export class CopyFileTools extends Context.Service<
     >;
   }
 >()("t3/agentPool/CopyFileTools") {}
+
+const MAX_READ_CHARS = 128 * 1024;
+const MAX_LIST_ENTRIES = 1_000;
+const MAX_MATCHES = 200;
+const MAX_MATCH_CHARS = 2_048;
+const MAX_SEARCH_LINE_CHARS = 32 * 1024;
+const MAX_SEARCH_BYTES = 128 * 1024 * 1024;
+const MAX_SEARCH_FILES = 50_000;
+
+function toolError(reason: CopyFileToolError["reason"]) {
+  return new CopyFileToolError({ reason });
+}
+
+const isToolError = Schema.is(CopyFileToolError);
+
+function copyIo<A>(work: (signal: AbortSignal) => Promise<A>) {
+  return Effect.tryPromise({
+    try: work,
+    catch: (cause) => {
+      if (isToolError(cause)) return cause;
+      const reason =
+        isUnsafePoolPath(cause) || isBlockedPoolPath(cause) || hasCode(cause, "ELOOP", "EMLINK")
+          ? "outside_copy"
+          : hasCode(cause, "ENOENT")
+            ? "not_found"
+            : "file_system";
+      return new CopyFileToolError({ reason, cause });
+    },
+  }).pipe(Effect.uninterruptible);
+}
+
+function* openCopy(root: string) {
+  return yield* Effect.acquireRelease(
+    copyIo(async () => new PoolTree(root)),
+    (tree) => Effect.sync(() => tree.close()),
+  );
+}
+
+function resolveCopyPath(tree: PoolTree, requested: PoolRelativePath) {
+  let path = poolPath(requested);
+  for (let links = 0; links < 40; links++) {
+    const parts = path.split("/");
+    let next: PoolRelativePath | undefined;
+    for (let index = 0; index < parts.length; index++) {
+      const name = poolPath(parts.slice(0, index + 1).join("/"));
+      const entry = tree.entry(name);
+      closeEntry(entry);
+      if (!entry) throw toolError("not_found");
+      if (entry.kind === "link") {
+        const rest = parts.slice(index + 1).join("/");
+        const target = NodePath.isAbsolute(entry.target)
+          ? NodePath.relative(tree.root, entry.target)
+          : NodePath.join(NodePath.dirname(name), entry.target);
+        const relative = NodePath.normalize(NodePath.join(target, rest));
+        if (relative === ".") return undefined;
+        next = poolPath(relative);
+        break;
+      }
+      if (index < parts.length - 1 && entry.kind !== "directory") throw toolError("not_a_folder");
+    }
+    if (next === undefined) return path;
+    path = next;
+  }
+  throw toolError("outside_copy");
+}
+
+async function* lines(fd: number, size: number, limit: number, signal: AbortSignal) {
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  let line = "";
+  let clipped = false;
+  let hasTail = false;
+  for await (const chunk of fdChunks(fd, size, 64 * 1024)) {
+    signal.throwIfAborted();
+    let data: string;
+    try {
+      data = decoder.decode(chunk, { stream: true });
+      if (data.includes("\0")) throw toolError("not_text");
+    } catch {
+      throw toolError("not_text");
+    }
+    let start = 0;
+    for (let end = data.indexOf("\n"); end !== -1; end = data.indexOf("\n", start)) {
+      const room = limit - line.length;
+      line += data.slice(start, Math.min(end, start + room));
+      yield {
+        text: line.endsWith("\r") ? line.slice(0, -1) : line,
+        clipped: clipped || end - start > room,
+      };
+      line = "";
+      clipped = false;
+      start = end + 1;
+    }
+    const tail = data.length - start;
+    const room = limit - line.length;
+    line += data.slice(start, start + room);
+    clipped ||= tail > room;
+    if (data.length > 0) hasTail = !data.endsWith("\n");
+  }
+  try {
+    decoder.decode();
+  } catch {
+    throw toolError("not_text");
+  }
+  if (hasTail) yield { text: line, clipped };
+}
+
+// A hostile expression must not run on the server event loop. Only bounded text batches cross
+// the worker boundary, and a batch that exhausts its time budget terminates the worker.
+const regexWorkerSource = `
+  const { parentPort, workerData } = require("node:worker_threads");
+  let expression;
+  try { expression = new RegExp(workerData, "u"); }
+  catch { parentPort.postMessage(null); }
+  if (expression) {
+    parentPort.on("message", lines => parentPort.postMessage(lines.map(line => expression.test(line))));
+    parentPort.postMessage(true);
+  }
+`;
+
+function workerResult<A>(
+  worker: NodeWorkerThreads.Worker,
+  signal: AbortSignal,
+  batch?: ReadonlyArray<string>,
+) {
+  return new Promise<A>((resolve, reject) => {
+    const finish = () => {
+      deadline.removeEventListener("abort", fail);
+      worker.off("message", reply);
+      worker.off("error", fail);
+      worker.off("exit", fail);
+      signal.removeEventListener("abort", fail);
+    };
+    const reply = (value: A) => {
+      finish();
+      resolve(value);
+    };
+    const fail = () => {
+      finish();
+      reject(toolError("invalid_pattern"));
+    };
+    const deadline = AbortSignal.timeout(1_000);
+    deadline.addEventListener("abort", fail, { once: true });
+    worker.once("message", reply).once("error", fail).once("exit", fail);
+    if (signal.aborted) fail();
+    else {
+      signal.addEventListener("abort", fail, { once: true });
+      if (batch) worker.postMessage(batch, []);
+    }
+  });
+}
+
+const read = Effect.fn("CopyFileTools.read")(function* (root: string, input: CopyReadInput) {
+  const tree = yield* openCopy(root);
+  return yield* copyIo(async (signal) => {
+    const relative = resolveCopyPath(tree, input.path);
+    const entry = relative ? tree.entry(relative) : null;
+    if (entry?.kind !== "file") throw toolError("not_a_file");
+    const start = input.line ?? 1;
+    const end = start + (input.limit ?? 200);
+    let totalLines = 0;
+    let text = "";
+    let truncated = false;
+    try {
+      for await (const row of lines(entry.fd, Number(entry.stat.size), MAX_READ_CHARS, signal)) {
+        totalLines++;
+        if (totalLines < start) continue;
+        if (totalLines >= end || text.length >= MAX_READ_CHARS) {
+          truncated = true;
+          continue;
+        }
+        const prefix = totalLines > start ? "\n" : "";
+        const available = MAX_READ_CHARS - text.length;
+        const output = prefix + row.text;
+        text += output.slice(0, available);
+        truncated ||= row.clipped || output.length > available;
+      }
+      return { text, totalLines, truncated };
+    } finally {
+      closeEntry(entry);
+    }
+  });
+}, Effect.scoped);
+
+const list = Effect.fn("CopyFileTools.list")(function* (root: string, input: CopyListInput) {
+  const tree = yield* openCopy(root);
+  return yield* copyIo(async () => {
+    const folder = input.path ? resolveCopyPath(tree, input.path) : undefined;
+    const parent = folder ? tree.entry(folder) : null;
+    closeEntry(parent);
+    if (folder && parent?.kind !== "directory") throw toolError("not_a_folder");
+    const entries: Array<{ path: PoolRelativePath; kind: "file" | "directory" | "link" }> = [];
+    let truncated = false;
+    for (const name of tree.list(folder)) {
+      if (entries.length === MAX_LIST_ENTRIES) {
+        truncated = true;
+        break;
+      }
+      const child = tree.entry(poolPath(folder ? `${folder}/${name}` : name));
+      closeEntry(child);
+      if (!child || child.kind === "special") continue;
+      entries.push({
+        path: poolPath(input.path ? `${input.path}/${name}` : name),
+        kind: child.kind,
+      });
+    }
+    entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    return { entries, truncated };
+  });
+}, Effect.scoped);
+
+const search = Effect.fn("CopyFileTools.search")(function* (root: string, input: CopySearchInput) {
+  const tree = yield* openCopy(root);
+  return yield* copyIo(async (signal) => {
+    const target = input.path ? resolveCopyPath(tree, input.path) : undefined;
+    const node = target ? tree.entry(target) : null;
+    closeEntry(node);
+    const paths = target && node?.kind === "file" ? [target] : walk(tree, target);
+    const worker = new NodeWorkerThreads.Worker(regexWorkerSource, {
+      eval: true,
+      workerData: input.pattern,
+      resourceLimits: { maxOldGenerationSizeMb: 32, maxYoungGenerationSizeMb: 8 },
+    });
+    const matches: Array<{ path: PoolRelativePath; line: number; text: string }> = [];
+    let truncated = false;
+    let remaining = MAX_SEARCH_BYTES;
+    let visited = 0;
+    try {
+      if (!(await workerResult<true | null>(worker, signal))) throw toolError("invalid_pattern");
+      for await (const path of paths) {
+        signal.throwIfAborted();
+        if (++visited > MAX_SEARCH_FILES || remaining <= 0 || matches.length >= MAX_MATCHES) {
+          truncated = true;
+          break;
+        }
+        if (input.glob && !NodePath.matchesGlob(path, input.glob)) continue;
+        const file = tree.entry(path);
+        if (file?.kind !== "file") continue;
+        try {
+          const size = Number(file.stat.size);
+          if (size > remaining) {
+            truncated = true;
+            continue;
+          }
+          remaining -= size;
+          const results: typeof matches = [];
+          let batch: Array<{ line: number; text: string }> = [];
+          const matchBatch = async () => {
+            const selected = await workerResult<boolean[]>(
+              worker,
+              signal,
+              batch.map(({ text }) => text),
+            );
+            for (const [index, match] of selected.entries()) {
+              if (!match) continue;
+              const { line, text } = batch[index]!;
+              if (results.length + matches.length >= MAX_MATCHES) {
+                truncated = true;
+                break;
+              }
+              truncated ||= text.length > MAX_MATCH_CHARS;
+              results.push({ path, line, text: text.slice(0, MAX_MATCH_CHARS) });
+            }
+            batch = [];
+          };
+          let line = 0;
+          for await (const row of lines(file.fd, size, MAX_SEARCH_LINE_CHARS, signal)) {
+            line++;
+            if (row.clipped) {
+              truncated = true;
+              continue;
+            }
+            batch.push({ line, text: row.text });
+            if (batch.length === 32) await matchBatch();
+            if (matches.length + results.length >= MAX_MATCHES) {
+              truncated = true;
+              break;
+            }
+          }
+          if (batch.length > 0) await matchBatch();
+          for (const result of results) matches.push(result);
+        } catch (error) {
+          if (!isToolError(error) || error.reason !== "not_text") throw error;
+        } finally {
+          closeEntry(file);
+        }
+      }
+      return { matches, truncated };
+    } finally {
+      await worker.terminate();
+    }
+  });
+}, Effect.scoped);
+
+export const layer = Layer.succeed(CopyFileTools, CopyFileTools.of({ read, list, search }));

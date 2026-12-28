@@ -97,6 +97,23 @@ it.live("a full agent gives out places in the order the tasks arrived", () =>
   }),
 );
 
+it.live("a change asked for while a turn's last messages are on the way waits for them", () =>
+  Effect.gen(function* () {
+    const [a, b] = yield* Effect.all([startMachine("a"), startMachine("b")]);
+    yield* joinPool(a, b);
+    yield* a.tasks.change({ kind: "sharing", models: shared });
+    const stops: Array<PoolStopReason> = [];
+    const task = yield* admit(a, b, stops);
+    const delivered = yield* Deferred.make<void>();
+    yield* task.finish(Deferred.await(delivered));
+
+    expect((yield* a.tasks.change({ kind: "sharing", models: [] }, "ask")).outcome).toBe("waiting");
+    expect(stops).toEqual([]);
+    yield* Deferred.succeed(delivered, undefined);
+    yield* statusWhere(a, unshared);
+  }),
+);
+
 it.live("a change that was still waiting is applied when the server starts again", () =>
   Effect.gen(function* () {
     const [a, b] = yield* Effect.all([startMachine("a"), startMachine("b")]);

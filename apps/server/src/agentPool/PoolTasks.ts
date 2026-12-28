@@ -377,7 +377,8 @@ const make = Effect.gen(function* () {
       const affected = [...entries].filter(([, { task }]) => takesAway(next, task));
       const tasks = listed().filter((task) => takesAway(next, task));
       if (tasks.length > 0 && whenBusy === "ask") return { outcome: "busy" as const, tasks };
-      if (affected.length > 0 && whenBusy === "wait") {
+      // With nothing to ask about, what is affected may still be sending a turn's last messages.
+      if (affected.length > 0 && whenBusy !== "stop") {
         yield* setPending(next);
         yield* refresh;
         return { outcome: "waiting" as const, tasks };

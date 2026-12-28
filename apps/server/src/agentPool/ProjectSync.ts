@@ -1022,7 +1022,7 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
     return { live: paths, wait: needsAcknowledgement ? received : undefined };
   });
 
-  /** Bases the journal names or an edit in flight may leave behind, and what a scan expects. */
+  /** Every base this side may still name, edits in flight, and what a scan expects to find. */
   const prune = Effect.suspend(() => {
     const keep = new Set([...snapshot.stored(), ...sender.queued()]);
     for (const files of [manifest, baseline, editBases, pending])

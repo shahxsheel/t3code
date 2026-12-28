@@ -171,7 +171,6 @@ export class PoolBlobs {
 
   async receive(chunk: BlobChunk) {
     const staging = NodePath.join(this.root, this.#incoming);
-    this.path(chunk.hash);
     if (
       chunk.size > MAX_POOL_BLOB_BYTES ||
       chunk.size < 0 ||

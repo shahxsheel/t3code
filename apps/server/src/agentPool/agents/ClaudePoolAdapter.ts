@@ -293,6 +293,7 @@ export const start = Effect.fn("ClaudePoolAdapter.start")(function* (input: Pool
     random,
     idAllocator,
     queryRunner,
+    onUsageLimits: input.onUsageLimits,
     continuationRequests: { offer: input.onContinuation },
   });
 });

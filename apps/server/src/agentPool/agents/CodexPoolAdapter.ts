@@ -176,6 +176,7 @@ export const start = Effect.fn("CodexPoolAdapter.start")(function* (input: PoolA
     serverConfig: yield* ServerConfig.ServerConfig,
     // This machine's usage page counts its own threads.
     sampleUsage: { record: () => Effect.void },
+    onUsageLimits: input.onUsageLimits,
     continuationRequests: { offer: input.onContinuation },
   }).pipe(Effect.provideServiceEffect(ServerSettings.ServerSettingsService, sessionSettings()));
 });

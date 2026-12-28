@@ -149,6 +149,9 @@ export class AgentSandbox extends Context.Service<
     readonly check: (
       installation: AgentInstallation,
     ) => Effect.Effect<AgentCheck, AgentSandboxUnavailableError>;
+    readonly probe: (
+      installation: AgentInstallation,
+    ) => Effect.Effect<ConfinedAgent, AgentSandboxUnavailableError, Scope.Scope>;
     readonly confine: (input: {
       readonly installation: AgentInstallation;
       /** Saved sessions belong to this copy, so a session resumes only with the same one. */
@@ -444,7 +447,7 @@ const make = Effect.gen(function* () {
     Effect.timeout("8 seconds"),
   );
 
-  type Purpose = "check" | "login" | "run";
+  type Purpose = "check" | "login" | "probe" | "run";
 
   const readIfPresent = (file: string) =>
     NodeFS.existsSync(file) ? NodeFS.readFileSync(file, "utf8") : null;
@@ -468,7 +471,7 @@ const make = Effect.gen(function* () {
     for (const [name, content] of Object.entries(profile.settings)) {
       NodeFS.writeFileSync(path.join(state, name), content, { mode: 0o600 });
     }
-    if (purpose === "run" && profile.login.locks !== undefined) {
+    if ((purpose === "run" || purpose === "probe") && profile.login.locks !== undefined) {
       for (const name of [...profile.login.files, ...profile.login.locks]) {
         NodeFS.symlinkSync(path.join(loginFolder, name), path.join(state, name));
       }
@@ -823,7 +826,7 @@ const make = Effect.gen(function* () {
     project?: ConfinedProject,
   ) {
     const installation = yield* resolveInstallation(input);
-    if (purpose === "run" && !installation.signedIn) {
+    if ((purpose === "run" || purpose === "probe") && !installation.signedIn) {
       return yield* new AgentSandboxUnavailableError({
         driver: input.driver,
         reason: "sign_in_needed",
@@ -873,6 +876,13 @@ const make = Effect.gen(function* () {
     return { ...agent, sessions };
   });
 
+  const probe = Effect.fn("AgentSandbox.probe")((input: AgentInstallation) =>
+    open(input, "probe").pipe(
+      Effect.map(({ agent }) => agent),
+      withError(input.driver),
+    ),
+  );
+
   const login = Effect.fn("AgentSandbox.login")(function* (input: AgentInstallation) {
     const { agent, homes, installation } = yield* open(input, "login").pipe(
       withError(input.driver),
@@ -910,7 +920,7 @@ const make = Effect.gen(function* () {
     temporary: path.join(yield* realFolder(NodeOS.tmpdir()), TEMPORARY_PREFIX),
   };
 
-  return AgentSandbox.of({ check, confine, login, forgetCopy, privateFolders });
+  return AgentSandbox.of({ check, probe, confine, login, forgetCopy, privateFolders });
 });
 
 export const layer = Layer.effect(AgentSandbox, make);

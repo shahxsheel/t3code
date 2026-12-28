@@ -322,6 +322,7 @@ export const PoolSharedAgent = Schema.Struct({
     status: ServerProvider.fields.status,
     message: ServerProvider.fields.message,
     models: ServerProvider.fields.models,
+    usageLimits: ServerProvider.fields.usageLimits,
     subProviders: ServerProvider.fields.subProviders,
     showInteractionModeToggle: ServerProvider.fields.showInteractionModeToggle,
     reportsContextWindow: ServerProvider.fields.reportsContextWindow,

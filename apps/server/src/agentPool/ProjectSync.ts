@@ -37,6 +37,7 @@ import {
 } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as AgentSandbox from "./AgentSandbox.ts";
 import { isPoolGitError, poolGit, type PoolGit, type PoolRepository } from "./PoolGit.ts";
 import { isIgnoreFile, LeftOut, learnQuiet, PathScope, projectFiles } from "./PoolProjectFiles.ts";
 import {
@@ -1185,6 +1186,7 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
 const make = Effect.gen(function* () {
   const { stateDir, attachmentsDir } = yield* ServerConfig.ServerConfig;
   const git = poolGit(yield* VcsProcess.VcsProcess);
+  const sandbox = yield* AgentSandbox.AgentSandbox;
   const state = NodePath.join(stateDir, "agent-pool");
   const copies = NodePath.join(state, "copies");
   const choices = NodePath.join(state, "ignored");
@@ -1215,6 +1217,16 @@ const make = Effect.gen(function* () {
       throw error;
     }
     await NodeFSP.rm(target, { recursive: true, force: true });
+  };
+
+  const copyFolders = async (path: string) => {
+    const entries = await NodeFSP.readdir(path, { withFileTypes: true }).catch((error: unknown) => {
+      if (hasCode(error, "ENOENT")) return [];
+      throw error;
+    });
+    return entries.flatMap((entry) =>
+      entry.isDirectory() && /^[a-f0-9]{64}$/.test(entry.name) ? [entry.name] : [],
+    );
   };
 
   const loadChoice = (project: ProjectId, host: EnvironmentId) =>
@@ -1451,10 +1463,22 @@ const make = Effect.gen(function* () {
     );
   }, lifecycle.withPermit);
 
+  /** The sessions go first: once the copy is gone, nothing leads back to them. */
+  const discardStored = Effect.fnUntraced(function* (directory: string) {
+    const real = yield* io(() =>
+      NodeFSP.realpath(directory).catch((error: unknown) => {
+        if (!hasCode(error, "ENOENT")) throw error;
+      }),
+    );
+    if (real === undefined) return;
+    yield* sandbox.forgetCopy(NodePath.join(real, "work"));
+    yield* io(() => discardPath(directory));
+  });
+
   const discard = Effect.fnUntraced(function* (directory: string) {
     const scope = active.get(directory);
     if (scope) yield* Scope.close(scope, Exit.void);
-    yield* io(() => discardPath(directory));
+    yield* discardStored(directory);
     yield* Queue.offer(expiryChanged, undefined);
   });
 
@@ -1472,33 +1496,32 @@ const make = Effect.gen(function* () {
     for (const [copy, scope] of active) {
       if (NodePath.dirname(copy) === directory) yield* Scope.close(scope, Exit.void);
     }
+    for (const thread of yield* io(() => copyFolders(directory))) {
+      yield* discardStored(NodePath.join(directory, thread));
+    }
     yield* io(() => discardPath(directory));
     yield* Queue.offer(expiryChanged, undefined);
   }, lifecycle.withPermit);
 
   const expire = Effect.fn("ProjectSync.expireCopies")(function* () {
     const now = yield* Clock.currentTimeMillis;
-    return yield* io(async () => {
+    const { due, next } = yield* io(async () => {
+      const due: Array<string> = [];
       let next: number | undefined;
-      const folders = (path: string) =>
-        NodeFSP.readdir(path, { withFileTypes: true }).catch((error: unknown) => {
-          if (hasCode(error, "ENOENT")) return [];
-          throw error;
-        });
-      for (const project of await folders(copies)) {
-        if (!project.isDirectory() || !/^[a-f0-9]{64}$/.test(project.name)) continue;
-        const base = NodePath.join(copies, project.name);
-        for (const thread of await folders(base)) {
-          if (!thread.isDirectory() || !/^[a-f0-9]{64}$/.test(thread.name)) continue;
-          const directory = NodePath.join(base, thread.name);
+      for (const project of await copyFolders(copies)) {
+        const base = NodePath.join(copies, project);
+        for (const thread of await copyFolders(base)) {
+          const directory = NodePath.join(base, thread);
           if (active.has(directory)) continue;
-          const due = (await NodeFSP.lstat(directory)).mtimeMs + leaseDuration;
-          if (due <= now) await discardPath(directory);
-          else next = Math.min(next ?? due, due);
+          const expires = (await NodeFSP.lstat(directory)).mtimeMs + leaseDuration;
+          if (expires <= now) due.push(directory);
+          else next = Math.min(next ?? expires, expires);
         }
       }
-      return next === undefined ? undefined : Math.max(0, next - now);
+      return { due, next };
     });
+    yield* Effect.forEach(due, discardStored, { discard: true });
+    return next === undefined ? undefined : Math.max(0, next - now);
   }, lifecycle.withPermit);
 
   // Left by a server that stopped without closing its sessions.

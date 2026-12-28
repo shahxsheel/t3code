@@ -213,7 +213,11 @@ describe("AgentSandbox", () => {
       yield* fs.writeFileString(path.join(stateOf(first), "CLAUDE.md"), "planted");
       yield* fs.writeFileString(path.join(stateOf(first), "projects", "session.jsonl"), "saved");
       const next = stateOf(agent.launch(control));
-      expect((yield* fs.readDirectory(next)).toSorted()).toEqual(["projects", "settings.json"]);
+      expect((yield* fs.readDirectory(next)).toSorted()).toEqual([
+        "projects",
+        "settings.json",
+        "tasks",
+      ]);
       expect(yield* fs.readFileString(path.join(next, "settings.json"))).not.toBe("planted");
       expect(yield* fs.readDirectory(path.join(next, "projects"))).toEqual(["session.jsonl"]);
 

@@ -121,6 +121,14 @@ export interface ConfinedAgent {
   readonly launch: (process: AgentProcess) => ConfinedProcess;
 }
 
+export interface ConfinedProjectAgent extends ConfinedAgent {
+  /**
+   * The real folder of this copy's saved sessions, laid out like the agent's state folder. The
+   * agent writes what is in its subfolders, so follow no links there.
+   */
+  readonly sessions: string;
+}
+
 /** Where the output of `claude setup-token` is kept. The other agents keep their login on disk. */
 export const claudeTokenSecret = (instanceId: ProviderInstanceId) =>
   `agent-pool-claude-token-${instanceId}`;
@@ -143,7 +151,7 @@ export class AgentSandbox extends Context.Service<
       readonly copyRoot: string;
       /** Port of the local, loopback-only MCP server for this agent. */
       readonly loopbackPort: number;
-    }) => Effect.Effect<ConfinedAgent, AgentSandboxUnavailableError, Scope.Scope>;
+    }) => Effect.Effect<ConfinedProjectAgent, AgentSandboxUnavailableError, Scope.Scope>;
     /**
      * Runs the agent's own login or logout command, with no project in reach. The result is saved
      * when the scope closes. Claude's `setup-token` only prints its token: the caller stores it
@@ -184,7 +192,8 @@ const profiles: Partial<Record<string, AgentProfile>> = {
     testedVersions: ["2.1.352"],
     helpers: [],
     state: ".claude",
-    sessions: ["projects"],
+    // Its task list too: without it, a resumed session has none.
+    sessions: ["projects", "tasks"],
     login: { files: [] },
     settings: { "settings.json": '{"disableAllHooks":true,"autoMemoryEnabled":false}\n' },
     listens: false,
@@ -760,7 +769,7 @@ const make = Effect.gen(function* () {
         }
       },
     };
-    return { agent, version, homes };
+    return { agent, version, homes, sessions };
   });
 
   const open = Effect.fnUntraced(function* (
@@ -812,7 +821,11 @@ const make = Effect.gen(function* () {
         setupStep: "Start the agent's loopback MCP server on an unprivileged port.",
       });
     }
-    return (yield* open(input.installation, "run", input).pipe(withError(driver))).agent;
+    const { agent, sessions } = yield* open(input.installation, "run", input).pipe(
+      withError(driver),
+    );
+    if (sessions === undefined) return yield* unavailable(driver);
+    return { ...agent, sessions };
   });
 
   const login = Effect.fn("AgentSandbox.login")(function* (input: AgentInstallation) {

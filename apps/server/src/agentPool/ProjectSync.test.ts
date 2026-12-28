@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- fixtures use the native filesystem to model independent editors
 import * as NodeCrypto from "node:crypto";
+import * as PlatformCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -15,8 +16,10 @@ import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { attachmentRelativePath } from "../attachmentStore.ts";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as AgentSandbox from "./AgentSandbox.ts";
 import type {
   PoolHostSession,
   PoolProjectSession,
@@ -148,7 +151,14 @@ const fixture = Effect.fn("ProjectSyncTest.fixture")(function* <A, E>(
     return yield* test(root);
   }).pipe(
     Effect.provide(
-      Layer.merge(ProjectSync.layer.pipe(Layer.provideMerge(vcs)), CopyFileTools.layer),
+      Layer.merge(
+        ProjectSync.layer.pipe(
+          Layer.provide(AgentSandbox.layer),
+          Layer.provide(ServerSecretStore.layer.pipe(Layer.provide(PlatformCrypto.layer))),
+          Layer.provideMerge(vcs),
+        ),
+        CopyFileTools.layer,
+      ),
     ),
   );
 });

@@ -212,6 +212,11 @@ export const PoolMessageToHost = Schema.Union([
     type: Schema.Literal("files_merged"),
     files: Schema.Array(PoolMergedFile).check(filesPerMessage),
   }),
+  /**
+   * Old file versions are about to be dropped. Everything after this message carries its blobs
+   * again, so the host only has to keep what it needs itself.
+   */
+  Schema.Struct({ type: Schema.Literal("prune") }),
   PoolAttachment,
   PoolMcpMessage,
 ]);
@@ -227,6 +232,11 @@ export const PoolMessageToProject = Schema.Union([
     type: Schema.Literal("blobs_needed"),
     hashes: Schema.Array(PoolContentHash).check(filesPerMessage),
   }),
+  /**
+   * Answers `prune`. Everything from the host after this carries its blobs again. `done` is false
+   * while the copy isn't ready, and then nothing may be dropped.
+   */
+  Schema.Struct({ type: Schema.Literal("pruned"), done: Schema.Boolean }),
   PoolBlobChunk,
   PoolFiles,
   PoolAttachment,

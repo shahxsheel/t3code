@@ -135,7 +135,14 @@ export interface ProjectSyncLeftOut {
   readonly reason: LeftOutReason;
 }
 
-type FileMessage = "manifest" | "blob_chunk" | "blobs_needed" | "files" | "files_merged";
+type FileMessage =
+  | "manifest"
+  | "blob_chunk"
+  | "blobs_needed"
+  | "files"
+  | "files_merged"
+  | "prune"
+  | "pruned";
 export type ProjectFilesToProject = Extract<PoolToProject, { readonly type: FileMessage }>;
 export type ProjectFilesToHost = Extract<PoolToHost, { readonly type: FileMessage }>;
 
@@ -217,6 +224,15 @@ export class ProjectSync extends Context.Service<
     readonly discardCopiesOf: (project: EnvironmentId) => Effect.Effect<void, ProjectSyncError>;
   }
 >()("t3/agentPool/ProjectSync") {}
+
+/**
+ * How many bytes of new file versions pile up before both machines drop the ones nothing needs.
+ * It bounds what a long session leaves on disk, and source edits alone rarely reach it, which
+ * matters because the first change to a file afterwards sends its old version again.
+ */
+export const PoolBlobLimit = Context.Reference<number>("t3/agentPool/PoolBlobLimit", {
+  defaultValue: () => 512 * 1024 * 1024,
+});
 
 const leaseDuration = 7 * 24 * 60 * 60 * 1_000;
 // A change can include two 4096-character link targets plus a path, with JSON escaping.
@@ -391,6 +407,7 @@ const projectSession = Effect.fn("ProjectSync.projectSession")(function* (input:
   /** Makes the next session start the copy over. */
   requestRebuild: Effect.Effect<void, ProjectSyncError>;
   attachmentsDir: string;
+  blobLimit: number;
 }) {
   const { session, snapshot, git } = input;
   const { tree } = snapshot;
@@ -416,6 +433,25 @@ const projectSession = Effect.fn("ProjectSync.projectSession")(function* (input:
   });
   let losses = 0;
   let filesAtTurnStart = 0;
+  let pruning = false;
+
+  // The copy has to stop counting on old blobs before this side drops any.
+  const pruneWhenDue = Effect.suspend(() => {
+    if (pruning || snapshot.blobs.added <= input.blobLimit) return Effect.void;
+    pruning = true;
+    return outbox.offer(
+      Effect.suspend(() => {
+        sender.forget();
+        return session.send({ type: "prune" });
+      }),
+    );
+  });
+  /** The merge bases, what a scan expects to find, and what is sent or about to be. */
+  const prune = Effect.suspend(() => {
+    const keep = new Set([...snapshot.stored(), ...sender.sent, ...sender.queued()]);
+    for (const file of advertised.values()) if (file.type === "file") keep.add(file.hash);
+    return io(() => snapshot.blobs.prune(keep));
+  });
 
   const read = Effect.fnUntraced(function* (includeIgnored: boolean, scope?: PathScope) {
     if (includeIgnored) {
@@ -481,6 +517,8 @@ const projectSession = Effect.fn("ProjectSync.projectSession")(function* (input:
       rebuild: input.rebuild,
     };
     yield* outbox.offer(session.send({ type: "manifest", files: [], complete: true, rules }));
+    // The first copy of the project isn't an old version of anything.
+    snapshot.blobs.added = 0;
   });
 
   const scan = Effect.fnUntraced(function* (includeIgnored: boolean, scope?: PathScope) {
@@ -506,6 +544,7 @@ const projectSession = Effect.fn("ProjectSync.projectSession")(function* (input:
         ),
       );
     }
+    yield* pruneWhenDue;
     return visible;
   });
   yield* lock.withPermit(start);
@@ -590,11 +629,14 @@ const projectSession = Effect.fn("ProjectSync.projectSession")(function* (input:
           if (message.hashes.some((hash) => !offered.has(hash))) {
             return yield* new ProjectSyncError({ reason: "file_system" });
           }
-          yield* outbox.offer(
-            Effect.forEach(message.hashes, (hash) => sender.sendBlob(hash, true), {
-              discard: true,
-            }),
-          );
+          yield* outbox.offer(sender.resend(message.hashes));
+          return;
+        case "pruned":
+          if (!pruning) return yield* new ProjectSyncError({ reason: "file_system" });
+          pruning = false;
+          if (message.done) yield* prune;
+          // Still making its first copy. Asked again once as much again has piled up.
+          else snapshot.blobs.added = 0;
           return;
         case "files": {
           unused.clear();
@@ -641,6 +683,7 @@ const projectSession = Effect.fn("ProjectSync.projectSession")(function* (input:
               ),
             );
           }
+          yield* pruneWhenDue;
         }
       }
     },
@@ -980,6 +1023,14 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
     return { live: paths, wait: needsAcknowledgement ? received : undefined };
   });
 
+  /** Every base this side may still name, edits in flight, and what a scan expects to find. */
+  const prune = Effect.suspend(() => {
+    const keep = new Set([...snapshot.stored(), ...sender.queued()]);
+    for (const files of [manifest, baseline, editBases, pending])
+      for (const file of files.values()) if (file?.type === "file") keep.add(file.hash);
+    return io(() => snapshot.blobs.prune(keep));
+  });
+
   const request = Effect.fnUntraced(function* (blobs: ReadonlyMap<PoolContentHash, number>) {
     for (const [hash, size] of blobs) needed.set(hash, size);
     for (const hashes of batches(blobs.keys())) {
@@ -1024,15 +1075,8 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
       const file = manifest.get(path);
       if (file?.type === "file") wanted.set(file.hash, file.size);
     }
+    yield* prune;
     yield* io(async () => {
-      const retained = new Set<string>(snapshot.stored());
-      for (const file of [...manifest.values(), ...baseline.values(), ...editBases.values()]) {
-        if (file?.type === "file") retained.add(file.hash);
-      }
-      for (const name of await NodeFSP.readdir(snapshot.blobs.root)) {
-        if (!retained.has(name))
-          await NodeFSP.rm(NodePath.join(snapshot.blobs.root, name), { force: true });
-      }
       for (const [hash, size] of wanted)
         if (await snapshot.blobs.has(hash, size)) wanted.delete(hash);
     });
@@ -1099,6 +1143,21 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
             needed.delete(message.hash);
             yield* finishManifest();
           }
+          return;
+        }
+        case "prune": {
+          const done = initialized;
+          if (done) {
+            // Bases are sent again from here on: the project is about to drop the old ones.
+            projectBlobs.clear();
+            yield* prune;
+          }
+          yield* outbox.offer(
+            Effect.suspend(() => {
+              if (done) sender.forget();
+              return session.send({ type: "pruned", done });
+            }),
+          );
           return;
         }
         case "files":
@@ -1207,6 +1266,7 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
 const make = Effect.gen(function* () {
   const { stateDir, attachmentsDir } = yield* ServerConfig.ServerConfig;
   const git = poolGit(yield* VcsProcess.VcsProcess);
+  const blobLimit = yield* PoolBlobLimit;
   const sandbox = yield* AgentSandbox.AgentSandbox;
   const state = NodePath.join(stateDir, "agent-pool");
   const copies = NodePath.join(state, "copies");
@@ -1388,6 +1448,7 @@ const make = Effect.gen(function* () {
         await atomicText(rebuild, NodeCrypto.randomUUID());
       }),
       attachmentsDir,
+      blobLimit,
     });
   });
 

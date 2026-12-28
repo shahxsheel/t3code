@@ -185,13 +185,20 @@ function curatedCauseMessages(cause: unknown): {
         case "PoolCallError":
         case "PoolHostUnreachableError":
         case "PoolNotJoinedError":
-        case "PoolSessionEndedError":
         case "PoolVersionMismatchError":
         case "ProjectSyncError":
         case "ProviderSetupError":
         case "ProviderAdapterThreadInUseError":
         case "ProviderCompactionUnsupportedError":
           return { known: stringField(cause, "message"), category: categoryMessage() };
+        case "PoolSessionEndedError": {
+          const code = stringField(cause, "code");
+          return {
+            known: stringField(cause, "message"),
+            category: categoryMessage(),
+            ...(code === undefined ? {} : { code }),
+          };
+        }
         case "CodexAppServerRequestError": {
           // Only Codex's fixed-shape goal validation and managed-requirements
           // text is actionable and safe to show; other request error text stays hidden.

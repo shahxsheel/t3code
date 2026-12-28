@@ -11,10 +11,11 @@ import {
   type ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
-import type {
-  OrchestrationV2ProviderCapabilities,
-  OrchestrationV2ProviderSession,
-  OrchestrationV2TurnItem,
+import {
+  ORCHESTRATION_V2_POOL_DISCONNECTED_CODE,
+  type OrchestrationV2ProviderCapabilities,
+  type OrchestrationV2ProviderSession,
+  type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import {
   AGENT_POOL_DRIVER,
@@ -221,21 +222,47 @@ const make = Effect.gen(function* () {
       let closing = false;
       let providerSession: OrchestrationV2ProviderSession | undefined;
 
+      const notShared = () => {
+        const { model } = turn?.input.modelSelection ?? input.modelSelection;
+        return `${peer} no longer shares ${model} with the pool.`;
+      };
+      // Dropping the instance closes this session before the host's own reason gets through.
+      const retirementError = Effect.gen(function* () {
+        const state = yield* membership.state;
+        // Not when this machine is the one that left.
+        if (turn?.active !== true || Option.isNone(state)) return Option.none();
+        const stillShares = PoolMembership.activeMember(
+          state.value,
+          hostedOn.environmentId,
+        )?.sharedModels.some(({ instanceId }) => instanceId === hostedOn.instanceId);
+        if (stillShares === true) return Option.none();
+        return Option.some(
+          new ProviderAdapterEventStreamError({
+            driver,
+            providerSessionId,
+            cause: new PoolSessionEndedError({ reason: "not_shared", detail: notShared() }),
+          }),
+        );
+      });
+
       const explain = Effect.fnUntraced(function* (error: PoolSessionEndedError) {
         const { reason } = error;
-        if (reason === "disconnected") {
+        // The host has the turn, so the agent can be asked to continue it.
+        const midTurn = turn?.active === true && turn.providerTurnId !== undefined;
+        // A host that quits says only that the session ended.
+        if (
+          reason === "disconnected" ||
+          (reason === "ended" && midTurn && error.detail === undefined)
+        ) {
           return new PoolSessionEndedError({
             reason,
+            ...(midTurn ? { code: ORCHESTRATION_V2_POOL_DISCONNECTED_CODE } : {}),
             detail: `The connection to ${peer} was lost, so this turn stopped. Its edits so far are in the project. Continue when ${peer} is back online.`,
           });
         }
         // Not when this machine is the one that left.
         if (reason !== "member_removed" || Option.isNone(yield* membership.state)) return error;
-        const { model } = turn?.input.modelSelection ?? input.modelSelection;
-        return new PoolSessionEndedError({
-          reason,
-          detail: `${peer} no longer shares ${model} with the pool.`,
-        });
+        return new PoolSessionEndedError({ reason, detail: notShared() });
       });
 
       // ── Commands, conflicts and MCP servers ────────────────────────
@@ -795,6 +822,7 @@ const make = Effect.gen(function* () {
         providerSessionId,
         providerSession,
         events: Stream.fromQueue(events),
+        retirementError,
         ...(opened.canResumeAfterRestart === undefined
           ? {}
           : { canResumeAfterRestart: opened.canResumeAfterRestart }),

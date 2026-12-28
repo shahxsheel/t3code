@@ -75,7 +75,15 @@ export const makeSender = <Message>(
   send: (message: Message | BlobChunk) => Effect.Effect<void, PoolSessionEndedError>,
   io: <A>(work: (signal: AbortSignal) => Promise<A>) => Effect.Effect<A, ProjectSyncError>,
 ) => {
+  /** Blobs the other side was sent and won't ask for again, until `forget`. */
   const sent = new Set<PoolContentHash>();
+  /** Blobs that messages still waiting to be sent are going to read. */
+  const waiting = new Set<ReadonlyArray<PoolContentHash>>();
+  // Registered when the work is queued, not when it runs: a prune may come in between.
+  const reading = <E>(hashes: ReadonlyArray<PoolContentHash>, work: Effect.Effect<void, E>) => {
+    waiting.add(hashes);
+    return work.pipe(Effect.tap(() => Effect.sync(() => waiting.delete(hashes))));
+  };
   const sendBlob = Effect.fnUntraced(function* (hash: PoolContentHash, force = false) {
     if (!force && sent.has(hash)) return;
     const blob = snapshot.blobs.path(hash);
@@ -100,14 +108,26 @@ export const makeSender = <Message>(
     }
     sent.add(hash);
   });
-  const withFiles = Effect.fnUntraced(function* (
-    message: Message,
-    files: Iterable<PoolFile | null>,
-  ) {
-    for (const file of files) if (file?.type === "file") yield* sendBlob(file.hash);
-    yield* send(message);
-  });
-  return { sendBlob, withFiles };
+  const withFiles = (message: Message, files: Iterable<PoolFile | null>) => {
+    const hashes: PoolContentHash[] = [];
+    for (const file of files) if (file?.type === "file") hashes.push(file.hash);
+    return reading(
+      hashes,
+      Effect.forEach(hashes, (hash) => sendBlob(hash), { discard: true }).pipe(
+        Effect.andThen(send(message)),
+      ),
+    );
+  };
+  /** Sends blobs the other side asked for. */
+  const resend = (hashes: ReadonlyArray<PoolContentHash>) =>
+    reading(
+      hashes,
+      Effect.forEach(hashes, (hash) => sendBlob(hash, true), { discard: true }),
+    );
+  function* queued() {
+    for (const hashes of waiting) yield* hashes;
+  }
+  return { withFiles, resend, queued, sent, forget: () => sent.clear() };
 };
 
 export const syncLock = Semaphore.make(1);

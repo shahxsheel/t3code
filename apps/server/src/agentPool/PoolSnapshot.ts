@@ -88,6 +88,8 @@ export class PoolBlobs {
   readonly #writes = new Map<PoolContentHash, Promise<void>>();
 
   readonly root: string;
+  /** Bytes of new blobs since the last prune, so at least what a prune could free. */
+  added = 0;
 
   constructor(root: string) {
     this.root = root;
@@ -128,7 +130,7 @@ export class PoolBlobs {
         }
       }
       const hash = digest.digest("hex") as PoolContentHash;
-      await NodeFSP.rename(staging, this.path(hash));
+      await this.#publish(staging, hash, size);
       return { ...mode, hash };
     } finally {
       await NodeFSP.rm(staging, { force: true });
@@ -155,16 +157,20 @@ export class PoolBlobs {
     const stage = NodePath.join(this.root, NodeCrypto.randomUUID());
     try {
       await NodeFSP.writeFile(stage, data, { flag: "wx", mode: 0o600 });
-      await NodeFSP.rename(stage, this.path(hash));
+      await this.#publish(stage, hash, data.length);
     } catch (error) {
       await NodeFSP.rm(stage, { force: true });
       throw error;
     }
   }
 
+  async #publish(staging: string, hash: PoolContentHash, size: number) {
+    if (!(await this.has(hash, size))) this.added += size;
+    await NodeFSP.rename(staging, this.path(hash));
+  }
+
   async receive(chunk: BlobChunk) {
     const staging = NodePath.join(this.root, this.#incoming);
-    const destination = this.path(chunk.hash);
     if (
       chunk.size > MAX_POOL_BLOB_BYTES ||
       chunk.size < 0 ||
@@ -196,8 +202,16 @@ export class PoolBlobs {
     const digest = this.#partial.digest.digest("hex");
     this.#partial = undefined;
     if (digest !== chunk.hash) throw new Error("Pool blob digest did not match");
-    await NodeFSP.rename(staging, destination);
+    await this.#publish(staging, chunk.hash, chunk.size);
     return true;
+  }
+
+  /** Deletes everything else. Nothing may be storing or receiving meanwhile. */
+  async prune(keep: ReadonlySet<string>) {
+    for (const name of await NodeFSP.readdir(this.root)) {
+      if (!keep.has(name)) await NodeFSP.rm(NodePath.join(this.root, name), { force: true });
+    }
+    this.added = 0;
   }
 
   async clearPartial() {

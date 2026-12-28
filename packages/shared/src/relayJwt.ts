@@ -142,6 +142,8 @@ export const verifyRelayJwt = Effect.fn("relayJwt.verify")(function* <A>(
     readonly issuer: string;
     readonly audience: string;
     readonly maxTokenAge?: Duration.Input;
+    /** How far apart the two clocks may be. */
+    readonly clockTolerance?: Duration.Input;
   },
 ): Effect.fn.Return<A, RelayJwtError, Signature.Signature> {
   const publicKey = input.publicKey;
@@ -156,7 +158,7 @@ export const verifyRelayJwt = Effect.fn("relayJwt.verify")(function* <A>(
         issuer: input.issuer,
         audience: input.audience,
         maxTokenAge: input.maxTokenAge ?? "5 minutes",
-        clockTolerance: "60 seconds",
+        clockTolerance: input.clockTolerance ?? "60 seconds",
       }),
     ),
     Effect.mapError(

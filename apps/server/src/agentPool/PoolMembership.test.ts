@@ -3,6 +3,7 @@ import type { PoolMcpServer, PoolSetupEdit } from "@t3tools/contracts/agentPool"
 import { POOL_CONNECT_JWT_TYP } from "@t3tools/contracts/agentPoolWire";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -203,6 +204,19 @@ it.effect("accepts a member's proof once, and nobody else's", () =>
     expect(yield* verify([header, claims, signature].join("."))).toBe("invalid");
     const elsewhere = yield* b.membership.signProof({ ...proof, audience: outsider.id, jti: "4" });
     expect(yield* verify(elsewhere)).toBe("invalid");
+
+    // The two clocks needn't agree to the minute, in either direction.
+    const signedAt = Duration.toMillis(Duration.hours(1));
+    const after = (jti: string, minutes: number) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(signedAt);
+        const made = yield* b.membership.signProof({ ...proof, jti });
+        yield* TestClock.setTime(signedAt + Duration.toMillis(Duration.minutes(minutes)));
+        return yield* verify(made);
+      });
+    expect(yield* after("slow", 4)).toBe("b");
+    expect(yield* after("fast", -4)).toBe("b");
+    expect(yield* after("stale", 10)).toBe("invalid");
 
     yield* a.membership.removeMember(b.id);
     const late = yield* b.membership.signProof({ ...proof, jti: "5" });

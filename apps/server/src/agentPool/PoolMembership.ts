@@ -89,6 +89,8 @@ export const POOL_REPLAY_MARKER_PREFIX = "agent-pool-proof-";
 const POOL_FILE = "agent-pool.json";
 const INVITE_LIFETIME = Duration.minutes(10);
 const PROOF_LIFETIME = Duration.minutes(1);
+/** Two home machines, such as WSL after the PC slept, are often minutes apart. */
+const PROOF_CLOCK_TOLERANCE = Duration.minutes(5);
 const ADDRESS_CHECK = Duration.minutes(1);
 const MAX_FORMER_AGENTS = 50;
 
@@ -1248,6 +1250,7 @@ const make = Effect.gen(function* () {
       issuer: member.environmentId,
       audience: self,
       maxTokenAge: PROOF_LIFETIME,
+      clockTolerance: PROOF_CLOCK_TOLERANCE,
     }).pipe(Effect.provideService(Signature.Signature, signature), Effect.mapError(invalid));
     if (answers !== undefined && answers !== jti) return yield* invalid("answers another proof");
     if (typ === POOL_CONNECT_JWT_TYP) {

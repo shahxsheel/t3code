@@ -184,7 +184,7 @@ export const isBlankVariable = (variable: McpVariableDraft) =>
 
 export type McpServerDraftProblem =
   | { readonly field: "name"; readonly reason: "invalid" | "taken" }
-  | { readonly field: "command" | "url"; readonly reason: "missing" | "invalid" }
+  | { readonly field: "command" | "url"; readonly reason: "missing" | "invalid" | "arguments" }
   | {
       readonly field: "issuer" | "tokenEndpoint" | "clientId" | "clientSecret";
       readonly reason: "invalid" | "missing";
@@ -202,7 +202,9 @@ export function draftProblemCopy(problem: McpServerDraftProblem): string {
         ? msg("T3 Code already has a server with this name.")
         : msg("Use lowercase letters, digits, - and _, starting with a letter.");
     case "command":
-      return msg("Enter the command that starts the server.");
+      return problem.reason === "arguments"
+        ? msg("Enter only the program here, and each argument in its own row.")
+        : msg("Enter the command that starts the server.");
     case "url":
       return problem.reason === "missing"
         ? msg("Enter the server's URL.")

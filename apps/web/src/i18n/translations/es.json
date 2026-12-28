@@ -13284,5 +13284,9 @@
   "bb1270b2126e33f3": ["En ", ["count"], " entornos"],
   "7411bdeb7cecff5d": ["¿Cerrar la sesión de los demás clientes en ", ["environment"], "?"],
   "a3ba97233cdeb61c": ["¿Cerrar la sesión de los demás clientes en ", ["count"], " entornos?"],
-  "5effc6199cade99e": ["Los vínculos de otros equipos dejan de funcionar: ", ["machines"], "."]
+  "5effc6199cade99e": ["Los vínculos de otros equipos dejan de funcionar: ", ["machines"], "."],
+  "7e8e3e34045eae68": "Escribe aquí solo el programa y cada argumento en su propia fila.",
+  "1847b91af9c7839e": "¿Salir sin guardar? Se perderán tus cambios en las instrucciones compartidas.",
+  "47166f66dcb86100": "Otro equipo las cambió mientras las editabas. Al guardar se reemplaza su cambio; Descartar lo muestra.",
+  "d76649e704aa70f2": [["skill"], " añadido"]
 }

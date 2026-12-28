@@ -13538,5 +13538,9 @@
   "bb1270b2126e33f3": ["Auf ", ["count"], " Umgebungen"],
   "7411bdeb7cecff5d": ["Alle anderen Clients auf ", ["environment"], " abmelden?"],
   "a3ba97233cdeb61c": ["Alle anderen Clients auf ", ["count"], " Umgebungen abmelden?"],
-  "5effc6199cade99e": ["Verknüpfungen von anderen Rechnern funktionieren dann nicht mehr: ", ["machines"], "."]
+  "5effc6199cade99e": ["Verknüpfungen von anderen Rechnern funktionieren dann nicht mehr: ", ["machines"], "."],
+  "7e8e3e34045eae68": "Gib hier nur das Programm ein und jedes Argument in einer eigenen Zeile.",
+  "1847b91af9c7839e": "Ohne Speichern verlassen? Deine Änderungen an den gemeinsamen Anweisungen gehen verloren.",
+  "47166f66dcb86100": "Ein anderer Computer hat diese geändert, während du sie bearbeitet hast. Speichern ersetzt dessen Änderung; Verwerfen zeigt sie an.",
+  "d76649e704aa70f2": [["skill"], " hinzugefügt"]
 }

@@ -1,5 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
-import { poolSkillFromFiles, poolSkillProblemCopy } from "@t3tools/client-runtime/agent-pool";
+import {
+  isPoolSkillJunk,
+  poolSkillFromFiles,
+  poolSkillProblemCopy,
+} from "@t3tools/client-runtime/agent-pool";
 import { poolMcpTextLabel } from "@t3tools/client-runtime/agent-pool-mcp-form";
 import { revisionedQuery } from "@t3tools/client-runtime/state/revisionedQuery";
 import {
@@ -10,10 +14,12 @@ import {
   type PoolUnapprovedServer,
 } from "@t3tools/contracts/agentPool";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { useBlocker } from "@tanstack/react-router";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import { PlusIcon } from "lucide-react";
 import { useRef, useState } from "react";
 
+import { requestConfirmDialog } from "../../../confirmDialog";
 import { agentPoolEnvironment } from "../../../state/agentPool";
 import type { EnvironmentPresentation } from "../../../state/environments";
 import { useEnvironmentQuery } from "../../../state/query";
@@ -23,6 +29,7 @@ import { Switch } from "../../ui/switch";
 import { Textarea } from "../../ui/textarea";
 import { toastManager } from "../../ui/toast";
 import { SettingsRow, SettingsSection } from "../settingsLayout";
+import type { SettingsScopeSearch } from "../settingsScope";
 import { PoolConfirmButton } from "./PoolConfirmButton";
 import { PoolMcpDialog } from "./PoolMcpDialog";
 import { usePoolCommand } from "./usePoolCommand";
@@ -72,6 +79,7 @@ function SharedSetup({
               key={`${ref.server}/${ref.variable ?? ""}`}
               environmentId={environmentId}
               secret={ref}
+              entries={entries ?? []}
             />
           ))}
         </SettingsSection>
@@ -137,7 +145,7 @@ function ApprovalRow({
         </Button>
       }
     >
-      <dl className="grid min-w-0 gap-2 pb-2 text-xs">
+      <dl className="grid min-w-0 gap-2 pt-2 pb-2 text-xs">
         <Detail term={<T>Program</T>} values={[command]} />
         {args.length === 0 ? null : (
           <Detail term={<T>Arguments, one per line</T>} values={args.map(poolMcpTextLabel)} />
@@ -183,18 +191,30 @@ function Detail({
   );
 }
 
+/** What a shared server runs or calls, with its secrets named. */
+const serverLine = ({ transport }: PoolMcpServer) =>
+  transport.type === "stdio"
+    ? [transport.command, ...transport.args.map(poolMcpTextLabel)].join(" ")
+    : poolMcpTextLabel(transport.url);
+
 function SecretRow({
   environmentId,
   secret,
+  entries,
 }: {
   readonly environmentId: EnvironmentId;
   readonly secret: PoolStatus["missingSecrets"][number];
+  readonly entries: ReadonlyArray<PoolSetupEntry>;
 }) {
   const gt = useGT();
   const save = usePoolCommand(agentPoolEnvironment.saveSecret);
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
   const name = secret.variable ?? gt`OAuth client secret`;
+  const entry = entries.find((held) => held.kind === "mcp_server" && held.name === secret.server);
+  const line = entry?.kind === "mcp_server" && entry.server ? serverLine(entry.server) : "";
+  // A key cut out of the URL or an argument has no name of its own, so show where it goes.
+  const inLine = line.includes(poolMcpTextLabel([{ secret: name }]));
   return (
     <SettingsRow
       title={
@@ -202,8 +222,13 @@ function SecretRow({
       }
       description={gt`Agents on this machine get the server once you enter it. Each machine keeps its own.`}
     >
+      {inLine ? (
+        <code dir="ltr" className="mt-2 block text-xs break-all text-muted-foreground">
+          {line}
+        </code>
+      ) : null}
       <form
-        className="flex min-w-0 gap-2 pb-2"
+        className="flex min-w-0 gap-2 pt-2 pb-2"
         onSubmit={(event) => {
           event.preventDefault();
           if (value === "") return;
@@ -244,11 +269,44 @@ function InstructionsSection({
 }) {
   const gt = useGT();
   const edit = usePoolCommand(agentPoolEnvironment.editSetup);
-  const saved = entries.find((entry) => entry.kind === "instructions")?.text ?? "";
+  const entry = entries.find((held) => held.kind === "instructions");
+  const stored = entry?.kind === "instructions" ? entry.text : "";
+  const version = entry ? `${entry.version.counter}.${entry.version.environmentId}` : "";
+  // The setup is read again after a save answers, and until then holds the text it replaced.
+  const [sent, setSent] = useState<{ readonly text: string; readonly over: string } | null>(null);
+  const saved = sent?.over === version ? sent.text : stored;
   // Null while unedited, so another machine's edit shows as it arrives.
-  const [draft, setDraft] = useState<string | null>(null);
+  const [draft, setDraft] = useState<{ readonly text: string; readonly from: string } | null>(null);
   const [saving, setSaving] = useState(false);
-  const dirty = draft !== null && draft !== saved;
+  const dirty = draft !== null && draft.text !== saved;
+  const value = dirty ? draft.text : saved;
+  useBlocker({
+    shouldBlockFn: async ({ current, next }) =>
+      dirty &&
+      // Another page, or another machine's setup on this one.
+      (current.pathname !== next.pathname ||
+        (current.search as SettingsScopeSearch).machine !==
+          (next.search as SettingsScopeSearch).machine) &&
+      !(await (requestConfirmDialog(
+        gt`Leave without saving? Your changes to the shared instructions are lost.`,
+        { variant: "destructive" },
+      ) ?? Promise.resolve(false))),
+    enableBeforeUnload: () => dirty,
+  });
+  const save = async () => {
+    setSaving(true);
+    const result = await edit(
+      { environmentId, input: { edit: { kind: "instructions", text: value } } },
+      gt`Could not save the instructions`,
+    );
+    setSaving(false);
+    if (!result) return;
+    setSent({ text: value, over: version });
+    // Typing while it saved keeps the newer text.
+    setDraft((held) =>
+      held === null || held.text === value ? null : { text: held.text, from: value },
+    );
+  };
   return (
     <SettingsSection id="agent-pool-setup" title={gt`Shared instructions`}>
       <SettingsRow
@@ -260,36 +318,33 @@ function InstructionsSection({
               <Button size="sm" variant="ghost" disabled={saving} onClick={() => setDraft(null)}>
                 <T>Discard</T>
               </Button>
-              <Button
-                size="sm"
-                disabled={saving}
-                onClick={() => {
-                  setSaving(true);
-                  void edit(
-                    { environmentId, input: { edit: { kind: "instructions", text: draft } } },
-                    gt`Could not save the instructions`,
-                  ).then((result) => {
-                    setSaving(false);
-                    // Typing while it saved keeps the newer text.
-                    if (result) setDraft((current) => (current === draft ? null : current));
-                  });
-                }}
-              >
+              <Button size="sm" disabled={saving} onClick={() => void save()}>
                 <T>Save</T>
               </Button>
             </div>
           ) : null
         }
       >
-        <div className="pb-2">
+        <div className="grid gap-2 pb-2">
           <Textarea
             aria-label={gt`Shared instructions`}
             rows={6}
             dir="auto"
-            value={draft ?? saved}
+            value={value}
             maxLength={256 * 1024}
-            onChange={(event) => setDraft(event.target.value)}
+            onChange={(event) => {
+              const text = event.target.value;
+              setDraft(text === saved ? null : { text, from: draft?.from ?? saved });
+            }}
           />
+          {dirty && !saving && draft.from !== saved ? (
+            <p role="status" className="text-xs text-warning-foreground">
+              <T>
+                Another machine changed these while you were editing. Saving replaces its change;
+                Discard shows it.
+              </T>
+            </p>
+          ) : null}
         </div>
       </SettingsRow>
     </SettingsSection>
@@ -313,7 +368,8 @@ function SkillsSection({
       ? [{ name: entry.name, files: entry.files.length }]
       : [],
   );
-  const add = async (picked: ReadonlyArray<File>) => {
+  const add = async (folder: ReadonlyArray<File>) => {
+    const picked = folder.filter((file) => !isPoolSkillJunk(file.webkitRelativePath));
     const failed = (description: string) =>
       toastManager.add({ type: "error", title: gt`Could not add the skill`, description });
     // Checked first, so a large folder picked by mistake is never read into memory.
@@ -333,10 +389,14 @@ function SkillsSection({
       );
       if ("problem" in skill) failed(m(poolSkillProblemCopy(skill.problem)));
       else {
-        await edit(
+        const added = await edit(
           { environmentId, input: { edit: { kind: "skill", ...skill } } },
           gt`Could not add the skill`,
         );
+        // Replacing a skill can leave the list looking the same.
+        if (added !== null) {
+          toastManager.add({ type: "success", title: gt`Added ${{ skill: skill.name }}` });
+        }
       }
     } catch {
       failed(gt`Its files could not be read.`);
@@ -452,11 +512,7 @@ function McpSection({
           title={<span className="wrap-anywhere">{name}</span>}
           description={
             <code dir="ltr" className="block break-all font-mono">
-              {server.transport.type === "stdio"
-                ? [server.transport.command, ...server.transport.args.map(poolMcpTextLabel)].join(
-                    " ",
-                  )
-                : poolMcpTextLabel(server.transport.url)}
+              {serverLine(server)}
             </code>
           }
           control={
@@ -491,6 +547,7 @@ function McpSection({
           environmentId={environmentId}
           name={dialog.name}
           saved={dialog.saved}
+          exists={servers.some(({ name }) => name === dialog.name)}
           takenNames={new Set(servers.flatMap(({ name }) => (name === dialog.name ? [] : [name])))}
           onClose={() => setDialog(null)}
         />

@@ -1,7 +1,13 @@
 import type { PoolMcpServer, PoolMcpText } from "@t3tools/contracts/agentPool";
 
 import { newArgumentRow } from "./argumentRows.ts";
-import { draftOf, newVariableDraft, type McpServerDraft } from "./mcpServerForm.ts";
+import {
+  draftOf,
+  draftProblem,
+  newVariableDraft,
+  type McpServerDraft,
+  type McpServerDraftProblem,
+} from "./mcpServerForm.ts";
 
 /** How a form shows a part of an argument or URL that each machine keeps to itself. */
 const placeholder = (name: string) => `<secret: ${name}>`;
@@ -44,6 +50,26 @@ export const poolMcpSharesArguments = (server: PoolMcpServer) => {
   const plain = plainParts(textsOf(server));
   return plain.length > 0 && plain.every((part) => server.safe.includes(part));
 };
+
+/** The pool's own tools server, which hides a shared server of the same name from agents. */
+const PROJECT_SERVER_NAME = "t3-project";
+
+/**
+ * `draftProblem`, and what only matters for a shared server: the command is sent to every machine
+ * as written, so a command line pasted into it would take its keys along.
+ */
+export function poolMcpProblem(
+  draft: McpServerDraft,
+  taken: ReadonlySet<string>,
+): McpServerDraftProblem | undefined {
+  const problem = draftProblem(draft, new Set([...taken, PROJECT_SERVER_NAME]));
+  if (problem !== undefined || draft.kind !== "stdio") return problem;
+  const command = draft.command.trim();
+  // A path can hold spaces; a program looked up by name can't usefully.
+  return /\s-/.test(command) || (/\s/.test(command) && !/^[/~.$]/.test(command))
+    ? { field: "command", reason: "arguments" }
+    : undefined;
+}
 
 /** The shared server form's starting draft: the same one as for a machine's own servers. */
 export function poolMcpDraft(name: string, server: PoolMcpServer | null): McpServerDraft {
@@ -93,6 +119,11 @@ export function poolMcpServer(
   },
 ): { readonly server: PoolMcpServer; readonly clientSecret: string | null } {
   const names = secretNames(options.saved);
+  // A blank row isn't an argument, but a saved server can have an empty one.
+  const keptEmpty =
+    options.saved?.transport.type === "stdio" &&
+    options.saved.transport.args.some((argument) => argument.length === 0);
+  const rows = draft.args.filter((row) => keptEmpty || row.value.trim() !== "");
   const variables = draft.variables.map((variable) => {
     const name = variable.name.trim();
     return variable.savedAs !== undefined && variable.value === ""
@@ -107,7 +138,7 @@ export function poolMcpServer(
       ? {
           type: "stdio",
           command: draft.command.trim(),
-          args: draft.args.map((row) => parseText(row.value, names)),
+          args: rows.map((row) => parseText(row.value, names)),
           env: variables,
         }
       : {
@@ -131,7 +162,16 @@ export function poolMcpServer(
         };
   const server: PoolMcpServer = { enabled: options.saved?.enabled ?? true, safe: [], transport };
   const plain = plainParts(textsOf(server));
-  const kept = new Set(options.saved?.safe);
+  // Switching sharing off takes back what it shared.
+  const kept = new Set(
+    options.saved !== null && poolMcpSharesArguments(options.saved) ? [] : options.saved?.safe,
+  );
+  // `safe` lists values, not places: one that is also a secret somewhere must not be in it.
+  const withheld = new Set(
+    draft.variables.flatMap((variable) =>
+      variable.sensitive && variable.value !== "" ? [variable.value] : [],
+    ),
+  );
   return {
     server: {
       ...server,
@@ -142,7 +182,7 @@ export function poolMcpServer(
           ),
           ...(options.shareArguments ? plain : plain.filter((part) => kept.has(part))),
         ]),
-      ],
+      ].filter((value) => !withheld.has(value)),
     },
     clientSecret: draft.kind === "http" && oauth.manual ? clientSecret : null,
   };

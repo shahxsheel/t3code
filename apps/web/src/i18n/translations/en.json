@@ -12750,5 +12750,9 @@
   "bb1270b2126e33f3": ["On ", ["count"], " environments"],
   "7411bdeb7cecff5d": ["Sign out all other clients on ", ["environment"], "?"],
   "a3ba97233cdeb61c": ["Sign out all other clients on ", ["count"], " environments?"],
-  "5effc6199cade99e": ["Links from other machines stop working: ", ["machines"], "."]
+  "5effc6199cade99e": ["Links from other machines stop working: ", ["machines"], "."],
+  "7e8e3e34045eae68": "Enter only the program here, and each argument in its own row.",
+  "1847b91af9c7839e": "Leave without saving? Your changes to the shared instructions are lost.",
+  "47166f66dcb86100": "Another machine changed these while you were editing. Saving replaces its change; Discard shows it.",
+  "d76649e704aa70f2": ["Added ", ["skill"]]
 }

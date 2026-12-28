@@ -4,6 +4,7 @@ import {
   type PoolCommandError,
   type PoolCommandEvent,
 } from "@t3tools/contracts/agentPoolWire";
+import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -33,6 +34,13 @@ const MAX_WAIT_SECONDS = 600;
 /** Commands the agent left running. The oldest finished ones are forgotten first. */
 const MAX_COMMANDS = 32;
 const MAX_RUNNING_COMMANDS = 32;
+
+/** The last `max` characters, never starting with the second half of one. */
+export const tailOf = (text: string, max: number) => {
+  if (text.length <= max) return text;
+  const start = text.length - max;
+  return text.slice(splitsSurrogatePair(text, start) ? start + 1 : start);
+};
 
 const waitSeconds = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: MAX_WAIT_SECONDS }));
 const decodeFolder = Schema.decodeOption(PoolRelativePath);
@@ -163,7 +171,7 @@ export const makeRunTools = Effect.fn("projectTools.makeRunTools")(function* (in
               }
               const output = entry.output + event.text;
               entry.dropped ||= output.length > MAX_KEPT_CHARS;
-              entry.output = output.slice(-MAX_KEPT_CHARS);
+              entry.output = tailOf(output, MAX_KEPT_CHARS);
             }),
           ),
           Effect.onExit((exit) =>
@@ -197,7 +205,7 @@ export const makeRunTools = Effect.fn("projectTools.makeRunTools")(function* (in
   /** Everything since the last report, so the agent never reads the same output twice. */
   const report = (command: Command) => {
     const dropped = command.dropped || command.output.length > MAX_OUTPUT_CHARS;
-    const output = command.output.slice(-MAX_OUTPUT_CHARS).trimEnd();
+    const output = tailOf(command.output, MAX_OUTPUT_CHARS).trimEnd();
     command.output = "";
     command.dropped = false;
     if (command.end !== undefined) commands.delete(command.id);

@@ -88,7 +88,8 @@ export function leftOutReasonCopy(
 }
 
 const isPoolPath = Schema.is(PoolRelativePath);
-const isJunk = (path: string) => /(?:^|\/)(?:\.git\/|\.DS_Store$)/.test(path);
+/** What a picked folder holds that isn't part of the skill, and doesn't count towards its size. */
+export const isPoolSkillJunk = (path: string) => /(?:^|\/)(?:\.git\/|\.DS_Store$)/.test(path);
 
 export type PoolSkillProblem = "no_skill_file" | "too_large" | "unsupported_name";
 
@@ -112,7 +113,7 @@ export function poolSkillFromFiles(
   const name = files[0]?.path.split("/")[0]?.trim() ?? "";
   const own = files.flatMap(({ path, content }) => {
     const inside = path.slice(path.indexOf("/") + 1);
-    return isJunk(inside) ? [] : [{ path: inside, content }];
+    return isPoolSkillJunk(inside) ? [] : [{ path: inside, content }];
   });
   if (name === "" || !own.some((file) => file.path === "SKILL.md")) {
     return { problem: "no_skill_file" };

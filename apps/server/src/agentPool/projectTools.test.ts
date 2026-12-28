@@ -21,3 +21,22 @@ it.effect("refuses a new command while 32 are already running", () =>
     }
   }).pipe(Effect.scoped),
 );
+
+it.effect("cuts long command output between characters, not through one", () =>
+  Effect.gen(function* () {
+    const tools = yield* makeRunTools({
+      copyRoot: "/copy",
+      run: () =>
+        Stream.make(
+          { type: "output" as const, stream: "stdout" as const, text: `${"😀".repeat(20_000)}a` },
+          { type: "exited" as const, exitCode: 0 },
+        ),
+    });
+    const run = tools.find((tool) => tool.name === "run_command")!;
+
+    const report = yield* run.call({ command: "cat emoji" });
+
+    // A lone half of a character makes the model's API reject the whole request.
+    expect(report.isWellFormed()).toBe(true);
+  }).pipe(Effect.scoped),
+);

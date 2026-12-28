@@ -1,9 +1,10 @@
 import {
   poolMcpDraft,
+  poolMcpProblem,
   poolMcpServer,
   poolMcpSharesArguments,
 } from "@t3tools/client-runtime/agent-pool-mcp-form";
-import { draftProblem, type McpServerDraft } from "@t3tools/client-runtime/mcp-server-form";
+import type { McpServerDraft } from "@t3tools/client-runtime/mcp-server-form";
 import type { PoolMcpServer } from "@t3tools/contracts/agentPool";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { T, useGT } from "gt-react";
@@ -30,12 +31,15 @@ export function PoolMcpDialog({
   name,
   saved,
   takenNames,
+  exists,
   onClose,
 }: {
   readonly environmentId: EnvironmentId;
   readonly name: string;
   readonly saved: PoolMcpServer | null;
   readonly takenNames: ReadonlySet<string>;
+  /** Whether the shared setup still has the server being edited. */
+  readonly exists: boolean;
   readonly onClose: () => void;
 }) {
   const gt = useGT();
@@ -48,11 +52,14 @@ export function PoolMcpDialog({
   );
   const [attempted, setAttempted] = useState(false);
   const [saving, setSaving] = useState(false);
-  const problem = attempted ? draftProblem(draft, takenNames) : undefined;
+  const problem = attempted ? poolMcpProblem(draft, takenNames) : undefined;
+  // Saving would add back a server another machine removed. Once gone it stays gone.
+  const [removed, setRemoved] = useState(false);
+  if (!removed && saved !== null && !exists) setRemoved(true);
 
   const submit = async () => {
     setAttempted(true);
-    if (draftProblem(draft, takenNames) !== undefined) return;
+    if (removed || poolMcpProblem(draft, takenNames) !== undefined) return;
     setSaving(true);
     const serverName = draft.name.trim();
     const { server, clientSecret } = poolMcpServer(draft, { saved, shareArguments });
@@ -129,13 +136,18 @@ export function PoolMcpDialog({
                 <Switch checked={shareArguments} onCheckedChange={setShareArguments} />
               </label>
             </McpServerFields>
+            {removed ? (
+              <p role="alert" className="text-sm text-destructive-foreground">
+                <T>This MCP server no longer exists.</T>
+              </p>
+            ) : null}
           </form>
         </DialogPanel>
         <DialogFooter variant="bare">
           <Button variant="outline" disabled={saving} onClick={onClose}>
             <T>Cancel</T>
           </Button>
-          <Button type="submit" form={formId} disabled={saving} aria-busy={saving}>
+          <Button type="submit" form={formId} disabled={saving || removed} aria-busy={saving}>
             {saved === null ? <T>Add server</T> : <T>Save</T>}
           </Button>
         </DialogFooter>

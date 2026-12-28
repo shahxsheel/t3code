@@ -79,6 +79,7 @@ function SharedSetup({
               key={`${ref.server}/${ref.variable ?? ""}`}
               environmentId={environmentId}
               secret={ref}
+              entries={entries ?? []}
             />
           ))}
         </SettingsSection>
@@ -144,7 +145,7 @@ function ApprovalRow({
         </Button>
       }
     >
-      <dl className="grid min-w-0 gap-2 pb-2 text-xs">
+      <dl className="grid min-w-0 gap-2 pt-2 pb-2 text-xs">
         <Detail term={<T>Program</T>} values={[command]} />
         {args.length === 0 ? null : (
           <Detail term={<T>Arguments, one per line</T>} values={args.map(poolMcpTextLabel)} />
@@ -190,18 +191,30 @@ function Detail({
   );
 }
 
+/** What a shared server runs or calls, with its secrets named. */
+const serverLine = ({ transport }: PoolMcpServer) =>
+  transport.type === "stdio"
+    ? [transport.command, ...transport.args.map(poolMcpTextLabel)].join(" ")
+    : poolMcpTextLabel(transport.url);
+
 function SecretRow({
   environmentId,
   secret,
+  entries,
 }: {
   readonly environmentId: EnvironmentId;
   readonly secret: PoolStatus["missingSecrets"][number];
+  readonly entries: ReadonlyArray<PoolSetupEntry>;
 }) {
   const gt = useGT();
   const save = usePoolCommand(agentPoolEnvironment.saveSecret);
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
   const name = secret.variable ?? gt`OAuth client secret`;
+  const entry = entries.find((held) => held.kind === "mcp_server" && held.name === secret.server);
+  const line = entry?.kind === "mcp_server" && entry.server ? serverLine(entry.server) : "";
+  // A key cut out of the URL or an argument has no name of its own, so show where it goes.
+  const inLine = line.includes(poolMcpTextLabel([{ secret: name }]));
   return (
     <SettingsRow
       title={
@@ -209,8 +222,13 @@ function SecretRow({
       }
       description={gt`Agents on this machine get the server once you enter it. Each machine keeps its own.`}
     >
+      {inLine ? (
+        <code dir="ltr" className="mt-2 block text-xs break-all text-muted-foreground">
+          {line}
+        </code>
+      ) : null}
       <form
-        className="flex min-w-0 gap-2 pb-2"
+        className="flex min-w-0 gap-2 pt-2 pb-2"
         onSubmit={(event) => {
           event.preventDefault();
           if (value === "") return;
@@ -494,11 +512,7 @@ function McpSection({
           title={<span className="wrap-anywhere">{name}</span>}
           description={
             <code dir="ltr" className="block break-all font-mono">
-              {server.transport.type === "stdio"
-                ? [server.transport.command, ...server.transport.args.map(poolMcpTextLabel)].join(
-                    " ",
-                  )
-                : poolMcpTextLabel(server.transport.url)}
+              {serverLine(server)}
             </code>
           }
           control={

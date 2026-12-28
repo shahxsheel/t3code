@@ -486,6 +486,38 @@ export class PoolTree {
     return poolPath(parent);
   }
 
+  /**
+   * Gives the folders above `path` its spelling where theirs differs only in case or Unicode form,
+   * which is how such a rename arrives: as files leaving one spelling and appearing in the other.
+   * Whatever isn't synced moves along. `inUse` says whether a folder still holds synced files.
+   */
+  respell(path: PoolRelativePath, names: NameCache, inUse: (folder: string) => boolean) {
+    let parent = "";
+    for (const name of path.split("/").slice(0, -1)) {
+      const child = this.spelling(poolPath(parent ? `${parent}/${name}` : name), names);
+      if (child === undefined) return;
+      const actual = child.slice(child.lastIndexOf("/") + 1);
+      if (actual !== name) {
+        if (inUse(child)) return;
+        const fd = this.#directory(parent, false);
+        try {
+          // Only a folder: a file or link of that name is in the way for real.
+          NodeFS.closeSync(childDirectory(fd, actual, false));
+          check(native().rename(fd, actual, fd, name));
+        } catch (error) {
+          if (hasCode(error, "ENOENT", "ENOTDIR", "ELOOP") || isUnreadable(error)) return;
+          throw error;
+        } finally {
+          if (fd !== this.#fd) NodeFS.closeSync(fd);
+        }
+        for (const cached of names.keys())
+          if (cached === parent || cached === child || cached.startsWith(`${child}/`))
+            names.delete(cached);
+      }
+      parent = parent ? `${parent}/${name}` : name;
+    }
+  }
+
   /** Whether the path is spelled as the disk spells it. Names that are free also pass. */
   exact(path: PoolRelativePath, names: NameCache) {
     const spelling = this.spelling(path, names);

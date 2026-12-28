@@ -563,12 +563,19 @@ const projectSession = Effect.fn("ProjectSync.projectSession")(function* (input:
   });
   yield* lock.withPermit(start);
 
+  const inUse = (folder: string) => {
+    for (const path of advertised.keys())
+      if (!late.has(path) && path.startsWith(`${folder}/`)) return true;
+    return false;
+  };
   const mergeFile = Effect.fnUntraced(function* (change: PoolFileChange, names: NameCache) {
     const { path, base, file: agent } = change;
     const refused: PoolMergedFile = { path, file: null, conflict: true };
+    if (agent) yield* io(async () => tree.respell(path, names, inUse), path);
     for (let attempt = 0; attempt < 4; attempt++) {
       // Another spelling of a name can open a file the agent may not have.
-      if (!(yield* io(async () => tree.exact(path, names), path))) return refused;
+      if (!(yield* io(async () => tree.exact(path, names), path)))
+        return agent ? refused : { path, file: null, conflict: false };
       const inspected = yield* io(() => snapshot.inspect(path, { hold: true }), path).pipe(
         Effect.result,
       );
@@ -872,6 +879,11 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
       await atomicText(journal, lines.map((line) => `${line}\n`).join(""));
     });
 
+  const inUse = (folder: string) => {
+    for (const path of baseline.keys())
+      if (!isLate(path) && path.startsWith(`${folder}/`)) return true;
+    return false;
+  };
   const reconcile = Effect.fnUntraced(function* (
     path: PoolRelativePath,
     file: PoolFile | null,
@@ -893,7 +905,11 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
     const settled: JournalEntry = held ? { path, file, blocked: true } : { path, file };
     // Whatever can't be replaced now is taken for the agent's edit, which the project judges.
     let entry: JournalEntry = { path, file, editBase: expected ?? null };
-    for (let attempt = 0; attempt < 4; attempt++) {
+    if (wanted) yield* io(async () => tree.respell(path, names, inUse), path);
+    // A file to delete whose folder was since renamed in case only is gone already.
+    const gone = !wanted && !(yield* io(async () => tree.exact(path, names), path));
+    if (gone) entry = settled;
+    for (let attempt = 0; !gone && attempt < 4; attempt++) {
       const inspected = yield* io(() => snapshot.inspect(path, { hold: true }), path).pipe(
         Effect.result,
       );

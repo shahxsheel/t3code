@@ -780,3 +780,28 @@ it.live("drops old versions on both machines, and sends one again when a file re
     ),
   ),
 );
+
+it.live("syncs a folder renamed in case only, from either machine", () =>
+  live(
+    fixture((root) =>
+      Effect.gen(function* () {
+        yield* disk(() => NodeFSP.mkdir(NodePath.join(root, "Parts")));
+        yield* write(root, "Parts/a", "a");
+        yield* write(root, ".gitignore", ".DS_Store\n");
+        const session = yield* pair(root);
+        const rename = (folder: string, from: string, to: string) =>
+          disk(() => NodeFSP.rename(NodePath.join(folder, from), NodePath.join(folder, to))).pipe(
+            Effect.andThen(session.settle),
+            Effect.andThen(session.settle),
+          );
+        yield* rename(root, "Parts", "parts");
+        assert.deepEqual(yield* names(session.copy.root), [".git", ".gitignore", "parts"]);
+        // Nothing syncs this file, yet the folder has to take the new spelling around it.
+        yield* write(root, "parts/.DS_Store", "junk");
+        yield* rename(session.copy.root, "parts", "PARTS");
+        assert.deepEqual(yield* names(root), [".git", ".gitignore", "PARTS"]);
+        assert.equal(yield* read(root, "PARTS/a"), "a");
+      }),
+    ),
+  ),
+);

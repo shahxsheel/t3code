@@ -13,6 +13,7 @@ import {
   type PoolSetupEdit,
   PoolSetupEntry,
   type PoolSharedModel,
+  type PoolTask,
   type PoolTaskLimit,
   PoolState,
   PoolStatus,
@@ -342,6 +343,11 @@ export class PoolMembership extends Context.Service<
       agents: PoolStatus["shareableAgents"],
       own?: ReadonlyArray<PoolMachineAgent>,
     ) => Effect.Effect<void>;
+    /** What `PoolTasks` holds, for this machine's clients. */
+    readonly reportTasks: (input: {
+      readonly tasks: ReadonlyArray<PoolTask>;
+      readonly pendingChange: PoolStatus["pendingChange"];
+    }) => Effect.Effect<void>;
     readonly peerAgent: (
       hostedOn: ProviderInstanceHostedOn,
     ) => Effect.Effect<Option.Option<PeerAgent>>;
@@ -442,6 +448,8 @@ interface View {
   /** The members with a socket, and whether it is encrypted. */
   readonly online: ReadonlyMap<EnvironmentId, boolean>;
   readonly shareable: PoolStatus["shareableAgents"];
+  readonly tasks: PoolStatus["tasks"];
+  readonly pendingChange: PoolStatus["pendingChange"];
   readonly missingSecrets: ReadonlyArray<PoolSecretRef>;
   /** The provider instance of each agent other members share. */
   readonly instances: ReadonlyMap<ProviderInstanceId, ProviderInstanceHostedOn>;
@@ -474,6 +482,8 @@ const EMPTY: View = {
   unapproved: [],
   online: new Map(),
   shareable: [],
+  tasks: [],
+  pendingChange: null,
   missingSecrets: [],
   instances: new Map(),
 };
@@ -1296,8 +1306,8 @@ const make = Effect.gen(function* () {
     }),
     shareableAgents: current.shareable,
     taskLimits: activeMember(current.state, self)?.taskLimits ?? [],
-    tasks: [],
-    pendingChange: null,
+    tasks: current.tasks,
+    pendingChange: current.pendingChange,
     formerAgents: current.formerAgents,
     hasAddress: (activeMember(current.state, self)?.urls.length ?? 0) > 0,
     setupRevision: (current.state?.setup ?? [])
@@ -1473,6 +1483,9 @@ const make = Effect.gen(function* () {
       own = [],
     ) {
       yield* SubscriptionRef.update(view, (current) => ({ ...current, shareable, own }));
+    }),
+    reportTasks: Effect.fn("PoolMembership.reportTasks")(function* (held) {
+      yield* SubscriptionRef.update(view, (current) => ({ ...current, ...held }));
     }),
     peerAgent: Effect.fn("PoolMembership.peerAgent")(function* (hostedOn) {
       return Option.fromNullOr(peerAgentIn(yield* SubscriptionRef.get(view), self, hostedOn));

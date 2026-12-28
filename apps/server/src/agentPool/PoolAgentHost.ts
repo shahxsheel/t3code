@@ -58,6 +58,7 @@ import {
 } from "./PoolConnection.ts";
 import * as PoolLogins from "./PoolLogins.ts";
 import * as PoolMembership from "./PoolMembership.ts";
+import * as PoolTasks from "./PoolTasks.ts";
 import { makePoolPaths, type PoolPaths } from "./poolPaths.ts";
 import { makePoolToolServer } from "./PoolToolServer.ts";
 import { makeFileTools, makeRunTools, projectInstructions } from "./projectTools.ts";
@@ -164,6 +165,7 @@ const make = Effect.gen(function* () {
   const connection = yield* PoolConnection.PoolConnection;
   const membership = yield* PoolMembership.PoolMembership;
   const logins = yield* PoolLogins.PoolLogins;
+  const tasks = yield* PoolTasks.PoolTasks;
   const sandbox = yield* AgentSandbox.AgentSandbox;
   const sync = yield* ProjectSync.ProjectSync;
   const files = yield* CopyFileTools.CopyFileTools;
@@ -424,13 +426,16 @@ const make = Effect.gen(function* () {
         // The turn isn't over before its last edits are in the project.
         yield* flush;
         if (event.status !== "failed" || !agent.isSignedOut(event.failure)) {
-          return yield* sendEvent(event);
+          yield* sendEvent(event);
+        } else {
+          yield* logins.reportExpired(instanceId);
+          yield* sendEvent({
+            ...event,
+            failure: { ...event.failure, message: signedOut(agent.name, member.label) },
+          });
         }
-        yield* logins.reportExpired(instanceId);
-        yield* sendEvent({
-          ...event,
-          failure: { ...event.failure, message: signedOut(agent.name, member.label) },
-        });
+        if (running?.runOrdinal === event.runOrdinal)
+          yield* running.task.finish(Effect.ignore(session.settled));
       });
       const pump = (runtime: ProviderAdapterSessionRuntime) =>
         runtime.events.pipe(
@@ -448,6 +453,10 @@ const make = Effect.gen(function* () {
       // ── Calls ──────────────────────────────────────────────────────
 
       let live: ProviderAdapterSessionRuntime | undefined;
+      /** The latest turn's task. A session runs one turn at a time. */
+      let running:
+        | { readonly runOrdinal: number; readonly task: PoolTasks.PoolTaskHandle }
+        | undefined;
       const current = Effect.suspend(() =>
         live === undefined
           ? Effect.fail(new PoolCallError({ detail: "The agent's session is not open." }))
@@ -484,12 +493,16 @@ const make = Effect.gen(function* () {
 
       const noLongerShares = (model: string) =>
         `${member.label} no longer shares ${model} with the pool.`;
+      const stopMessages = {
+        not_shared: `${member.label} stopped sharing ${agent.name}, so this task stopped.`,
+        stopped_by_host: `This task was stopped on ${member.label}.`,
+      } satisfies Record<PoolTasks.PoolStopReason, string>;
       const using = yield* SubscriptionRef.make<string | undefined>(undefined);
       yield* Stream.zipLatest(membership.stateChanges, SubscriptionRef.changes(using)).pipe(
         Stream.runForEach(([, model]) =>
           Effect.gen(function* () {
             if (model === undefined || (yield* sharesModel({ instanceId, model }))) return;
-            yield* session.end(ended("not_shared", noLongerShares(model)));
+            yield* session.end(ended("not_shared", stopMessages.not_shared));
           }),
         ),
         Effect.forkIn(scope),
@@ -687,59 +700,117 @@ const make = Effect.gen(function* () {
         };
       });
 
+      /** Returns once the turn has its place under the agent's limit. */
+      const takePlace = Effect.fnUntraced(function* (model: string, runOrdinal: number) {
+        // A new turn means the one before it is over, however it ended.
+        yield* running?.task.release ?? Effect.void;
+        const task = yield* tasks
+          .admit({
+            environmentId: session.peer,
+            instanceId,
+            model,
+            stop: (reason) => session.end(ended(reason, stopMessages[reason])),
+          })
+          .pipe(
+            Effect.mapError(
+              ({ reason }) =>
+                new PoolCallError({
+                  detail:
+                    reason === "ending"
+                      ? `${member.label} is about to stop sharing ${model} with the pool.`
+                      : noLongerShares(model),
+                }),
+            ),
+            Scope.provide(scope),
+          );
+        running = { runOrdinal, task };
+        let told: Pick<PoolTasks.PoolTaskState, "waiting" | "ending"> = {
+          waiting: null,
+          ending: false,
+        };
+        const tell = ({ status, waiting, ending }: PoolTasks.PoolTaskState) => {
+          if (
+            status === "ended" ||
+            (ending === told.ending &&
+              waiting?.running === told.waiting?.running &&
+              waiting?.limit === told.waiting?.limit)
+          ) {
+            return Effect.void;
+          }
+          told = { waiting, ending };
+          return session
+            .send(paths.toProject({ type: "task_state" as const, waiting, ending }))
+            .pipe(Effect.ignore);
+        };
+        const placed = yield* task.states.pipe(
+          Stream.tap(tell),
+          Stream.takeUntil(({ status }) => status !== "waiting"),
+          Stream.runLast,
+          Effect.onInterrupt(() => task.release),
+        );
+        if (Option.getOrUndefined(placed)?.status !== "running") {
+          return yield* new PoolCallError({ detail: stopMessages.stopped_by_host });
+        }
+        yield* task.states.pipe(Stream.runForEach(tell), Effect.forkIn(scope));
+        return task;
+      });
+
       const startTurn: Calls["startTurn"] = Effect.fnUntraced(function* (input) {
         const runtime = yield* current;
         const { message, ...rest } = input;
         const { kind, awaitsPromptOffer, bareCommand, policy, ...turn } = paths.toCopy(rest);
         const modelSelection = yield* selection(turn.modelSelection);
         const policyHere = yield* runtimePolicy(policy);
-        yield* copy.beforeTurn.pipe(Effect.mapError(callFailed));
-        const { runId, providerThread } = turn;
-        const run = {
-          ...withoutUndefined(turn),
-          threadId,
-          modelSelection,
-          runtimePolicy: policyHere,
-          message: yield* turnMessage(message),
-          ...(awaitsPromptOffer
-            ? {
-                onPromptOffer: session.call.offerPrompt({ runId }).pipe(
-                  Effect.mapError(
-                    (cause) =>
-                      new ProviderAdapterTurnStartError({
-                        driver: runtime.driver,
-                        threadId,
-                        providerThreadId: providerThread.id,
-                        runId,
-                        cause,
-                        refusedBeforePrompt: true,
-                      }),
+        const task = yield* takePlace(modelSelection.model, turn.runOrdinal);
+        yield* Effect.gen(function* () {
+          yield* copy.beforeTurn.pipe(Effect.mapError(callFailed));
+          const { runId, providerThread } = turn;
+          const run = {
+            ...withoutUndefined(turn),
+            threadId,
+            modelSelection,
+            runtimePolicy: policyHere,
+            message: yield* turnMessage(message),
+            ...(awaitsPromptOffer
+              ? {
+                  onPromptOffer: session.call.offerPrompt({ runId }).pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new ProviderAdapterTurnStartError({
+                          driver: runtime.driver,
+                          threadId,
+                          providerThreadId: providerThread.id,
+                          runId,
+                          cause,
+                          refusedBeforePrompt: true,
+                        }),
+                    ),
                   ),
-                ),
-              }
-            : {}),
-          ...(bareCommand === undefined
-            ? {}
-            : {
-                bareCommand: {
-                  text: bareCommand,
-                  onSend: session.call.bareCommandSent({ runId }).pipe(Effect.ignore),
-                },
-              }),
-          readLatestProviderTurnOrdinal: (
-            of: Parameters<typeof session.call.latestProviderTurnOrdinal>[0],
-          ) => session.call.latestProviderTurnOrdinal(of).pipe(Effect.orElseSucceed(() => 0)),
-        } as Parameters<ProviderAdapterSessionRuntime["startTurn"]>[0];
-        const start =
-          kind === "start"
-            ? runtime.startTurn(run)
-            : kind === "compact"
-              ? runtime.compactThread?.(run)
-              : runtime.resumeTurn?.({ ...run, messageId: run.message.messageId });
-        if (start === undefined) {
-          return yield* new PoolCallError({ detail: `${agent.name} doesn't support this.` });
-        }
-        yield* start.pipe(Effect.mapError(callError));
+                }
+              : {}),
+            ...(bareCommand === undefined
+              ? {}
+              : {
+                  bareCommand: {
+                    text: bareCommand,
+                    onSend: session.call.bareCommandSent({ runId }).pipe(Effect.ignore),
+                  },
+                }),
+            readLatestProviderTurnOrdinal: (
+              of: Parameters<typeof session.call.latestProviderTurnOrdinal>[0],
+            ) => session.call.latestProviderTurnOrdinal(of).pipe(Effect.orElseSucceed(() => 0)),
+          } as Parameters<ProviderAdapterSessionRuntime["startTurn"]>[0];
+          const start =
+            kind === "start"
+              ? runtime.startTurn(run)
+              : kind === "compact"
+                ? runtime.compactThread?.(run)
+                : runtime.resumeTurn?.({ ...run, messageId: run.message.messageId });
+          if (start === undefined) {
+            return yield* new PoolCallError({ detail: `${agent.name} doesn't support this.` });
+          }
+          yield* start.pipe(Effect.mapError(callError));
+        }).pipe(Effect.onError(() => task.release));
       });
 
       const calls: Calls = {
@@ -967,6 +1038,7 @@ const make = Effect.gen(function* () {
     const member = yield* self;
     const sharedModels = member?.sharedModels ?? [];
     const machineAgents: Array<PoolMachineAgent> = [];
+    const { pendingChange } = yield* membership.status;
     const shareable: Array<Shareable> = [];
     const shared: Array<PoolSharedAgent> = [];
     for (const local of yield* instances.listInstances) {
@@ -1012,7 +1084,12 @@ const make = Effect.gen(function* () {
           reportsContextWindow: provider.reportsContextWindow,
           supportsConversationRollback: provider.supportsConversationRollback,
         },
-        endingModels: [],
+        endingModels:
+          pendingChange === null
+            ? []
+            : models.flatMap(({ slug }) =>
+                PoolTasks.endsModel(pendingChange, { instanceId, model: slug }) ? [slug] : [],
+              ),
       });
     }
     if (revision !== loginRevision) return [];
@@ -1036,6 +1113,10 @@ const make = Effect.gen(function* () {
           const member = PoolMembership.activeMember(Option.getOrNull(state), membership.self);
           return JSON.stringify([member?.sharedModels, member?.off]);
         }),
+        Stream.changes,
+      ),
+      membership.statusChanges.pipe(
+        Stream.map(({ pendingChange }) => JSON.stringify(pendingChange)),
         Stream.changes,
       ),
       logins.usageChanges,

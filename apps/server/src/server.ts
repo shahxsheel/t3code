@@ -132,6 +132,7 @@ import * as PoolAgentHost from "./agentPool/PoolAgentHost.ts";
 import * as PoolConnection from "./agentPool/PoolConnection.ts";
 import * as PoolLogins from "./agentPool/PoolLogins.ts";
 import * as PoolMembership from "./agentPool/PoolMembership.ts";
+import * as PoolTasks from "./agentPool/PoolTasks.ts";
 import * as PooledProviderAdapterLive from "./agentPool/PooledProviderAdapterLive.ts";
 import * as ProjectCommandRunner from "./agentPool/ProjectCommandRunner.ts";
 import * as ProjectSync from "./agentPool/ProjectSync.ts";
@@ -1133,7 +1134,7 @@ const layerMakeRoutes = Layer.mergeAll(
     Layer.provide(ProviderHostLive.layer),
   ),
 ).pipe(
-  Layer.provide(PoolLogins.layer),
+  Layer.provide(PoolTasks.layer.pipe(Layer.provideMerge(PoolLogins.layer))),
   Layer.provide(
     PullRequestReviewGuideService.layer.pipe(Layer.provide(PullRequestReviewGuides.layer)),
   ),

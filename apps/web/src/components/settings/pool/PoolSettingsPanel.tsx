@@ -1,5 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
-import { formatPoolInvite, parsePoolInvite } from "@t3tools/client-runtime/agent-pool";
+import {
+  formatPoolInvite,
+  machineJoinedSince,
+  parsePoolInvite,
+} from "@t3tools/client-runtime/agent-pool";
 import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
 import type { PoolInvite, PoolStatus } from "@t3tools/contracts/agentPool";
 import type { ServerProvider } from "@t3tools/contracts/server";
@@ -236,8 +240,14 @@ function PoolMachineSection({
   const leave = usePoolCommand(agentPoolEnvironment.leave);
   const createInvite = usePoolCommand(agentPoolEnvironment.createInvite);
   const cancelInvite = usePoolCommand(agentPoolEnvironment.cancelInvite);
-  const [invite, setInvite] = useState<PoolInvite | null>(null);
+  const [created, setCreated] = useState<{
+    readonly invite: PoolInvite;
+    /** Who was in the pool when it was made. */
+    readonly members: PoolStatus["members"];
+  } | null>(null);
   const [busy, setBusy] = useState(false);
+  const joined = created === null ? null : machineJoinedSince(created.members, pool.members);
+  const invite = joined === null ? (created?.invite ?? null) : null;
   return (
     <SettingsSection id="agent-pool" title={gt`Agent pool`}>
       <SettingsRow
@@ -260,7 +270,7 @@ function PoolMachineSection({
               }
               confirmLabel={<T>Leave pool</T>}
               onConfirm={() => {
-                setInvite(null);
+                setCreated(null);
                 void leave({ environmentId, input: {} }, gt`Could not leave the pool`);
               }}
             />
@@ -272,7 +282,9 @@ function PoolMachineSection({
           title={gt`Invite another machine`}
           description={gt`An invite lets one machine in and works for 10 minutes. Any machine in the pool can invite another.`}
           status={
-            pool.hasAddress ? undefined : (
+            joined !== null ? (
+              <span role="status">{gt`${{ machine: joined.label }} joined.`}</span>
+            ) : pool.hasAddress ? undefined : (
               <span className="text-warning-foreground">
                 <T>
                   Other machines can't reach this one. On it, turn on network access or T3 Connect
@@ -289,12 +301,21 @@ function PoolMachineSection({
                 disabled={busy || !pool.hasAddress}
                 onClick={() => {
                   setBusy(true);
+                  // Another machine's invite may be the one that was used, leaving ours open.
+                  if (created !== null) {
+                    void cancelInvite(
+                      { environmentId, input: { code: created.invite.code } },
+                      gt`Could not cancel the invite`,
+                    );
+                  }
                   void createInvite(
                     { environmentId, input: {} },
                     gt`Could not create an invite`,
-                  ).then((created) => {
+                  ).then((result) => {
                     setBusy(false);
-                    if (created?._tag === "Success") setInvite(created.value);
+                    if (result?._tag === "Success") {
+                      setCreated({ invite: result.value, members: pool.members });
+                    }
                   });
                 }}
               >
@@ -307,7 +328,7 @@ function PoolMachineSection({
             <InviteDetails
               invite={invite}
               onClose={(unused) => {
-                setInvite(null);
+                setCreated(null);
                 if (unused) {
                   void cancelInvite(
                     { environmentId, input: { code: invite.code } },

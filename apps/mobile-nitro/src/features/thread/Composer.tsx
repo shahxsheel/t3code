@@ -1228,6 +1228,7 @@ export const Composer = memo(function Composer(props: {
     attachmentBlock !== null ||
     operateDenied ||
     modelUnavailable ||
+    picks.needsModelPick ||
     poolFiles.sendBlockReason !== null;
   const sendOpen = !sendBlocked && !importsPending && canEdit && !sendInFlight && !savingPaste;
   const canSend = hasContent && sendOpen && !dictating;
@@ -1624,7 +1625,9 @@ export const Composer = memo(function Composer(props: {
     ? props.run?.approvals[0]?.supportsFeedback
       ? m(msg("Send feedback to decline this request"))
       : m(msg("Send a message to decline and redirect the agent"))
-    : (props.placeholder ?? m(msg("Ask anything")));
+    : picks.needsModelPick
+      ? m(msg("Pick a model to send a message"))
+      : (props.placeholder ?? m(msg("Ask anything")));
   const message = error ?? attachmentBlock;
   const compatibility = local.provider?.compatibilityAdvisory;
   const advisory =

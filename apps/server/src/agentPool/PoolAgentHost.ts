@@ -13,7 +13,9 @@ import {
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationV2ProviderCapabilities } from "@t3tools/contracts/orchestrationV2";
+import type { ServerProviderModel } from "@t3tools/contracts/server";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL } from "@t3tools/contracts/settings";
 import { isRuntimeModeAbove } from "@t3tools/contracts/providerPolicy";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -25,6 +27,9 @@ import {
   ProviderAdapterTurnStartError,
 } from "@t3tools/provider-core/server/ProviderAdapter";
 import type { ProviderContinuationRequest } from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
+import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
@@ -124,7 +129,8 @@ const make = Effect.gen(function* () {
   const sync = yield* ProjectSync.ProjectSync;
   const files = yield* CopyFileTools.CopyFileTools;
   const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
-  const { managedPolicy } = yield* ServerSettings.ServerSettingsService;
+  const settings = yield* ServerSettings.ServerSettingsService;
+  const { managedPolicy } = settings;
   const random = yield* SecureRandom.SecureRandom;
   const agentContext =
     yield* Effect.context<Exclude<PoolAgentEnv, McpProviderSessions.McpProviderSessions>>();
@@ -145,6 +151,18 @@ const make = Effect.gen(function* () {
     { driver, instance }: PoolLogins.ResolvedPoolInstance,
     program: string,
   ): AgentSandbox.AgentInstallation => ({ driver, instanceId: instance.instanceId, program });
+
+  const catalogs = new Map<
+    ProviderInstanceId,
+    {
+      program: string;
+      version: string | null;
+      checkedAt: number;
+      models: ReadonlyArray<ServerProviderModel>;
+    }
+  >();
+  const modelsFor = (instanceId: ProviderInstanceId, own: ReadonlyArray<ServerProviderModel>) =>
+    own.length > 0 ? own : (catalogs.get(instanceId)?.models ?? own);
 
   // ── Sessions ─────────────────────────────────────────────────────
 
@@ -491,7 +509,7 @@ const make = Effect.gen(function* () {
               ),
             models: instances.getInstance(instanceId).pipe(
               Effect.flatMap((local) => local?.snapshot.getSnapshot ?? Effect.undefined),
-              Effect.map((provider) => provider?.models ?? []),
+              Effect.map((provider) => modelsFor(instanceId, provider?.models ?? [])),
             ),
             instructions: projectInstructions({
               ...input.project,
@@ -684,11 +702,15 @@ const make = Effect.gen(function* () {
 
   /** Passed sandbox checks by instance, program and version. A failed one is tried again. */
   const checks = new Map<string, AgentSandbox.AgentCheck>();
+  let loginRevision = 0;
 
   const describe = Effect.fnUntraced(function* (
     instanceId: ProviderInstanceId,
     version: string | null,
+    ownModels: ReadonlyArray<ServerProviderModel>,
+    refreshMs: number,
   ) {
+    const revision = loginRevision;
     const resolved = yield* logins.resolve(instanceId);
     const blocked = (
       reason: NonNullable<Shareable["blockedBy"]>["reason"],
@@ -714,14 +736,45 @@ const make = Effect.gen(function* () {
         );
       }
       check = checked.success;
+      if (revision !== loginRevision) return undefined;
       checks.set(key, check);
     }
-    return check.signedIn && !(yield* logins.isExpired(instanceId))
-      ? { instanceId, blockedBy: null }
-      : blocked("signed_out", `Sign in to ${resolved.value.agent.name} for the pool to share it.`);
+    if (!check.signedIn || (yield* logins.isExpired(instanceId))) {
+      return blocked(
+        "signed_out",
+        `Sign in to ${resolved.value.agent.name} for the pool to share it.`,
+      );
+    }
+    if (ownModels.length === 0 && resolved.value.agent.discoverModels !== undefined) {
+      const checkedAt = yield* Clock.currentTimeMillis;
+      const cached = catalogs.get(instanceId);
+      if (
+        cached?.program !== executable.value ||
+        cached.version !== version ||
+        (refreshMs > 0 && checkedAt - cached.checkedAt >= refreshMs)
+      ) {
+        const models = yield* logins.discoverModels(resolved.value, executable.value);
+        if (revision !== loginRevision) return undefined;
+        catalogs.set(instanceId, { program: executable.value, version, checkedAt, models });
+      }
+    }
+    return {
+      instanceId,
+      blockedBy: null,
+      models: modelsFor(instanceId, ownModels),
+    } satisfies Shareable;
   });
 
+  const refreshInterval = settings.getSettings.pipe(
+    Effect.map(
+      (current) => resolveServerBackgroundActivitySettings(current).providerHealthRefreshInterval,
+    ),
+    Effect.orElseSucceed(() => DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL),
+  );
+
   const announce = Effect.fn("PoolAgentHost.announce")(function* () {
+    const revision = loginRevision;
+    const refreshMs = Duration.toMillis(yield* refreshInterval);
     const sharedModels = (yield* self)?.sharedModels ?? [];
     const shareable: Array<Shareable> = [];
     const shared: Array<PoolSharedAgent> = [];
@@ -729,13 +782,14 @@ const make = Effect.gen(function* () {
       const { instanceId, driverKind } = local;
       const provider = yield* local.snapshot.getSnapshot;
       if (!local.enabled || provider.hostedOn !== undefined) continue;
-      const described = yield* describe(instanceId, provider.version);
+      const described = yield* describe(instanceId, provider.version, provider.models, refreshMs);
       if (described === undefined) continue;
       shareable.push(described);
-      const models = new Set(
+      const selected = new Set(
         sharedModels.flatMap((held) => (held.instanceId === instanceId ? [held.model] : [])),
       );
-      if (described.blockedBy !== null || models.size === 0) continue;
+      const models = described.models?.filter(({ slug }) => selected.has(slug)) ?? [];
+      if (described.blockedBy !== null || models.length === 0) continue;
       const capabilities = yield* local.orchestrationAdapter.getCapabilities().pipe(Effect.option);
       if (Option.isNone(capabilities)) continue;
       shared.push({
@@ -749,7 +803,7 @@ const make = Effect.gen(function* () {
           // The pool's own sign-in decides, whatever the state of the user's.
           status: "ready",
           message: undefined,
-          models: provider.models.filter(({ slug }) => models.has(slug)),
+          models,
           subProviders: provider.subProviders,
           showInteractionModeToggle: provider.showInteractionModeToggle,
           reportsContextWindow: provider.reportsContextWindow,
@@ -757,7 +811,7 @@ const make = Effect.gen(function* () {
         },
       });
     }
-    return { shareable, shared };
+    return revision === loginRevision ? [{ shareable, shared }] : [];
   });
 
   const instanceChanges = Stream.unwrap(
@@ -775,7 +829,25 @@ const make = Effect.gen(function* () {
         ),
         Stream.changes,
       ),
-      logins.changes.pipe(Stream.tap(() => Effect.sync(() => checks.clear()))),
+      logins.changes.pipe(
+        Stream.tap(() =>
+          Effect.sync(() => {
+            loginRevision++;
+            checks.clear();
+            catalogs.clear();
+          }),
+        ),
+      ),
+      settings.streamChanges.pipe(
+        Stream.map(
+          (current) =>
+            resolveServerBackgroundActivitySettings(current).providerHealthRefreshInterval,
+        ),
+        Stream.changesWith((left, right) => Duration.toMillis(left) === Duration.toMillis(right)),
+        Stream.switchMap((interval) =>
+          Duration.toMillis(interval) > 0 ? Stream.tick(interval) : Stream.succeed(undefined),
+        ),
+      ),
       instanceChanges.pipe(
         Stream.mapEffect(() => instances.listInstances),
         Stream.switchMap((list) =>
@@ -790,6 +862,7 @@ const make = Effect.gen(function* () {
   ).pipe(
     Stream.debounce("200 millis"),
     Stream.mapEffect(() => announce()),
+    Stream.flattenIterable,
     Stream.changesWith((left, right) => JSON.stringify(left) === JSON.stringify(right)),
     Stream.runForEach(({ shareable, shared }) =>
       Effect.andThen(
@@ -822,7 +895,12 @@ const make = Effect.gen(function* () {
   });
 
   const hosting = Effect.gen(function* () {
-    yield* Effect.addFinalizer(() => membership.reportShareableAgents([]));
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        checks.clear();
+        catalogs.clear();
+      }).pipe(Effect.andThen(membership.reportShareableAgents([]))),
+    );
     yield* announceChanges.pipe(Effect.forkScoped);
     return yield* connection.host({
       open,

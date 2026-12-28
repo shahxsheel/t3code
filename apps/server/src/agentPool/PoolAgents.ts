@@ -24,7 +24,7 @@ import type * as Scope from "effect/Scope";
 import type * as ServerConfig from "../config.ts";
 import type * as PortScanner from "../preview/PortScanner.ts";
 import type * as ServerSettings from "../serverSettings.ts";
-import type { ConfinedProcess, ConfinedProjectAgent } from "./AgentSandbox.ts";
+import type { ConfinedAgent, ConfinedProcess, ConfinedProjectAgent } from "./AgentSandbox.ts";
 import * as ClaudePoolAgent from "./agents/ClaudePoolAgent.ts";
 import * as CodexPoolAgent from "./agents/CodexPoolAgent.ts";
 
@@ -105,6 +105,10 @@ export interface PoolAgent {
   readonly isSignedOut: (failure: OrchestrationV2ProviderFailure) => boolean;
   /** False gives it the pool's own tools for reading and searching the copy. */
   readonly readsFiles: boolean;
+  readonly discoverModels?: (
+    executable: string,
+    confined: ConfinedAgent,
+  ) => Effect.Effect<ReadonlyArray<ServerProviderModel>, never, PoolSignInEnv | Scope.Scope>;
   /** Its adapter, in a separate module so that a server outside a pool never loads it. */
   readonly start: (
     input: PoolAgentStart,

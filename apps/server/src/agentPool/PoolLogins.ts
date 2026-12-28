@@ -7,6 +7,7 @@ import {
   type ProviderAuthState,
   ProviderSetupError,
 } from "@t3tools/contracts/providerSetup";
+import type { ServerProviderModel } from "@t3tools/contracts/server";
 import { resolveProviderInstanceEnabled } from "@t3tools/contracts/settings";
 import type { ProviderAuthController } from "@t3tools/provider-core/server/auth";
 import { withVendorCliInstallPath } from "@t3tools/provider-core/server/instanceEnvironment";
@@ -73,6 +74,10 @@ export class PoolLogins extends Context.Service<
     readonly reportExpired: (instanceId: ProviderInstanceId) => Effect.Effect<void>;
     readonly isExpired: (instanceId: ProviderInstanceId) => Effect.Effect<boolean>;
     readonly changes: Stream.Stream<void>;
+    readonly discoverModels: (
+      resolved: ResolvedPoolInstance,
+      program: string,
+    ) => Effect.Effect<ReadonlyArray<ServerProviderModel>>;
 
     readonly start: (
       input: ProviderAuthStartInput,
@@ -250,7 +255,25 @@ const make = Effect.gen(function* () {
     Effect.forkScoped,
   );
 
+  const discoverModels = Effect.fn("PoolLogins.discoverModels")(
+    function* ({ agent, driver, instance }: ResolvedPoolInstance, program: string) {
+      const discoverModels = agent.discoverModels;
+      if (!discoverModels) return [];
+      const auth = yield* controller(instance.instanceId);
+      yield* Effect.acquireRelease(sessions.take(1), () => sessions.release(1));
+      const discover = Effect.gen(function* () {
+        const confined = yield* sandbox.probe({ driver, instanceId: instance.instanceId, program });
+        return yield* discoverModels(program, confined);
+      });
+      return yield* auth.withAccess?.(discover) ?? discover;
+    },
+    Effect.scoped,
+    Effect.provideContext(context),
+    Effect.orElseSucceed(() => []),
+  );
+
   return PoolLogins.of({
+    discoverModels,
     resolve,
     executable,
     use: Effect.fn("PoolLogins.use")(function* ({ instance }, onSignedOut) {

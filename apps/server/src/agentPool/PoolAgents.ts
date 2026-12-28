@@ -33,6 +33,7 @@ import type * as ServerConfig from "../config.ts";
 import type * as PortScanner from "../preview/PortScanner.ts";
 import type * as ServerSettings from "../serverSettings.ts";
 import type { ConfinedAgent, ConfinedProcess, ConfinedProjectAgent } from "./AgentSandbox.ts";
+import * as AntigravityPoolAgent from "./agents/AntigravityPoolAgent.ts";
 import * as ClaudePoolAgent from "./agents/ClaudePoolAgent.ts";
 import * as CodexPoolAgent from "./agents/CodexPoolAgent.ts";
 import * as GrokPoolAgent from "./agents/GrokPoolAgent.ts";
@@ -144,6 +145,7 @@ export interface PoolAgent {
 }
 
 const agents: Readonly<Record<string, PoolAgent>> = {
+  antigravity: AntigravityPoolAgent.agent,
   claudeAgent: ClaudePoolAgent.agent,
   codex: CodexPoolAgent.agent,
   cursor: GrokPoolAgent.agent,

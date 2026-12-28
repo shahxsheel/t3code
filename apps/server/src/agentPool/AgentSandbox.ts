@@ -95,6 +95,8 @@ export interface AgentProcess {
   readonly args: ReadonlyArray<string>;
   /** Only LANG is passed on. Everything else an agent needs is set by the sandbox. */
   readonly env: Readonly<Record<string, string>>;
+  /** T3's own files for this launch, by their path in the new home. */
+  readonly homeFiles?: Readonly<Record<string, string>>;
 }
 
 class PoolFolderReplacedError extends Schema.TaggedError<PoolFolderReplacedError>()(
@@ -252,7 +254,11 @@ const profiles: Partial<Record<string, AgentProfile>> = {
     state: ".gemini/antigravity-cli",
     sessions: ["conversations", "brain"],
     login: { files: ["antigravity-oauth-token", "installation_id"] },
-    settings: { "settings.json": '{"permissions":{"deny":["command(*)"]}}\n' },
+    // Asking about every file lets the adapter refuse the ones outside the copy, in any mode.
+    settings: {
+      "settings.json":
+        '{"agentMode":"default","permissions":{"deny":["command(*)"],"ask":["read_file(*)","write_file(*)","mcp(*)"]}}\n',
+    },
     listens: true,
   },
 };
@@ -588,8 +594,15 @@ const make = Effect.gen(function* () {
               ...(purpose === "run" && token !== undefined ? { CURSOR_API_KEY: token } : {}),
             }
           : {}),
-        // Google can switch on AGY's tool for Python scripts at any time, and no setting refuses it.
-        ...(driver === "antigravity" ? { ANTIGRAVITY_PYTHON: "/dev/null" } : {}),
+        ...(driver === "antigravity"
+          ? {
+              // Google can switch on AGY's Python tool at any time, and no setting refuses it.
+              ANTIGRAVITY_PYTHON: "/dev/null",
+              // The keychain stays closed.
+              AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+              AGY_ACP_FORCE_FILE_STORAGE: "1",
+            }
+          : {}),
         DISABLE_TELEMETRY: "1",
         DISABLE_AUTOUPDATER: "1",
       }),
@@ -896,6 +909,11 @@ const make = Effect.gen(function* () {
         try {
           const home = newHome(purpose);
           homes.push(home);
+          for (const [name, content] of Object.entries(process.homeFiles ?? {})) {
+            const file = path.join(home.home, name);
+            NodeFS.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+            NodeFS.writeFileSync(file, content, { mode: 0o600, flag: "wx" });
+          }
           return { ...wrap(home, process.args, process.env.LANG), [confined]: true };
         } catch (cause) {
           throw new AgentSandboxUnavailableError({ driver, reason: "failed", cause });

@@ -85,8 +85,10 @@ model.
   once it has rewritten them, could send the login to another address or turn its shell back on, so
   each adapter pins what matters above both
   ([Claude](../../apps/server/src/agentPool/agents/ClaudePoolAdapter.ts),
-  [Codex](../../apps/server/src/agentPool/agents/CodexPoolAdapter.ts)). The saved sessions it writes
-  are read by T3 only through
+  [Codex](../../apps/server/src/agentPool/agents/CodexPoolAdapter.ts),
+  [Antigravity](../../apps/server/src/agentPool/agents/AntigravityPoolAdapter.ts), whose tools can
+  read its login, so it runs with only the file tools that ask first, and each file they ask for is
+  checked). The saved sessions it writes are read by T3 only through
   [`savedSessions`](../../apps/server/src/agentPool/agents/savedSessions.ts). A new agent needs both.
   The sandbox also has to let an agent reach its own login, so it doesn't keep that from the agent's
   own file tools. A new agent's tools have to be checked against it, as Codex's patches are.

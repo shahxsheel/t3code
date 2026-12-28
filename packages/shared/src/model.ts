@@ -393,6 +393,14 @@ export function codexModelFamily(slug: string): string {
   return slug.startsWith("openai.gpt-") ? slug.slice("openai.".length) : slug;
 }
 
+/** Codex names models unevenly: "GPT-6.1 Terra" beside "GPT-6.1-Sol". */
+export function codexModelDisplayName(name: string): string {
+  return name.replace(
+    /^(GPT-[\d.]+)((?:-[A-Z][a-z]+)+)$/u,
+    (_, version: string, rest: string) => version + rest.replaceAll("-", " "),
+  );
+}
+
 export function formatModelSlugName(slug: string): string {
   const separator = slug.lastIndexOf("/") + 1;
   const prefix = slug.slice(0, separator);

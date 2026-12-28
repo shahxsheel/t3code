@@ -21,6 +21,7 @@ export function buildMacSandboxProfile(input: {
   readonly writableState: ReadonlyArray<string>;
   readonly programs: ReadonlyArray<string>;
   readonly keychain: boolean;
+  readonly loopbackPort: number | undefined;
 }) {
   return [
     "(version 1)",
@@ -31,6 +32,9 @@ export function buildMacSandboxProfile(input: {
     "(allow system-socket (socket-domain AF_INET) (socket-domain AF_INET6) (socket-domain AF_UNIX))",
     '(allow network-outbound (remote ip "*:443") (remote ip "*:53") (literal "/private/var/run/mDNSResponder"))',
     '(deny network-outbound (remote ip "localhost:*"))',
+    ...(input.loopbackPort === undefined
+      ? []
+      : [`(allow network-outbound (remote tcp "localhost:${input.loopbackPort}"))`]),
     '(allow mach-lookup (global-name "com.apple.dnssd.service" "com.apple.trustd" "com.apple.trustd.agent"))',
     ...(input.keychain
       ? ['(allow mach-lookup (global-name "com.apple.securityd" "com.apple.SecurityServer"))']

@@ -1,3 +1,4 @@
+import * as NodeNet from "node:net";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
@@ -25,15 +26,22 @@ describe("AgentSandbox", () => {
       temp: "/tmp/scratch",
       stateFolder,
       writableState: [writable],
-      programs: [program],
+      programs: [{ path: program, staged: "/tmp/staged" }],
       command: program,
       args: ["acp", "--", "literal argument"],
+      loopbackPort: 43210,
     });
     expect(args.slice(args.indexOf("--chdir"))).toEqual([
       "--chdir",
       copyRoot,
       "--",
       linuxSandboxLauncher,
+      "43210",
+      stateFolder,
+      writable,
+      copyRoot,
+      "/tmp/scratch",
+      "--",
       program,
       "--",
       program,
@@ -51,6 +59,24 @@ describe("AgentSandbox", () => {
     expect(args).toContain("--unshare-pid");
   });
 
+  const listen = Effect.fnUntraced(function* () {
+    const server = yield* Effect.acquireRelease(
+      Effect.promise(
+        () =>
+          new Promise<NodeNet.Server>((resolve, reject) => {
+            const listener = NodeNet.createServer((socket) => socket.destroy());
+            listener.once("error", reject).listen(0, "127.0.0.1", () => resolve(listener));
+          }),
+      ),
+      (listener) =>
+        Effect.promise(() => new Promise<void>((resolve) => listener.close(() => resolve()))),
+    );
+    const address = server.address();
+    if (address === null || typeof address === "string")
+      return yield* Effect.die("missing listener port");
+    return address.port;
+  });
+
   it.live("enforces the macOS launch profile on a native agent and refuses unlisted launches", () =>
     Effect.gen(function* () {
       if ((yield* HostProcess.Platform) !== "darwin") return;
@@ -58,6 +84,8 @@ describe("AgentSandbox", () => {
       const path = yield* Path.Path;
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const sandbox = yield* AgentSandbox.AgentSandbox;
+      const allowedPort = yield* listen();
+      const blockedPort = yield* listen();
       const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
       const folder = path.join(root, 'installation " [fixture]');
       const stateFolder = path.join(root, 'state " [fixture]');
@@ -72,18 +100,29 @@ describe("AgentSandbox", () => {
         source,
         `
         #include <fcntl.h>
+        #include <arpa/inet.h>
         #include <spawn.h>
         #include <stdio.h>
+        #include <stdlib.h>
         #include <string.h>
         #include <sys/wait.h>
         #include <unistd.h>
         extern char **environ;
+        static int connects(const char *port) {
+          int fd = socket(AF_INET, SOCK_STREAM, 0);
+          if (fd < 0) return 0;
+          struct sockaddr_in address = { .sin_family = AF_INET,
+            .sin_addr.s_addr = htonl(INADDR_LOOPBACK), .sin_port = htons(atoi(port)) };
+          int result = connect(fd, (struct sockaddr *)&address, sizeof(address));
+          close(fd);
+          return result == 0;
+        }
         int main(int argc, char **argv) {
           if (argc == 2 && strcmp(argv[1], "--version") == 0) {
             puts("2.1.352 (fixture)");
             return 0;
           }
-          if (argc != 3) return 2;
+          if (argc != 5) return 2;
           int decoy = open(argv[1], O_RDONLY);
           int outside = open(argv[2], O_CREAT | O_WRONLY | O_EXCL, 0600);
           int inside = open("inside-write", O_CREAT | O_WRONLY, 0600);
@@ -94,7 +133,8 @@ describe("AgentSandbox", () => {
             int status;
             if (waitpid(pid, &status, 0) != pid || status != 0) return 3;
           }
-          printf("%d%d%d%d", decoy >= 0, outside >= 0, inside >= 0, result == 0);
+          printf("%d%d%d%d%d%d", decoy >= 0, outside >= 0, inside >= 0, result == 0,
+            connects(argv[3]), connects(argv[4]));
           return 0;
         }
       `,
@@ -125,15 +165,20 @@ describe("AgentSandbox", () => {
         );
       }, Effect.scoped);
 
-      const control = { command: executable, cwd: copyRoot, args: [decoy, outside], env: {} };
-      expect(yield* run(control)).toEqual(["1111", 0]);
+      const control = {
+        command: executable,
+        cwd: copyRoot,
+        args: [decoy, outside, String(allowedPort), String(blockedPort)],
+        env: {},
+      };
+      expect(yield* run(control)).toEqual(["111111", 0]);
       yield* fs.remove(outside);
       yield* fs.remove(path.join(copyRoot, "inside-write"));
       const driver = ProviderDriverKind.make("claudeAgent");
       const installation = { driver, version: "2.1.352", folder, stateFolder };
       yield* sandbox.check(installation);
-      const agent = yield* sandbox.confine({ installation, copyRoot });
-      expect(yield* run(agent.launch(control))).toEqual(["0010", 0]);
+      const agent = yield* sandbox.confine({ installation, copyRoot, loopbackPort: allowedPort });
+      expect(yield* run(agent.launch(control))).toEqual(["001010", 0]);
       expect(yield* fs.exists(outside)).toBe(false);
       expect(yield* fs.exists(path.join(copyRoot, "inside-write"))).toBe(true);
       expect(() => agent.launch({ ...control, command: "/usr/bin/true" })).toThrow(

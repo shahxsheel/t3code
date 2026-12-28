@@ -126,6 +126,8 @@ export class AgentSandbox extends Context.Service<
     readonly confine: (input: {
       readonly installation: AgentInstallation;
       readonly copyRoot: string;
+      /** Port of the local, loopback-only MCP server for this agent. */
+      readonly loopbackPort: number;
     }) => Effect.Effect<ConfinedAgent, AgentSandboxUnavailableError, Scope.Scope>;
   }
 >()("t3/agentPool/AgentSandbox") {}
@@ -177,7 +179,7 @@ const macSandbox = "/usr/bin/sandbox-exec";
 const macProbeShell = "/bin/bash";
 const probeOk = "pool confinement probe passed";
 const linuxSetup =
-  "Run check-agent-sandbox-linux.mjs from the T3 Code source checkout. Use Bubblewrap, unprivileged user namespaces, Landlock ABI 6 or newer, and a statically linked native agent. Build AgentSandboxLandlock.c with cc and place the executable at ~/.local/libexec/t3-pool-landlock.";
+  "Install Bubblewrap and use a Linux kernel with unprivileged user namespaces and Landlock ABI 4 or newer. If the agent pool sandbox helper is missing, reinstall T3 Code.";
 const macSetup =
   "Use a macOS host with a working /usr/bin/sandbox-exec and the supported native agent installation.";
 
@@ -195,6 +197,7 @@ const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const platform = yield* HostProcess.Platform;
+  const executablePath = yield* HostProcess.ExecutablePath;
   const home = yield* HostProcess.HomeDirectory;
   const kernel = yield* HostProcess.KernelRelease;
 
@@ -229,6 +232,20 @@ const make = Effect.gen(function* () {
     const { driver, version } = installation;
     if (platform !== "darwin" && platform !== "linux") {
       return yield* new AgentSandboxUnavailableError({ driver, reason: "platform" });
+    }
+    const release = /^(\d+)\.(\d+)/.exec(kernel);
+    if (
+      platform === "linux" &&
+      release &&
+      (Number(release[1]) < 6 || (Number(release[1]) === 6 && Number(release[2]) < 7))
+    ) {
+      return yield* new AgentSandboxUnavailableError({
+        driver,
+        reason: "setup_needed",
+        setupStep: /microsoft/i.test(kernel)
+          ? "Run wsl --update in Windows to get a kernel with Landlock ABI 4 or newer."
+          : "Update Linux to kernel 6.7 or newer with Landlock enabled.",
+      });
     }
     if (driver !== "claudeAgent" && driver !== "codex" && driver !== "antigravity") {
       return yield* new AgentSandboxUnavailableError({ driver, reason: "agent_not_supported" });
@@ -307,6 +324,7 @@ const make = Effect.gen(function* () {
   const setup = Effect.fn("AgentSandbox.setup")(function* (
     installation: Installation,
     requestedCopy?: string,
+    loopbackPort?: number,
   ) {
     const { driver, stateFolder, executable, programs, profile } = installation;
     const tempDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-pool-sandbox-" });
@@ -344,7 +362,9 @@ const make = Effect.gen(function* () {
       TMP: temp,
       TEMP: temp,
       LANG: env.LANG ?? "en_US.UTF-8",
-      ...(driver === "claudeAgent" ? { CLAUDE_CONFIG_DIR: state } : {}),
+      ...(driver === "claudeAgent"
+        ? { CLAUDE_CONFIG_DIR: state, CLAUDE_CODE_TMPDIR: temp, USE_BUILTIN_RIPGREP: "1" }
+        : {}),
       ...(driver === "codex" ? { CODEX_HOME: state, CODEX_SQLITE_HOME: temp } : {}),
       DISABLE_TELEMETRY: "1",
       DISABLE_AUTOUPDATER: "1",
@@ -375,6 +395,7 @@ const make = Effect.gen(function* () {
           writableState: writes,
           programs: binaries,
           keychain: realState && driver === "claudeAgent",
+          loopbackPort: realState ? loopbackPort : undefined,
         });
       yield* fileSystem.writeFileString(
         profileFile,
@@ -437,9 +458,18 @@ const make = Effect.gen(function* () {
       };
     }
 
-    const launcher = yield* fileSystem.realPath(
-      path.join(home, ".local", "libexec", "t3-pool-landlock"),
+    const launcherCandidates = [
+      path.resolve(import.meta.dirname, "agent-pool", "t3-pool-landlock"),
+      path.resolve(import.meta.dirname, "../agent-pool", "t3-pool-landlock"),
+      path.resolve(import.meta.dirname, "../../dist/agent-pool", "t3-pool-landlock"),
+      path.resolve(path.dirname(executablePath), "agent-pool", "t3-pool-landlock"),
+      path.resolve(path.dirname(executablePath), "resources/agent-pool", "t3-pool-landlock"),
+    ];
+    const launcherFile = yield* Effect.findFirst(launcherCandidates, (file) =>
+      fileSystem.exists(file),
     );
+    if (launcherFile._tag === "None") return yield* unavailable(driver);
+    const launcher = yield* fileSystem.realPath(launcherFile.value);
     const blocked = yield* fileSystem.realPath("/usr/bin/true");
     const writableState = yield* Effect.filter(stateWrites, (entry) => fileSystem.exists(entry));
     for (const entry of writableState) {
@@ -499,18 +529,23 @@ const make = Effect.gen(function* () {
       }
     }
 
-    const sandbox = "/usr/bin/bwrap";
+    const stagedPrograms = yield* Effect.forEach(programs, (program, index) =>
+      fileSystem
+        .writeFileString(path.join(base, `program-${index}`), "", { mode: 0o600 })
+        .pipe(Effect.as({ path: program, staged: path.join(base, `program-${index}`) })),
+    );
     const sandboxArgs = {
       launcher,
       copyRoot,
       temp,
       stateFolder,
       writableState,
-      programs,
+      programs: stagedPrograms,
       command: executable,
+      loopbackPort,
     };
     const result = yield* runProbe({
-      command: sandbox,
+      command: launcher,
       args: buildLinuxSandboxArgs({ ...sandboxArgs, args: [], probe: { blocked, decoy } }),
       cwd: probeCopy,
       env: probeEnv,
@@ -518,12 +553,13 @@ const make = Effect.gen(function* () {
     if (!result.success || result.output !== probeOk) return yield* unavailable(driver);
 
     const version = yield* runProbe({
-      command: sandbox,
+      command: launcher,
       args: buildLinuxSandboxArgs({
         ...sandboxArgs,
         copyRoot: probeCopy,
         stateFolder: probeState,
         writableState: [],
+        loopbackPort: undefined,
         args: ["--version"],
       }),
       cwd: probeCopy,
@@ -532,7 +568,7 @@ const make = Effect.gen(function* () {
     return {
       version,
       wrap: (process: AgentProcess) => ({
-        command: sandbox,
+        command: launcher,
         args: buildLinuxSandboxArgs({ ...sandboxArgs, args: process.args }),
         cwd: copyRoot,
         env: environment(home, stateFolder, process.env),
@@ -543,9 +579,10 @@ const make = Effect.gen(function* () {
   const prepare = Effect.fn("AgentSandbox.prepare")(function* (
     input: AgentInstallation,
     copyRoot?: string,
+    loopbackPort?: number,
   ) {
     const installation = yield* resolveInstallation(input);
-    const prepared = yield* setup(installation, copyRoot).pipe(
+    const prepared = yield* setup(installation, copyRoot, loopbackPort).pipe(
       Effect.mapError((cause) =>
         cause._tag === "AgentSandboxUnavailableError" ? cause : unavailable(input.driver, cause),
       ),
@@ -568,7 +605,22 @@ const make = Effect.gen(function* () {
   const confine = Effect.fn("AgentSandbox.confine")(function* (
     input: Parameters<AgentSandbox["Service"]["confine"]>[0],
   ) {
-    const { installation, wrap } = yield* prepare(input.installation, input.copyRoot);
+    if (
+      !Number.isInteger(input.loopbackPort) ||
+      input.loopbackPort < 1024 ||
+      input.loopbackPort > 65535
+    ) {
+      return yield* new AgentSandboxUnavailableError({
+        driver: input.installation.driver,
+        reason: "failed",
+        setupStep: "Start the agent's loopback MCP server on an unprivileged port.",
+      });
+    }
+    const { installation, wrap } = yield* prepare(
+      input.installation,
+      input.copyRoot,
+      input.loopbackPort,
+    );
     const refusals = yield* Effect.acquireRelease(
       Queue.sliding<RefusedCommand>(32),
       Queue.shutdown,

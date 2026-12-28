@@ -1,16 +1,42 @@
 export const linuxSandboxLauncher = "/.t3-pool-landlock";
 
-const runtimeDirectories = [
-  "/usr/lib",
-  "/usr/lib64",
+const libraryDirectories = [
   "/lib",
   "/lib64",
-  "/usr/share/zoneinfo",
+  "/lib/x86_64-linux-gnu",
+  "/lib/aarch64-linux-gnu",
+  "/usr/lib",
+  "/usr/lib64",
+  "/usr/lib/x86_64-linux-gnu",
+  "/usr/lib/aarch64-linux-gnu",
+];
+const libraries = [
+  "libc.so.6",
+  "libc.musl-x86_64.so.1",
+  "libc.musl-aarch64.so.1",
+  "libdl.so.2",
+  "libgcc_s.so.1",
+  "libm.so.6",
+  "libpthread.so.0",
+  "libresolv.so.2",
+  "librt.so.1",
+  "libstdc++.so.6",
+  "libz.so.1",
+];
+const systemLoaders = [
+  "/lib64/ld-linux-x86-64.so.2",
+  "/lib/ld-linux-aarch64.so.1",
+  "/lib/ld-musl-x86_64.so.1",
+  "/lib/ld-musl-aarch64.so.1",
+];
+const runtimeFiles = [
+  "/etc/hosts",
+  "/etc/nsswitch.conf",
+  "/etc/resolv.conf",
+  "/etc/ssl/cert.pem",
   "/etc/ssl/certs",
   "/etc/pki/tls/certs",
 ];
-
-const runtimeFiles = ["/etc/ld.so.cache", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"];
 
 export function buildLinuxSandboxArgs(input: {
   readonly launcher: string;
@@ -18,12 +44,28 @@ export function buildLinuxSandboxArgs(input: {
   readonly temp: string;
   readonly stateFolder: string;
   readonly writableState: ReadonlyArray<string>;
-  readonly programs: ReadonlyArray<string>;
+  readonly programs: ReadonlyArray<{ readonly path: string; readonly staged: string }>;
   readonly command: string;
   readonly args: ReadonlyArray<string>;
+  readonly loopbackPort: number | undefined;
   readonly probe?: { readonly blocked: string; readonly decoy: string };
 }): ReadonlyArray<string> {
+  const noexecPaths = [input.stateFolder, ...input.writableState, input.copyRoot, input.temp];
+  const programPaths = input.programs.map((program) => program.path);
+  const runtime = [
+    ...runtimeFiles,
+    ...systemLoaders,
+    ...libraryDirectories.flatMap((directory) =>
+      libraries.map((library) => `${directory}/${library}`),
+    ),
+  ];
   return [
+    "--sandbox",
+    ...input.programs.flatMap((program) => [program.path, program.staged]),
+    "--",
+    ...noexecPaths,
+    "--",
+    "/usr/bin/bwrap",
     "--unshare-user",
     "--disable-userns",
     "--unshare-pid",
@@ -40,11 +82,7 @@ export function buildLinuxSandboxArgs(input: {
     "/proc",
     "--tmpfs",
     "/tmp",
-    ...[...runtimeDirectories, ...runtimeFiles].flatMap((source) => [
-      "--ro-bind-try",
-      source,
-      source,
-    ]),
+    ...runtime.flatMap((source) => ["--ro-bind-try", source, source]),
     "--ro-bind",
     input.launcher,
     linuxSandboxLauncher,
@@ -52,7 +90,7 @@ export function buildLinuxSandboxArgs(input: {
     input.stateFolder,
     input.stateFolder,
     ...input.writableState.flatMap((source) => ["--bind", source, source]),
-    ...input.programs.flatMap((source) => ["--ro-bind", source, source]),
+    ...input.programs.flatMap((program) => ["--ro-bind", program.staged, program.path]),
     "--bind",
     input.copyRoot,
     input.copyRoot,
@@ -60,6 +98,8 @@ export function buildLinuxSandboxArgs(input: {
     input.temp,
     input.temp,
     ...(input.probe === undefined ? [] : ["--ro-bind", input.probe.blocked, input.probe.blocked]),
+    "--remount-ro",
+    "/dev",
     "--remount-ro",
     "/tmp",
     "--remount-ro",
@@ -70,7 +110,10 @@ export function buildLinuxSandboxArgs(input: {
     input.copyRoot,
     "--",
     linuxSandboxLauncher,
-    ...input.programs,
+    String(input.loopbackPort ?? 0),
+    ...noexecPaths,
+    "--",
+    ...programPaths,
     "--",
     ...(input.probe === undefined
       ? [input.command, ...input.args]

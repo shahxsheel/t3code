@@ -29,7 +29,7 @@ import * as PoolMembership from "./PoolMembership.ts";
 /** The network in front of one machine: it can drop every connection at once, or go away. */
 const makeNetwork = Effect.gen(function* () {
   const sockets = new Set<NodeNet.Socket>();
-  const network = { target: 0, up: true, dials: 0 };
+  const network = { target: 0, up: true, dials: 0, addresses: [] as ReadonlyArray<string> };
   const cut = () => {
     for (const socket of sockets) socket.destroy();
     sockets.clear();
@@ -62,7 +62,9 @@ const makeNetwork = Effect.gen(function* () {
       }),
   );
   const { port } = server.address() as NodeNet.AddressInfo;
-  return { network, cut, url: `http://127.0.0.1:${port}/` };
+  const url = `http://127.0.0.1:${port}/`;
+  network.addresses = [url];
+  return { network, cut, url };
 });
 
 /**
@@ -80,6 +82,8 @@ export const startMachine = (
   Effect.gen(function* () {
     const { network, cut, url } = yield* makeNetwork;
     const descriptor = descriptorOf(name, name);
+    const ownEndpoints = () =>
+      network.addresses.map((httpBaseUrl) => ({ kind: "lan" as const, httpBaseUrl }));
     const layerMachine = PoolConnection.layer.pipe(
       Layer.provideMerge(PoolMembership.layer),
       Layer.provideMerge(EnvironmentKeys.layer),
@@ -99,8 +103,8 @@ export const startMachine = (
             getDescriptor: Effect.succeed(descriptor),
           }),
           Layer.succeed(DirectEndpoints.DirectEndpoints, {
-            resolve: () => Effect.succeed([{ kind: "lan", httpBaseUrl: url }]),
-            resolveAvailable: () => Effect.succeed([{ kind: "lan", httpBaseUrl: url }]),
+            resolve: () => Effect.sync(ownEndpoints),
+            resolveAvailable: () => Effect.sync(ownEndpoints),
           }),
           // T3 Connect as it is on a machine that isn't linked.
           Layer.succeed(ManagedEndpointRuntime.CloudManagedEndpointRuntime, {
@@ -153,6 +157,7 @@ export const startMachine = (
       settings: Context.get(services, ServerSettings.ServerSettingsService),
       services,
       network,
+      url,
       /** Opens a socket the way a member does. The status is 101 when it is let in. */
       knock: (authorization: string) =>
         Effect.callback<number>((resume) => {

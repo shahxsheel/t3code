@@ -56,6 +56,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Redacted from "effect/Redacted";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
@@ -83,6 +84,7 @@ export const POOL_REPLAY_MARKER_PREFIX = "agent-pool-proof-";
 const POOL_FILE = "agent-pool.json";
 const INVITE_LIFETIME = Duration.minutes(10);
 const PROOF_LIFETIME = Duration.minutes(1);
+const ADDRESS_CHECK = Duration.minutes(1);
 
 export class PoolStorageError extends Schema.TaggedError<PoolStorageError>()("PoolStorageError", {
   operation: Schema.Literals(["read", "write"]),
@@ -703,8 +705,12 @@ const make = Effect.gen(function* () {
   const ownLabel = environment.getDescriptor.pipe(Effect.map((descriptor) => descriptor.label));
 
   const refreshSelf: PoolMembership["Service"]["refreshSelf"] = Effect.gen(function* () {
+    const inPool = SubscriptionRef.get(view).pipe(
+      Effect.map(({ state }) => activeMember(state, self)),
+    );
+    if ((yield* inPool) === undefined) return;
     const [label, urls] = yield* Effect.all([ownLabel, ownUrls]);
-    const member = activeMember((yield* SubscriptionRef.get(view)).state, self);
+    const member = yield* inPool;
     if (member === undefined) return;
     if (member.label === label && member.urls.join("\n") === urls.join("\n")) return;
     yield* editMember(self, { label, urls });
@@ -786,6 +792,8 @@ const make = Effect.gen(function* () {
 
   const createInvite: PoolMembership["Service"]["createInvite"] = Effect.gen(function* () {
     yield* joined;
+    // Whoever joins dials the addresses the pool holds, not the invite's.
+    yield* refreshSelf;
     const urls = yield* ownUrls;
     if (urls.length === 0) return yield* new PoolNoAddressError();
     return yield* addInvite(urls);
@@ -1094,12 +1102,10 @@ const make = Effect.gen(function* () {
       missingSecrets: yield* missingSecrets(state),
       unapproved: yield* unapprovedServers(state, approved),
     });
-    yield* forkParked(
-      lock
-        .withPermits(1)(syncInstances(wanted))
-        .pipe(Effect.andThen(state === null ? Effect.void : refreshSelf)),
-    );
+    yield* forkParked(lock.withPermits(1)(syncInstances(wanted)).pipe(Effect.asVoid));
   }
+  // A machine nobody can reach at its old addresses hears of no change, so it looks for itself.
+  if (allowed) yield* forkParked(Effect.repeat(refreshSelf, Schedule.spaced(ADDRESS_CHECK)));
 
   return PoolMembership.of({
     self,

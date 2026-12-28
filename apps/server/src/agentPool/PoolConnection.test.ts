@@ -331,3 +331,27 @@ it.live("machines on different versions say which one needs the update", () =>
     });
   }),
 );
+
+it.live("a machine whose address changed since it formed the pool can still be reached", () =>
+  Effect.gen(function* () {
+    const [host, project] = yield* Effect.all([startMachine("host"), startMachine("project")]);
+    project.network.addresses = [];
+    host.network.addresses = [];
+    yield* joinPool(host, project).pipe(Effect.flip);
+    host.network.addresses = [host.url];
+    yield* joinPool(host, project);
+    yield* seesOnline(project, "host");
+  }).pipe(Effect.scoped),
+);
+
+it.effect("a machine tells the pool about a new address on its own", () =>
+  Effect.gen(function* () {
+    const machine = yield* startMachine("machine");
+    yield* machine.membership.join(null);
+    machine.network.addresses = ["http://192.168.1.20:3773/"];
+    yield* TestClock.adjust("1 minute");
+    yield* until(machine.membership.stateChanges, (state) =>
+      Option.getOrThrow(state).members.some(({ urls }) => urls[0] === machine.network.addresses[0]),
+    );
+  }).pipe(Effect.scoped),
+);

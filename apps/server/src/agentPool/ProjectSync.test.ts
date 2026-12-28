@@ -394,7 +394,7 @@ it.live("converges across seeded delayed concurrent edits without losing project
           yield* session.settle;
           if (overlaps) {
             const conflict = yield* Stream.runHead(session.project.conflicts);
-            assert.equal(conflict._tag, "Some");
+            assert.equal(Option.getOrThrow(conflict).refused, false);
           } else projectRows[4] = copyRows[4]!;
           expected.set(path, projectRows);
           for (const [path, text] of expected) {
@@ -427,7 +427,9 @@ it.live(
           yield* write(session.copy.root, "folder/target", "agent edit");
           yield* session.copy.flush;
           yield* session.toProject.settled;
-          assert.equal((yield* Stream.runHead(session.project.conflicts))._tag, "Some");
+          const conflict = yield* Stream.runHead(session.project.conflicts);
+          // Nothing the agent writes there can get through, so it mustn't be asked to redo it.
+          assert.equal(Option.getOrThrow(conflict).refused, true);
           assert.equal(yield* read(outside, "target"), "outside contents");
           const tools = yield* CopyFileTools.CopyFileTools;
           yield* disk(() => NodeFSP.symlink(outside, NodePath.join(session.copy.root, "outside")));

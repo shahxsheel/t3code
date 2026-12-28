@@ -127,6 +127,8 @@ export interface ProjectSyncConflict {
   readonly path: PoolRelativePath;
   /** What the agent wrote, kept for the thread. Null when it deleted the file. */
   readonly agentVersion: ChatAttachment | null;
+  /** The project can't take any edit there, so the agent mustn't just try again. */
+  readonly refused: boolean;
 }
 
 /** A path that isn't synced, and why. */
@@ -369,8 +371,9 @@ const saveConflict = Effect.fn("ProjectSync.saveConflict")(function* (
   snapshot: PoolSnapshot,
   path: PoolRelativePath,
   file: PoolFile | null,
+  refused: boolean,
 ) {
-  if (file === null) return { path, agentVersion: null };
+  if (file === null) return { path, agentVersion: null, refused };
   return yield* io(async () => {
     const descriptor =
       file.type === "link"
@@ -397,7 +400,7 @@ const saveConflict = Effect.fn("ProjectSync.saveConflict")(function* (
       const source = snapshot.blobs.path(file.hash);
       await NodeFSP.copyFile(source, destination, NodeFSP.constants.COPYFILE_EXCL);
     }
-    return { path, agentVersion: attachment };
+    return { path, agentVersion: attachment, refused };
   }, path);
 });
 
@@ -570,7 +573,7 @@ const projectSession = Effect.fn("ProjectSync.projectSession")(function* (input:
   };
   const mergeFile = Effect.fnUntraced(function* (change: PoolFileChange, names: NameCache) {
     const { path, base, file: agent } = change;
-    const refused: PoolMergedFile = { path, file: null, conflict: true };
+    const refused = { path, file: null, conflict: true, refused: true };
     if (agent) yield* io(async () => tree.respell(path, names, inUse), path);
     for (let attempt = 0; attempt < 4; attempt++) {
       // Another spelling of a name can open a file the agent may not have.
@@ -602,7 +605,7 @@ const projectSession = Effect.fn("ProjectSync.projectSession")(function* (input:
         const { cause, reason } = applied.failure;
         if (isUnsafePoolPath(cause)) return refused;
         if (isBlockedPoolPath(cause) || hasCode(cause, "EACCES", "EPERM", "ENAMETOOLONG"))
-          return { path, file: project, conflict: true };
+          return { path, file: project, conflict: true, refused: true };
         if (reason === "file_changed") return undefined;
         return yield* applied.failure;
       }).pipe(Effect.ensuring(Effect.sync(() => closeEntry(entry))));
@@ -680,16 +683,22 @@ const projectSession = Effect.fn("ProjectSync.projectSession")(function* (input:
             yield* input.saveWithheld;
           }
           for (const change of message.changes) {
-            const result = accepted.has(change.path)
+            const outcome = accepted.has(change.path)
               ? yield* mergeFile(change, names)
-              : { path: change.path, file: null, conflict: true };
-            if (result.conflict) {
+              : { path: change.path, file: null, conflict: true, refused: true };
+            const result: PoolMergedFile = {
+              path: outcome.path,
+              file: outcome.file,
+              conflict: outcome.conflict,
+            };
+            if (outcome.conflict) {
               const conflict = yield* saveConflict(
                 input.attachmentsDir,
                 session.threadId,
                 snapshot,
                 change.path,
                 change.file,
+                "refused" in outcome,
               );
               yield* Queue.offer(conflicts, conflict);
             }

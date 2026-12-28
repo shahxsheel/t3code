@@ -18,9 +18,31 @@ const MAX_TOGETHER = 200;
 const names = (conflicts: ReadonlyArray<ProjectSyncConflict>) =>
   conflicts.map(({ path }) => `\`${path}\``).join(", ");
 
-/** What the agent reads. */
-const conflictPrompt = (conflicts: ReadonlyArray<ProjectSyncConflict>) =>
-  `Someone changed the same lines while you were editing ${names(conflicts)}. The project kept their version and dropped your edit. Read ${conflicts.length === 1 ? "the file" : "these files"} again and redo your change on top.`;
+/** What the agent reads, and what the thread shows. */
+const describe = (conflicts: ReadonlyArray<ProjectSyncConflict>) => {
+  const overlapping = conflicts.filter(({ refused }) => !refused);
+  const refused = conflicts.filter((conflict) => conflict.refused);
+  const attached = conflicts.some(({ agentVersion }) => agentVersion !== null)
+    ? " What the agent wrote is attached."
+    : "";
+  const prompt = [
+    overlapping.length === 0
+      ? []
+      : `Someone changed the same lines while you were editing ${names(overlapping)}. The project kept their version and dropped your edit. Read ${overlapping.length === 1 ? "the file" : "these files"} again and redo your change on top.`,
+    refused.length === 0
+      ? []
+      : `The project can't take your change to ${names(refused)}: the file isn't synced, or can't be written there. Don't write it again. If it matters, tell the user what to change.`,
+  ].flat();
+  const shown = [
+    overlapping.length === 0
+      ? []
+      : `The project changed while the agent was editing ${names(overlapping)}, so its own version stayed and the agent was asked to redo its change.`,
+    refused.length === 0
+      ? []
+      : `The project couldn't take the agent's change to ${names(refused)}, so it wasn't made.`,
+  ].flat();
+  return { prompt: prompt.join("\n\n"), shown: `${shown.join(" ")}${attached}` };
+};
 
 /** Tells the user and the agent about edits the project didn't take, so the agent redoes them. */
 export const makePooledConflicts = Effect.fn("pooledConflicts.make")(function* (input: {
@@ -66,9 +88,7 @@ export const makePooledConflicts = Effect.fn("pooledConflicts.make")(function* (
     const attachments = conflicts.flatMap(({ agentVersion }) =>
       agentVersion === null ? [] : [agentVersion],
     );
-    const text = `The project changed while the agent was editing ${names(conflicts)}, so its own version stayed and the agent was asked to redo its change.${
-      attachments.length === 0 ? "" : " What the agent wrote is attached."
-    }`;
+    const text = describe(conflicts).shown;
     const { threadId, runId, rootNodeId: nodeId, providerThread } = turn.input;
     if (turn.active) {
       emit({
@@ -126,7 +146,7 @@ export const makePooledConflicts = Effect.fn("pooledConflicts.make")(function* (
         Stream.runForEach(
           Effect.fnUntraced(function* (together) {
             yield* show(together);
-            const text = conflictPrompt(together);
+            const text = describe(together).prompt;
             if (input.turn()?.active !== true) return yield* owe(text);
             const messageId = MessageId.make(
               `message:pool-conflict-steer:${yield* random.uuidV4().pipe(Effect.orDie)}`,

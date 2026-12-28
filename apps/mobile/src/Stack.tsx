@@ -122,6 +122,7 @@ import {
   SettingsAgentPoolJoinRouteScreen,
   SettingsAgentPoolRouteScreen,
 } from "./features/settings/pool/SettingsAgentPoolRouteScreen";
+import { SettingsAgentPoolShareRouteScreen } from "./features/settings/pool/SettingsAgentPoolShareRouteScreen";
 import { SettingsAccessClientRouteScreen } from "./features/settings/access/SettingsAccessClientRouteScreen";
 import {
   SettingsAccessPermissionsRouteScreen,
@@ -218,6 +219,7 @@ const ROUTE_TITLES: Readonly<Record<string, string | Msg>> = {
   SettingsProviderAccounts: msg("Providers"),
   SettingsAgentPool: msg("Agent pool"),
   SettingsAgentPoolJoin: msg("Join an agent pool"),
+  SettingsAgentPoolShare: msg("Shared from this machine"),
   SettingsProviderEnvironments: msg("Account"),
   SettingsUsageSource: msg("Usage source"),
   SettingsTextGenerator: msg("Text generator"),
@@ -328,6 +330,10 @@ const SETTINGS_SCREENS = {
   }),
   SettingsAgentPoolJoin: createNativeStackScreen({
     screen: SettingsAgentPoolJoinRouteScreen,
+    options: settingsPage(),
+  }),
+  SettingsAgentPoolShare: createNativeStackScreen({
+    screen: SettingsAgentPoolShareRouteScreen,
     options: settingsPage(),
   }),
   // Old links to New threads and Agent behavior open Threads, which absorbed them.

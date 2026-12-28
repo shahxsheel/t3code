@@ -15,6 +15,7 @@ import { ControlPill } from "../../../components/ui/ControlPill";
 import * as Dialog from "../../../components/ui/Dialog";
 import { ListActionRow } from "../../../components/ui/ListActionRow";
 import { ListInputRow } from "../../../components/ui/ListInputRow";
+import { ListRow } from "../../../components/ui/ListRow";
 import { ListRowLayout } from "../../../components/ui/ListRowLayout";
 import { useFormattingLocale } from "../../../i18n/formattingLocale";
 import { copyTextWithHaptic } from "../../../lib/copyTextWithHaptic";
@@ -25,6 +26,7 @@ import { useVisibleSecondClock } from "../../threads/use-visible-second-clock";
 import { useSettingsEnvironmentMenu } from "../components/SettingsEnvironmentFilterHeader";
 import { SettingsSection } from "../components/SettingsSection";
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "../settings-environment-filter";
+import { pushSettingsPage } from "../settings-navigation";
 import { PoolNote, PoolPage, usePoolCommand } from "./poolPage";
 
 type Member = PoolStatus["members"][number];
@@ -88,6 +90,7 @@ function PoolEnvironment(props: {
       <>
         <PoolMachineSection environmentId={environmentId} label={label} title={title} pool={pool} />
         <PoolMembersSection environmentId={environmentId} pool={pool} providers={providers} />
+        <PoolLinks environmentId={environmentId} />
       </>
     );
   }
@@ -117,6 +120,20 @@ function PoolEnvironment(props: {
     );
   }
   return <PoolJoinSection environmentId={environmentId} label={label} title={title} />;
+}
+
+function PoolLinks({ environmentId }: { readonly environmentId: EnvironmentId }) {
+  const gt = useGT();
+  const navigation = useNavigation();
+  return (
+    <SettingsSection separated>
+      <ListRow
+        icon="square.grid.2x2"
+        label={gt`Shared from this machine`}
+        onPress={() => pushSettingsPage(navigation, "SettingsAgentPoolShare", { environmentId })}
+      />
+    </SettingsSection>
+  );
 }
 
 function PoolJoinSection(props: {

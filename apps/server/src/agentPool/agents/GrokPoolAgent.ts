@@ -117,27 +117,32 @@ const defaults = Schema.decodeSync(CursorSettings)({});
  * The catalog of the pool's account: this machine's own instance lists no models while its user
  * isn't signed in to it. T3 asks for it over HTTPS, so no agent starts.
  */
-const probe = Effect.fn("GrokPoolAgent.probe")(function* (
-  _executable: string,
-  _confined: unknown,
-  discoverModels: boolean,
-  account: PoolAccount,
-) {
-  if (!discoverModels || Option.isNone(account.token)) return {};
-  const { checkCursorProviderStatus } = yield* Effect.promise(
-    () => import("@t3tools/provider-cursor/server/status"),
-  );
-  const { layer } = yield* Effect.promise(
-    () => import("@t3tools/provider-cursor/server/CursorSdkCatalog"),
-  );
-  const config = Option.getOrElse(decodeCursorConfig(account.instance.config), () => defaults);
-  const found = yield* checkCursorProviderStatus(
-    { ...config, enabled: true },
-    { CURSOR_API_KEY: Redacted.value(account.token.value) },
-  ).pipe(Effect.provide(layer));
-  // A check that failed lists only custom models, which mustn't replace the last catalog.
-  return found.status === "ready" ? { models: found.models } : {};
-});
+const probe = Effect.fn("GrokPoolAgent.probe")(
+  function* (
+    _executable: string,
+    _confined: unknown,
+    discoverModels: boolean,
+    account: PoolAccount,
+  ) {
+    if (!discoverModels || Option.isNone(account.token)) return {};
+    const { checkCursorProviderStatus } = yield* Effect.promise(
+      () => import("@t3tools/provider-cursor/server/status"),
+    );
+    const { layer } = yield* Effect.promise(
+      () => import("@t3tools/provider-cursor/server/CursorSdkCatalog"),
+    );
+    const config = Option.getOrElse(decodeCursorConfig(account.instance.config), () => defaults);
+    const found = yield* checkCursorProviderStatus(
+      { ...config, enabled: true },
+      { CURSOR_API_KEY: Redacted.value(account.token.value) },
+    ).pipe(Effect.provide(layer));
+    // A check that failed lists only custom models, which mustn't replace the last catalog.
+    return found.status === "ready" ? { models: found.models } : {};
+  },
+  // Nothing else is announced to the pool while this runs.
+  Effect.timeout("10 seconds"),
+  Effect.orElseSucceed(() => ({})),
+);
 
 export const agent: PoolAgent = {
   name: "Grok Build",

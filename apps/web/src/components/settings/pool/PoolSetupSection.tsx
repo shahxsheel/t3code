@@ -1,5 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
-import { poolSkillFromFiles, poolSkillProblemCopy } from "@t3tools/client-runtime/agent-pool";
+import {
+  isPoolSkillJunk,
+  poolSkillFromFiles,
+  poolSkillProblemCopy,
+} from "@t3tools/client-runtime/agent-pool";
 import { poolMcpTextLabel } from "@t3tools/client-runtime/agent-pool-mcp-form";
 import { revisionedQuery } from "@t3tools/client-runtime/state/revisionedQuery";
 import {
@@ -346,7 +350,8 @@ function SkillsSection({
       ? [{ name: entry.name, files: entry.files.length }]
       : [],
   );
-  const add = async (picked: ReadonlyArray<File>) => {
+  const add = async (folder: ReadonlyArray<File>) => {
+    const picked = folder.filter((file) => !isPoolSkillJunk(file.webkitRelativePath));
     const failed = (description: string) =>
       toastManager.add({ type: "error", title: gt`Could not add the skill`, description });
     // Checked first, so a large folder picked by mistake is never read into memory.
@@ -366,10 +371,14 @@ function SkillsSection({
       );
       if ("problem" in skill) failed(m(poolSkillProblemCopy(skill.problem)));
       else {
-        await edit(
+        const added = await edit(
           { environmentId, input: { edit: { kind: "skill", ...skill } } },
           gt`Could not add the skill`,
         );
+        // Replacing a skill can leave the list looking the same.
+        if (added !== null) {
+          toastManager.add({ type: "success", title: gt`Added ${{ skill: skill.name }}` });
+        }
       }
     } catch {
       failed(gt`Its files could not be read.`);

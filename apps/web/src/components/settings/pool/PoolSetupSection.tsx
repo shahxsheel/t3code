@@ -533,6 +533,7 @@ function McpSection({
           environmentId={environmentId}
           name={dialog.name}
           saved={dialog.saved}
+          exists={servers.some(({ name }) => name === dialog.name)}
           takenNames={new Set(servers.flatMap(({ name }) => (name === dialog.name ? [] : [name])))}
           onClose={() => setDialog(null)}
         />

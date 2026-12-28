@@ -13024,5 +13024,9 @@
   "bb1270b2126e33f3": ["På ", ["count"], " miljöer"],
   "7411bdeb7cecff5d": ["Logga ut alla andra klienter på ", ["environment"], "?"],
   "a3ba97233cdeb61c": ["Logga ut alla andra klienter på ", ["count"], " miljöer?"],
-  "5effc6199cade99e": ["Länkar från andra datorer slutar fungera: ", ["machines"], "."]
+  "5effc6199cade99e": ["Länkar från andra datorer slutar fungera: ", ["machines"], "."],
+  "7e8e3e34045eae68": "Ange bara programmet här och varje argument på en egen rad.",
+  "1847b91af9c7839e": "Lämna utan att spara? Dina ändringar i de delade instruktionerna går förlorade.",
+  "47166f66dcb86100": "En annan dator ändrade dem medan du redigerade. Om du sparar ersätts den ändringen; Kasta visar den.",
+  "d76649e704aa70f2": ["Lade till ", ["skill"]]
 }

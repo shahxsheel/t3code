@@ -14109,5 +14109,9 @@
   "bb1270b2126e33f3": ["W środowiskach: ", ["count"]],
   "7411bdeb7cecff5d": ["Wylogować wszystkich pozostałych klientów na ", ["environment"], "?"],
   "a3ba97233cdeb61c": ["Wylogować wszystkich pozostałych klientów w środowiskach (", ["count"], ")?"],
-  "5effc6199cade99e": ["Połączenia z innych komputerów przestaną działać: ", ["machines"], "."]
+  "5effc6199cade99e": ["Połączenia z innych komputerów przestaną działać: ", ["machines"], "."],
+  "7e8e3e34045eae68": "Wpisz tu tylko program, a każdy argument w osobnym wierszu.",
+  "1847b91af9c7839e": "Wyjść bez zapisywania? Zmiany we wspólnych instrukcjach zostaną utracone.",
+  "47166f66dcb86100": "Inny komputer zmienił je w trakcie edycji. Zapisanie zastąpi jego zmianę; Odrzuć ją pokaże.",
+  "d76649e704aa70f2": ["Dodano ", ["skill"]]
 }

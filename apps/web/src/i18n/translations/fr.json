@@ -13343,5 +13343,9 @@
   "bb1270b2126e33f3": ["Sur ", ["count"], " environnements"],
   "7411bdeb7cecff5d": ["Déconnecter tous les autres clients sur ", ["environment"], " ?"],
   "a3ba97233cdeb61c": ["Déconnecter tous les autres clients sur ", ["count"], " environnements ?"],
-  "5effc6199cade99e": ["Les liens d’autres machines cessent de fonctionner : ", ["machines"], "."]
+  "5effc6199cade99e": ["Les liens d’autres machines cessent de fonctionner : ", ["machines"], "."],
+  "7e8e3e34045eae68": "Saisissez ici uniquement le programme, et chaque argument sur sa propre ligne.",
+  "1847b91af9c7839e": "Quitter sans enregistrer ? Vos modifications des instructions partagées seront perdues.",
+  "47166f66dcb86100": "Une autre machine les a modifiées pendant que vous les modifiiez. Enregistrer remplace sa modification ; Abandonner l’affiche.",
+  "d76649e704aa70f2": [["skill"], " ajouté"]
 }

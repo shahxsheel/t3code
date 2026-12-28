@@ -128,6 +128,69 @@ it.live("a shared agent appears on the other machine and goes when its machine l
   }),
 );
 
+it.live("turning the pool off keeps what was set, ends work and can be undone or removed", () =>
+  Effect.gen(function* () {
+    const [a, b] = yield* Effect.all([startMachine("a"), startMachine("b")]);
+    yield* joinPool(a, b);
+    const models = [{ slug: "gpt", name: "GPT" }];
+    const announce = b.connection.announceAgents(
+      [
+        {
+          ...agent,
+          provider: {
+            ...agent.provider,
+            displayName: "Codex",
+            models: models.map((model) => ({ ...model, isCustom: false, capabilities: null })),
+          },
+        },
+      ],
+      [{ instanceId: codex, driver: agent.driver, name: "Codex", state: "shared", models }],
+    );
+    yield* announce;
+    yield* b.membership.setSharedModels([{ instanceId: codex, model: "gpt" }]);
+    yield* hostAgents(b);
+    const [pooled] = yield* pooledInstances(a, 1);
+    const [instanceId] = Object.entries((yield* a.settings.getSettings).providerInstances).find(
+      ([, instance]) => instance.driver === AGENT_POOL_DRIVER,
+    )!;
+    yield* a.settings.updateProviderInstance({
+      operation: "upsert",
+      instanceId: ProviderInstanceId.make(instanceId),
+      instance: { ...pooled!, displayName: "Mine", enabled: false },
+    });
+    const former = (machine: Machine, count: number) =>
+      machine.membership.statusChanges.pipe(
+        Stream.filter(({ formerAgents }) => formerAgents.length === count),
+        Stream.runHead,
+        Effect.map((status) => Option.getOrThrow(status).formerAgents),
+      );
+    const gone = { name: "Codex", machineLabel: "b", models };
+
+    const session = yield* openSession(a, b);
+    yield* b.membership.setEnabled(false);
+    expect(yield* session.ended).toMatchObject({ reason: "not_shared" });
+    yield* pooledInstances(a, 0);
+    expect(yield* former(a, 1)).toMatchObject([{ ...gone, reason: "off" }]);
+    expect(yield* Effect.flip(openSession(a, b))).toMatchObject({ reason: "not_shared" });
+    expect(yield* Effect.flip(b.membership.createInvite)).toMatchObject({
+      _tag: "PoolTurnedOffError",
+    });
+
+    yield* b.membership.setEnabled(true);
+    yield* announce;
+    expect(yield* former(a, 0)).toEqual([]);
+    expect(yield* pooledInstances(a, 1)).toMatchObject([{ displayName: "Mine", enabled: false }]);
+
+    // This machine's own switch, then its removal while off.
+    yield* a.membership.setEnabled(false);
+    yield* pooledInstances(a, 0);
+    expect(yield* former(a, 1)).toMatchObject([{ ...gone, reason: "self_off" }]);
+    yield* b.membership.removeMember(a.id);
+    yield* until(a.membership.statusChanges, ({ poolId }) => poolId === null);
+    expect((yield* a.membership.status).formerAgents).toMatchObject([gone]);
+  }),
+);
+
 it.live("a session loses, repeats and reorders nothing when its socket drops", () =>
   Effect.gen(function* () {
     const count = 600;

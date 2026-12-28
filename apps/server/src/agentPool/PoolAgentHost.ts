@@ -1,4 +1,5 @@
 import {
+  type PoolMachineAgent,
   PoolRelativePath,
   type PoolSharedModel,
   type PoolStatus,
@@ -12,7 +13,7 @@ import {
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationV2ProviderCapabilities } from "@t3tools/contracts/orchestrationV2";
 import type { ServerProviderModel } from "@t3tools/contracts/server";
-import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL } from "@t3tools/contracts/settings";
 import { isRuntimeModeAbove } from "@t3tools/contracts/providerPolicy";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
@@ -932,10 +933,40 @@ const make = Effect.gen(function* () {
     Effect.orElseSucceed(() => DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL),
   );
 
+  /**
+   * One of this machine's agents as the whole pool may know it. Undefined for one the pool can
+   * never share.
+   */
+  const machineAgent = (
+    { instanceId, driverKind }: { instanceId: ProviderInstanceId; driverKind: ProviderDriverKind },
+    name: string | undefined,
+    selected: ReadonlySet<string>,
+    described: Shareable | undefined,
+    ownModels: ReadonlyArray<ServerProviderModel>,
+    announced: boolean,
+  ): PoolMachineAgent | undefined => {
+    const reason = described?.blockedBy?.reason;
+    if (reason === "agent_not_supported" || reason === "platform") return undefined;
+    // Not installed: it only matters to the pool if it was shared.
+    if (described === undefined && selected.size === 0) return undefined;
+    const state = announced ? "shared" : selected.size > 0 ? "unavailable" : "not_shared";
+    return {
+      instanceId,
+      driver: driverKind,
+      name: name?.trim() || driverKind,
+      state,
+      models: modelsFor(instanceId, ownModels).flatMap((model) =>
+        selected.has(model.slug) ? [{ slug: model.slug, name: model.name }] : [],
+      ),
+    };
+  };
+
   const announce = Effect.fn("PoolAgentHost.announce")(function* () {
     const revision = loginRevision;
     const refreshMs = Duration.toMillis(yield* refreshInterval);
-    const sharedModels = (yield* self)?.sharedModels ?? [];
+    const member = yield* self;
+    const sharedModels = member?.sharedModels ?? [];
+    const machineAgents: Array<PoolMachineAgent> = [];
     const shareable: Array<Shareable> = [];
     const shared: Array<PoolSharedAgent> = [];
     for (const local of yield* instances.listInstances) {
@@ -943,14 +974,25 @@ const make = Effect.gen(function* () {
       const provider = yield* local.snapshot.getSnapshot;
       if (!local.enabled || provider.hostedOn !== undefined) continue;
       const described = yield* describe(instanceId, provider.version, provider.models, refreshMs);
-      if (described === undefined) continue;
-      shareable.push(described);
-      const selected = new Set(
+      const selected = new Set<string>(
         sharedModels.flatMap((held) => (held.instanceId === instanceId ? [held.model] : [])),
       );
-      const models = described.models?.filter(({ slug }) => selected.has(slug)) ?? [];
-      if (described.blockedBy !== null || models.length === 0) continue;
-      const capabilities = yield* local.orchestrationAdapter.getCapabilities().pipe(Effect.option);
+      const models = described?.models?.filter(({ slug }) => selected.has(slug)) ?? [];
+      const capabilities =
+        described?.blockedBy !== null || models.length === 0
+          ? Option.none()
+          : yield* local.orchestrationAdapter.getCapabilities().pipe(Effect.option);
+      const known = machineAgent(
+        local,
+        provider.displayName,
+        selected,
+        described,
+        provider.models,
+        Option.isSome(capabilities),
+      );
+      if (known !== undefined) machineAgents.push(known);
+      if (described === undefined) continue;
+      shareable.push(described);
       if (Option.isNone(capabilities)) continue;
       shared.push({
         instanceId,
@@ -973,7 +1015,13 @@ const make = Effect.gen(function* () {
         endingModels: [],
       });
     }
-    return revision === loginRevision ? [{ shareable, shared }] : [];
+    if (revision !== loginRevision) return [];
+    // Turned off, this machine tells the pool nothing about its agents.
+    return [
+      member?.off
+        ? { shareable, shared: [], machineAgents: [] }
+        : { shareable, shared, machineAgents },
+    ];
   });
 
   const instanceChanges = Stream.unwrap(
@@ -984,11 +1032,10 @@ const make = Effect.gen(function* () {
   const announceChanges = Stream.mergeAll<unknown, never, never>(
     [
       membership.stateChanges.pipe(
-        Stream.map((state) =>
-          JSON.stringify(
-            PoolMembership.activeMember(Option.getOrNull(state), membership.self)?.sharedModels,
-          ),
-        ),
+        Stream.map((state) => {
+          const member = PoolMembership.activeMember(Option.getOrNull(state), membership.self);
+          return JSON.stringify([member?.sharedModels, member?.off]);
+        }),
         Stream.changes,
       ),
       logins.usageChanges,
@@ -1027,10 +1074,10 @@ const make = Effect.gen(function* () {
     Stream.mapEffect(() => announce()),
     Stream.flattenIterable,
     Stream.changesWith((left, right) => JSON.stringify(left) === JSON.stringify(right)),
-    Stream.runForEach(({ shareable, shared }) =>
+    Stream.runForEach(({ shareable, shared, machineAgents }) =>
       Effect.andThen(
-        membership.reportShareableAgents(shareable),
-        connection.announceAgents(shared),
+        membership.reportShareableAgents(shareable, machineAgents),
+        connection.announceAgents(shared, machineAgents),
       ),
     ),
   );

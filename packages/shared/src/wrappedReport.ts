@@ -1,6 +1,7 @@
 import type { WrappedFamily, WrappedHistory, WrappedModel } from "@t3tools/contracts/wrapped";
 import * as DateTime from "effect/DateTime";
 
+import { codexModelDisplayName } from "./model.ts";
 import { formatUsageDay } from "./usageFormat.ts";
 import {
   COMPARED_FROM,
@@ -53,18 +54,14 @@ export function wrappedFamilyOf(driver: string | null, model: string): WrappedFa
 
 /**
  * "Claude Opus 5.5" and "Gemini 3.8 Flash (High)" are "Opus 5.5" and "Gemini 3.8 Flash" here.
- * Codex's own list has "GPT-6.3-Astra" for what the manifest calls "GPT-6.3 Astra", and
+ * Stored usage can hold Codex's "GPT-6.3-Astra" for "GPT-6.3 Astra", and
  * Antigravity's has "Gemini Neon" for "Gemini 4 Neon".
  */
 export const wrappedModelName = (name: string) =>
-  name
+  codexModelDisplayName(name)
     .replace(/^Claude /u, "")
     .replace(/ \((?:Minimal|Low|Medium|High|Max)\)$/u, "")
-    .replace(/^Gemini Neon$/u, "Gemini 4 Neon")
-    .replace(
-      /^(GPT-[\d.]+)((?:-[A-Z][a-z]+)+)$/u,
-      (_, version: string, rest: string) => version + rest.replaceAll("-", " "),
-    );
+    .replace(/^Gemini Neon$/u, "Gemini 4 Neon");
 
 /** With fewer prompts than this, a year has nothing to tell. */
 export const WRAPPED_MIN_PROMPTS = 20;

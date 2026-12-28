@@ -58,7 +58,12 @@ const pooledInstances = Effect.fn("pooledInstances")(function* (machine: Machine
   return Option.getOrThrow(found);
 }, Effect.scoped);
 
-const note = (n: number) => ({ type: "mcp" as const, server: "count", message: n });
+const note = (n: number) => ({
+  type: "mcp" as const,
+  server: "count",
+  client: "agent",
+  message: n,
+});
 const numberOf = (message: { readonly type: string; readonly message?: unknown }) =>
   message.type === "mcp" ? Number(message.message) : Number.NaN;
 

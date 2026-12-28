@@ -303,7 +303,11 @@ const make = Effect.gen(function* () {
                 ),
               );
             case "mcp":
-              return Effect.sync(() => upstreams.send(message.server, message.message));
+              return Effect.sync(() =>
+                message.closed === true
+                  ? upstreams.close(message.server, message.client)
+                  : upstreams.send(message.server, message.client, message.message),
+              );
             case "attachment":
               return Effect.void;
             default:
@@ -486,8 +490,8 @@ const make = Effect.gen(function* () {
                 },
                 ...(relayed?.tools?.servers ?? []).filter(({ name }) => name !== "t3-code"),
               ],
-        reply: (server, message) =>
-          session.send({ type: "mcp", server, message }).pipe(Effect.ignore),
+        reply: (server, client, message) =>
+          session.send({ type: "mcp", server, client, message }).pipe(Effect.ignore),
       });
 
       const side = yield* sync

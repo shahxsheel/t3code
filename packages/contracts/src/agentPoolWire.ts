@@ -171,7 +171,9 @@ const PoolAttachment = Schema.Struct({
 const PoolMcpMessage = Schema.Struct({
   type: Schema.Literal("mcp"),
   server: TrimmedNonEmptyString,
+  client: TrimmedNonEmptyString,
   message: Schema.Json,
+  closed: Schema.optionalKey(Schema.Boolean),
 });
 
 // `message` is Effect RPC's own encoding, which also carries interruption and stream chunks.

@@ -15,7 +15,7 @@ const start = Effect.fnUntraced(function* () {
   const relayed = yield* Queue.unbounded<Readonly<Record<string, Schema.Json>>>();
   const server = yield* makePoolToolServer({
     tools: [],
-    forward: (_, message) => Queue.offer(relayed, message),
+    forward: (_, __, message) => Queue.offer(relayed, message),
   });
   const { transport } = server.serve(["shared"])[0]!;
   if (transport.type !== "http") return yield* Effect.die("the relay speaks HTTP");

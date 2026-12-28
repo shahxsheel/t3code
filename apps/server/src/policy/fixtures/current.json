@@ -159,6 +159,7 @@
     "worktreeLayoutCommands": false,
     "linkedEnvironments": false,
     "mcpGateway": false,
+    "agentPool": false,
     "providers": {
       "allowedDrivers": [
         "codex",

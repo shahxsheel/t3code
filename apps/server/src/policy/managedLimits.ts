@@ -73,6 +73,12 @@ export const allowsRemoteClients = (policy: PolicyDocument) =>
 export const allowsConnect = (policy: PolicyDocument) =>
   policy.document?.limits?.connect !== false && allowsRemoteClients(policy);
 
+/** The pool lets other machines in and links this one to them, so ruling out either rules it out. */
+export const allowsAgentPool = (policy: PolicyDocument) =>
+  policy.document?.limits?.agentPool !== false &&
+  policy.document?.limits?.linkedEnvironments !== false &&
+  allowsRemoteClients(policy);
+
 const refuse = (policy: PolicyDocument, action: string, detail?: string) =>
   new ManagedPolicyRefusedError({
     organization: policy.document?.organization ?? "Your organization",
@@ -81,6 +87,7 @@ const refuse = (policy: PolicyDocument, action: string, detail?: string) =>
   });
 
 export const refuseConnect = (policy: PolicyDocument) => refuse(policy, "T3 Connect");
+export const refuseAgentPool = (policy: PolicyDocument) => refuse(policy, "the agent pool");
 
 const isEnotdir = (cause: unknown) =>
   cause instanceof Error && "code" in cause && cause.code === "ENOTDIR";

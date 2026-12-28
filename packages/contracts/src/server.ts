@@ -29,7 +29,11 @@ import { ManagedPolicySummary } from "./managedPolicy.ts";
 import { ModelCapabilities, ModelCapabilityProfiles, ProviderOptionDescriptor } from "./model.ts";
 import { RuntimeMode } from "./providerPolicy.ts";
 import { HostPressure } from "./resourceTelemetry.ts";
-import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
+import {
+  ProviderDriverKind,
+  ProviderInstanceHostedOn,
+  ProviderInstanceId,
+} from "./providerInstance.ts";
 import {
   ServerProviderUsageLimits,
   type UsageLimitSourceSnapshot,
@@ -373,6 +377,17 @@ export const ServerProvider = Schema.Struct({
   catalogDigest: Schema.optionalKey(TrimmedNonEmptyString),
   /** Set by the client, never sent: the `catalogDigest` its slash commands and skills belong to. */
   loadedCatalogDigest: Schema.optionalKey(TrimmedNonEmptyString),
+  /**
+   * Set when the agent runs on another machine of the agent pool. Offline is an `error` status
+   * with the models kept: `unavailable` would make clients pick another model on their own.
+   */
+  hostedOn: Schema.optionalKey(
+    Schema.Struct({
+      ...ProviderInstanceHostedOn.fields,
+      label: TrimmedNonEmptyString,
+      online: Schema.Boolean,
+    }),
+  ),
 });
 export type ServerProvider = typeof ServerProvider.Type;
 

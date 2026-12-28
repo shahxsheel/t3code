@@ -89,6 +89,8 @@ export const ManagedPolicyLimits = Schema.Struct({
   linkedEnvironments: Schema.optionalKey(Schema.Boolean),
   /** `false` leaves MCP sign-in and command server startup to the agents. */
   mcpGateway: Schema.optionalKey(Schema.Boolean),
+  /** `false` keeps this machine out of any agent pool: it neither shares agents nor uses others. */
+  agentPool: Schema.optionalKey(Schema.Boolean),
   providers: Schema.optionalKey(ManagedProviderLimits),
   updates: Schema.optionalKey(ManagedUpdatesPolicy),
 });
@@ -107,6 +109,8 @@ export const ManagedPolicySummaryLimits = Schema.Struct({
   worktreeLayoutCommands: Schema.optionalKey(Schema.Boolean),
   linkedEnvironments: Schema.optionalKey(Schema.Boolean),
   mcpGateway: Schema.optionalKey(Schema.Boolean),
+  /** `false` also when linked environments are off or `clients` leaves out `remote`. */
+  agentPool: Schema.optionalKey(Schema.Boolean),
   providers: Schema.optionalKey(
     Schema.Struct({
       /** Absent means every driver is allowed. */
@@ -250,6 +254,7 @@ const CAPABILITY_LABELS = {
   worktreeLayoutCommands: "project worktree layout commands",
   linkedEnvironments: "linked environments",
   mcpGateway: "the MCP gateway",
+  agentPool: "the agent pool",
 } as const;
 
 /** Why a capability is unavailable on an environment with `summary`, or undefined when allowed. */

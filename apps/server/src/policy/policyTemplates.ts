@@ -144,6 +144,12 @@ const policies = (): ReadonlyArray<Policy> => [
     toggle: "McpGateway",
   },
   {
+    id: "AgentPool",
+    title: "Allow the agent pool",
+    help: "Disabled keeps this machine out of any agent pool: it neither shares its agents nor uses another machine's. It also stays out when linked environments or remote clients are not allowed.",
+    toggle: "AgentPool",
+  },
+  {
     id: "Telemetry",
     title: "Allow usage data",
     help: "Disabled stops T3 Code from sending product usage data and relay connection traces. Enabled cannot turn them on for a user who turned them off.",

@@ -1,0 +1,644 @@
+/**
+ * What two machines of an agent pool say to each other over one WebSocket. The project's machine
+ * dials the machine that hosts the agent. Clients never see these messages.
+ *
+ * Both ends must run the same `POOL_PROTOCOL_VERSION`, so nothing here has to stay compatible
+ * except `PoolHello` and `PoolRefused`, which are how two versions find out.
+ */
+import * as Schema from "effect/Schema";
+import * as Rpc from "effect/rpc/Rpc";
+import * as RpcGroup from "effect/rpc/RpcGroup";
+
+import { AgentPoolId, PoolRelativePath, PoolState } from "./agentPool.ts";
+import {
+  CheckpointId,
+  MessageId,
+  NodeId,
+  NonNegativeInt,
+  PositiveInt,
+  ProviderSessionId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
+  RunId,
+  RuntimeRequestId,
+  ThreadId,
+  TrimmedNonEmptyString,
+} from "./baseSchemas.ts";
+import { ChatAttachment } from "./chatAttachment.ts";
+import { ModelSelection } from "./modelSelection.ts";
+import {
+  OrchestrationV2AppThread,
+  OrchestrationV2ConversationMessage,
+  OrchestrationV2Notification,
+  OrchestrationV2ProviderCapabilities,
+  OrchestrationV2ProviderSession,
+  OrchestrationV2ProviderThread,
+  OrchestrationV2ProviderTurn,
+  OrchestrationV2RuntimeRequest,
+} from "./orchestrationV2.ts";
+import {
+  ProviderApprovalDecision,
+  ProviderApprovalPushHooks,
+  ProviderInteractionMode,
+  ProviderUserInputAnswers,
+} from "./providerPolicy.ts";
+import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
+import { ServerProvider } from "./server.ts";
+import { AgentFeedbackMode } from "./settings.ts";
+
+export const POOL_PROTOCOL_VERSION = 1;
+
+/** Frames are JSON text; bytes travel as base64 inside them. */
+export const MAX_POOL_FRAME_BYTES = 16 * 1024 * 1024;
+export const MAX_POOL_BLOB_BYTES = 2 * 1024 * 1024 * 1024;
+export const MAX_POOL_BLOB_CHUNK_BYTES = 256 * 1024;
+/** A sender waits once this much is unacknowledged, per session and direction. */
+export const MAX_POOL_UNACKED_BYTES = 64 * 1024 * 1024;
+export const MAX_POOL_FILES_PER_MESSAGE = 1_000;
+export const MAX_POOL_COMMAND_CHARS = 64 * 1024;
+export const MAX_POOL_COMMAND_OUTPUT_CHARS = 64 * 1024;
+/** How long a session waits for the other machine before it ends. */
+export const POOL_RECONNECT_WINDOW_MS = 10 * 60 * 1000;
+
+// ── Who is calling ───────────────────────────────────────────────────
+
+export const POOL_CONNECT_JWT_TYP = "t3-agent-pool+jwt";
+export const POOL_WELCOME_JWT_TYP = "t3-agent-pool-welcome+jwt";
+
+/**
+ * Claims beside `iss` (the signer's environment id), `aud` (the other one's), `iat` and `exp`.
+ * The caller sends its token as `Authorization: T3-Pool <jwt>`; the welcome signs the caller's
+ * `jti` back, so the project's machine knows who answered before it sends anything.
+ */
+export const PoolProofClaims = Schema.Struct({
+  poolId: AgentPoolId,
+  jti: TrimmedNonEmptyString.check(Schema.isMaxLength(128)),
+});
+export type PoolProofClaims = typeof PoolProofClaims.Type;
+
+// ── Files ────────────────────────────────────────────────────────────
+
+export const PoolContentHash = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/)).pipe(
+  Schema.brand("PoolContentHash"),
+);
+export type PoolContentHash = typeof PoolContentHash.Type;
+
+/** Folders exist through their files. A link is copied as a link and never followed. */
+export const PoolFile = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("file"),
+    hash: PoolContentHash,
+    size: NonNegativeInt.check(Schema.isLessThanOrEqualTo(MAX_POOL_BLOB_BYTES)),
+    executable: Schema.Boolean,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("link"),
+    target: Schema.String.check(Schema.isMaxLength(4_096)),
+  }),
+]);
+export type PoolFile = typeof PoolFile.Type;
+
+export const PoolFileChange = Schema.Struct({
+  path: PoolRelativePath,
+  /** What the sender last knew the other side to have. Null when it knew of no file. */
+  base: Schema.NullOr(PoolFile),
+  /** Null is a deletion. */
+  file: Schema.NullOr(PoolFile),
+});
+export type PoolFileChange = typeof PoolFileChange.Type;
+
+export const PoolMergedFile = Schema.Struct({
+  path: PoolRelativePath,
+  /** What the project holds now, which the copy takes over. */
+  file: Schema.NullOr(PoolFile),
+  /** The edits overlapped: the project's version stayed and the agent has to redo its own. */
+  conflict: Schema.Boolean,
+});
+export type PoolMergedFile = typeof PoolMergedFile.Type;
+
+const filesPerMessage = Schema.isMaxLength(MAX_POOL_FILES_PER_MESSAGE);
+
+const PoolFiles = Schema.Struct({
+  type: Schema.Literal("files"),
+  changes: Schema.Array(PoolFileChange).check(filesPerMessage),
+});
+
+/** Sent before the message that needs it, except for a manifest, whose receiver asks. */
+const PoolBlobChunk = Schema.Struct({
+  type: Schema.Literal("blob_chunk"),
+  hash: PoolContentHash,
+  size: NonNegativeInt.check(Schema.isLessThanOrEqualTo(MAX_POOL_BLOB_BYTES)),
+  offset: NonNegativeInt,
+  bytes: Schema.Uint8ArrayFromBase64.check(Schema.isMaxLength(MAX_POOL_BLOB_CHUNK_BYTES)),
+});
+
+/** The bytes of a chat attachment, for the machine that doesn't store it yet. */
+const PoolAttachment = Schema.Struct({
+  type: Schema.Literal("attachment"),
+  attachment: ChatAttachment,
+  hash: PoolContentHash,
+});
+
+// ── Relays ───────────────────────────────────────────────────────────
+
+/** One JSON-RPC message of an MCP server that runs on the project's machine. */
+const PoolMcpMessage = Schema.Struct({
+  type: Schema.Literal("mcp"),
+  server: TrimmedNonEmptyString,
+  message: Schema.Json,
+});
+
+// `message` is Effect RPC's own encoding, which also carries interruption and stream chunks.
+const PoolRpcRequest = Schema.Struct({ type: Schema.Literal("rpc_request"), message: Schema.Json });
+const PoolRpcResponse = Schema.Struct({
+  type: Schema.Literal("rpc_response"),
+  message: Schema.Json,
+});
+
+// ── Session messages ─────────────────────────────────────────────────
+
+/** From the project's machine to the one that hosts the agent. */
+export const PoolMessageToHost = Schema.Union([
+  PoolRpcRequest,
+  PoolRpcResponse,
+  /** The files the copy starts from. Parts arrive in order; `complete` marks the last. */
+  Schema.Struct({
+    type: Schema.Literal("manifest"),
+    files: Schema.Array(Schema.Struct({ path: PoolRelativePath, file: PoolFile })).check(
+      filesPerMessage,
+    ),
+    complete: Schema.Boolean,
+  }),
+  PoolBlobChunk,
+  PoolFiles,
+  /** Answers each `files` message from the host, in order. */
+  Schema.Struct({
+    type: Schema.Literal("files_merged"),
+    files: Schema.Array(PoolMergedFile).check(filesPerMessage),
+  }),
+  PoolAttachment,
+  PoolMcpMessage,
+]);
+export type PoolMessageToHost = typeof PoolMessageToHost.Type;
+
+/** From the machine that hosts the agent to the project's. */
+export const PoolMessageToProject = Schema.Union([
+  PoolRpcRequest,
+  PoolRpcResponse,
+  /** A `ProviderAdapterEvent` as `providerWire` encodes it: contracts can't name that type. */
+  Schema.Struct({ type: Schema.Literal("provider_event"), event: Schema.Json }),
+  Schema.Struct({
+    type: Schema.Literal("blobs_needed"),
+    hashes: Schema.Array(PoolContentHash).check(filesPerMessage),
+  }),
+  PoolBlobChunk,
+  PoolFiles,
+  PoolAttachment,
+  PoolMcpMessage,
+]);
+export type PoolMessageToProject = typeof PoolMessageToProject.Type;
+
+// ── Connection frames ────────────────────────────────────────────────
+
+export const PoolSessionId = TrimmedNonEmptyString.check(Schema.isMaxLength(64)).pipe(
+  Schema.brand("PoolSessionId"),
+);
+export type PoolSessionId = typeof PoolSessionId.Type;
+
+/**
+ * The last message handled per session still open. The other side resends what follows it; a
+ * session missing from either list has ended.
+ */
+const openSessions = Schema.Array(
+  Schema.Struct({ sessionId: PoolSessionId, receivedSeq: NonNegativeInt }),
+);
+
+export const PoolHello = Schema.Struct({
+  type: Schema.Literal("hello"),
+  protocolVersion: PositiveInt,
+  sessions: openSessions,
+});
+export type PoolHello = typeof PoolHello.Type;
+
+/** The two versions differ; the older machine needs the update. */
+export const PoolRefused = Schema.Struct({
+  type: Schema.Literal("refused"),
+  protocolVersion: PositiveInt,
+});
+export type PoolRefused = typeof PoolRefused.Type;
+
+const PoolWelcome = Schema.Struct({
+  type: Schema.Literal("welcome"),
+  protocolVersion: PositiveInt,
+  proof: TrimmedNonEmptyString,
+  sessions: openSessions,
+});
+
+const PoolStateFrame = Schema.Struct({ type: Schema.Literal("pool_state"), state: PoolState });
+
+/** Cumulative, and sent once the message is handled rather than when it arrives. */
+const PoolAck = Schema.Struct({
+  type: Schema.Literal("ack"),
+  sessionId: PoolSessionId,
+  receivedSeq: NonNegativeInt,
+});
+
+export const PoolSessionEndReason = Schema.Literals([
+  "ended",
+  "not_shared",
+  "agent_not_supported",
+  "sandbox_unavailable",
+  /** A command got past the sandbox and ran on the host. */
+  "sandbox_breached",
+  "member_removed",
+  "policy",
+  "disconnected",
+  "failed",
+]);
+export type PoolSessionEndReason = typeof PoolSessionEndReason.Type;
+
+const PoolSessionClosed = Schema.Struct({
+  type: Schema.Literal("session_closed"),
+  sessionId: PoolSessionId,
+  reason: PoolSessionEndReason,
+  /** What to tell the user, such as the sandbox setup step. */
+  message: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(2_000))),
+});
+
+/** An agent the host shares, as its pickers would show it, limited to the shared models. */
+export const PoolSharedAgent = Schema.Struct({
+  instanceId: ProviderInstanceId,
+  driver: ProviderDriverKind,
+  capabilities: OrchestrationV2ProviderCapabilities,
+  provider: Schema.Struct({
+    displayName: ServerProvider.fields.displayName,
+    iconUrl: ServerProvider.fields.iconUrl,
+    version: ServerProvider.fields.version,
+    status: ServerProvider.fields.status,
+    message: ServerProvider.fields.message,
+    models: ServerProvider.fields.models,
+    subProviders: ServerProvider.fields.subProviders,
+    showInteractionModeToggle: ServerProvider.fields.showInteractionModeToggle,
+    reportsContextWindow: ServerProvider.fields.reportsContextWindow,
+    supportsConversationRollback: ServerProvider.fields.supportsConversationRollback,
+  }),
+});
+export type PoolSharedAgent = typeof PoolSharedAgent.Type;
+
+export const PoolFrameToHost = Schema.Union([
+  PoolHello,
+  PoolStateFrame,
+  Schema.Struct({
+    type: Schema.Literal("session_open"),
+    sessionId: PoolSessionId,
+    threadId: ThreadId,
+    instanceId: ProviderInstanceId,
+    /** Only for showing paths: the host replaces its copy's folder with it. */
+    projectRoot: TrimmedNonEmptyString.check(Schema.isMaxLength(4_096)),
+  }),
+  PoolSessionClosed,
+  Schema.Struct({
+    type: Schema.Literal("session_message"),
+    sessionId: PoolSessionId,
+    /** Counts up from 1, separately in each direction. */
+    seq: PositiveInt,
+    message: PoolMessageToHost,
+  }),
+  PoolAck,
+  /** The thread was archived or deleted. */
+  Schema.Struct({ type: Schema.Literal("discard_copy"), threadId: ThreadId }),
+]);
+export type PoolFrameToHost = typeof PoolFrameToHost.Type;
+
+export const PoolFrameToProject = Schema.Union([
+  PoolWelcome,
+  PoolRefused,
+  PoolStateFrame,
+  /** Everything this host shares now; replaces the previous list. */
+  Schema.Struct({
+    type: Schema.Literal("shared_agents"),
+    agents: Schema.Array(PoolSharedAgent),
+  }),
+  PoolSessionClosed,
+  Schema.Struct({
+    type: Schema.Literal("session_message"),
+    sessionId: PoolSessionId,
+    seq: PositiveInt,
+    message: PoolMessageToProject,
+  }),
+  PoolAck,
+]);
+export type PoolFrameToProject = typeof PoolFrameToProject.Type;
+
+// ── Calls ────────────────────────────────────────────────────────────
+
+export class PoolCallError extends Schema.TaggedError<PoolCallError>()("PoolCallError", {
+  detail: Schema.String.check(Schema.isMaxLength(2_000)),
+  /** A `ProviderAdapterError` without its cause, as `providerWire` encodes it. */
+  providerError: Schema.optionalKey(Schema.Json),
+}) {
+  override get message(): string {
+    return this.detail;
+  }
+}
+
+/**
+ * All the project's machine may say about how the agent runs. There is no field for a program,
+ * folder, launch argument or environment variable, so the host has none to refuse.
+ */
+export const PoolRunPolicy = Schema.Struct({
+  runtimeMode: Schema.Literals(["approval-required", "full-access"]),
+  interactionMode: ProviderInteractionMode,
+});
+export type PoolRunPolicy = typeof PoolRunPolicy.Type;
+
+const messageFields = OrchestrationV2ConversationMessage.fields;
+
+const PoolTurnMessage = Schema.Struct({
+  messageId: MessageId,
+  text: Schema.String,
+  attachments: messageFields.attachments,
+  createdBy: messageFields.createdBy,
+  creationSource: messageFields.creationSource,
+  delegatedCompletion: messageFields.delegatedCompletion,
+  scheduledTaskId: messageFields.scheduledTaskId,
+  senderThreadId: messageFields.senderThreadId,
+  carriedSteerMessageIds: Schema.optional(Schema.Array(MessageId)),
+});
+
+const PoolBoundaryMessage = Schema.Struct({
+  role: messageFields.role,
+  text: messageFields.text,
+  attachments: messageFields.attachments,
+});
+
+const PoolAppContext = Schema.Array(
+  Schema.Struct({
+    key: Schema.String,
+    text: Schema.String,
+    updatedAt: Schema.optional(Schema.String),
+  }),
+);
+
+const PoolThreadSnapshot = Schema.Struct({
+  providerThread: OrchestrationV2ProviderThread,
+  messages: Schema.Array(OrchestrationV2ConversationMessage),
+  reasoningMessageIds: Schema.optional(Schema.Array(MessageId)),
+  runtimeRequests: Schema.Array(OrchestrationV2RuntimeRequest),
+});
+
+/** What the host answers for a `ProviderAdapterSessionRuntime`. */
+export const PoolHostRpcs = RpcGroup.make(
+  Rpc.make("openSession", {
+    payload: {
+      providerSessionId: ProviderSessionId,
+      modelSelection: ModelSelection,
+      policy: PoolRunPolicy,
+      /** Where the agent's commands will run, for its instructions. */
+      project: Schema.Struct({
+        os: Schema.Literals(["darwin", "linux"]),
+        shell: TrimmedNonEmptyString,
+      }),
+      /** Servers the agent reaches through `mcp` messages. */
+      mcpServers: Schema.Array(TrimmedNonEmptyString),
+      promptSuggestions: Schema.Boolean,
+      resumeFromSession: Schema.optional(OrchestrationV2ProviderSession),
+      initialNativeThreadId: Schema.optional(Schema.String),
+    },
+    success: Schema.Struct({
+      providerSession: OrchestrationV2ProviderSession,
+      supportsCompaction: Schema.Boolean,
+      supportsResumeTurn: Schema.Boolean,
+      canResumeAfterRestart: Schema.optional(Schema.Boolean),
+      backgroundTasksEndWithProcess: Schema.optional(Schema.Literal(true)),
+      closeSessionOnStop: Schema.optional(Schema.Literal(true)),
+      compactionRequiresUnpinnedHead: Schema.optional(Schema.Boolean),
+      prefersMessageReferences: Schema.optional(Schema.Boolean),
+      reportsSteerAcceptance: Schema.optional(Schema.Boolean),
+    }),
+    error: PoolCallError,
+  }),
+  Rpc.make("ensureThread", {
+    payload: {
+      title: Schema.optional(Schema.String),
+      modelSelection: ModelSelection,
+      policy: PoolRunPolicy,
+      existingProviderThread: Schema.optional(OrchestrationV2ProviderThread),
+      forceNewNativeThread: Schema.optional(Schema.Boolean),
+    },
+    success: OrchestrationV2ProviderThread,
+    error: PoolCallError,
+  }),
+  Rpc.make("resumeThread", {
+    payload: {
+      providerThread: OrchestrationV2ProviderThread,
+      modelSelection: Schema.optional(ModelSelection),
+      policy: Schema.optional(PoolRunPolicy),
+      restartContinuationRunId: Schema.optional(RunId),
+    },
+    success: OrchestrationV2ProviderThread,
+    error: PoolCallError,
+  }),
+  Rpc.make("startTurn", {
+    payload: {
+      /** `resumeTurn` and `compactThread` take the same input as `startTurn`. */
+      kind: Schema.Literals(["start", "resume", "compact"]),
+      agentFeedback: Schema.optional(AgentFeedbackMode),
+      appThread: OrchestrationV2AppThread,
+      runId: RunId,
+      runOrdinal: PositiveInt,
+      nativeThreadHasTurns: Schema.optional(Schema.Boolean),
+      providerTurnOrdinal: PositiveInt,
+      restartContinuationOfRunId: Schema.optional(RunId),
+      attemptId: RunAttemptId,
+      rootNodeId: NodeId,
+      providerThread: OrchestrationV2ProviderThread,
+      message: PoolTurnMessage,
+      inlineContextLength: Schema.optional(NonNegativeInt),
+      /** Set when the host must call `offerPrompt` before the agent can see the prompt. */
+      awaitsPromptOffer: Schema.Boolean,
+      /** Sent instead of `message` when the agent has this command, then `bareCommandSent`. */
+      bareCommand: Schema.optional(Schema.String),
+      modelSelection: ModelSelection,
+      policy: PoolRunPolicy,
+      appContext: Schema.optional(PoolAppContext),
+    },
+    error: PoolCallError,
+  }),
+  Rpc.make("steerTurn", {
+    payload: {
+      runId: RunId,
+      providerThread: OrchestrationV2ProviderThread,
+      providerTurnId: ProviderTurnId,
+      message: PoolTurnMessage,
+      modelSelection: Schema.optional(ModelSelection),
+      appContext: Schema.optional(PoolAppContext),
+      requeuedIfUnread: Schema.optional(Schema.Boolean),
+    },
+    error: PoolCallError,
+  }),
+  Rpc.make("interruptTurn", {
+    payload: {
+      providerThread: OrchestrationV2ProviderThread,
+      providerTurnId: ProviderTurnId,
+      requestRuntimeRestart: Schema.optional(Schema.Boolean),
+    },
+    error: PoolCallError,
+  }),
+  Rpc.make("respondToRuntimeRequest", {
+    payload: {
+      requestId: RuntimeRequestId,
+      decision: Schema.optional(ProviderApprovalDecision),
+      feedback: Schema.optional(Schema.String),
+      answers: Schema.optional(ProviderUserInputAnswers),
+    },
+    error: PoolCallError,
+  }),
+  Rpc.make("readThreadSnapshot", {
+    payload: { providerThread: OrchestrationV2ProviderThread },
+    success: PoolThreadSnapshot,
+    error: PoolCallError,
+  }),
+  Rpc.make("rollbackThread", {
+    payload: {
+      providerThread: OrchestrationV2ProviderThread,
+      target: Schema.Union([
+        Schema.Struct({
+          type: Schema.Literal("thread_start"),
+          checkpointId: CheckpointId,
+          appRunOrdinal: Schema.Literal(0),
+        }),
+        Schema.Struct({
+          type: Schema.Literal("provider_turn"),
+          checkpointId: CheckpointId,
+          appRunOrdinal: NonNegativeInt,
+          providerTurn: OrchestrationV2ProviderTurn,
+          message: Schema.optional(PoolBoundaryMessage),
+        }),
+      ]),
+      providerThreadTurns: Schema.Array(OrchestrationV2ProviderTurn),
+      restoreFiles: Schema.optional(Schema.Boolean),
+    },
+    success: PoolThreadSnapshot,
+    error: PoolCallError,
+  }),
+  Rpc.make("forkThread", {
+    payload: {
+      sourceProviderThread: OrchestrationV2ProviderThread,
+      sourceProviderTurns: Schema.optional(Schema.Array(OrchestrationV2ProviderTurn)),
+      providerTurnId: Schema.optional(ProviderTurnId),
+      sourceRunHasAssistantMessage: Schema.optional(Schema.Boolean),
+      message: Schema.optional(PoolBoundaryMessage),
+      targetThreadId: ThreadId,
+      ownerNodeId: Schema.optional(NodeId),
+      modelSelection: Schema.optional(ModelSelection),
+      policy: Schema.optional(PoolRunPolicy),
+    },
+    success: OrchestrationV2ProviderThread,
+    error: PoolCallError,
+  }),
+  Rpc.make("hasPendingBackgroundWork", {
+    payload: {
+      /** Absent asks about the whole session. */
+      providerThread: Schema.optional(OrchestrationV2ProviderThread),
+      includeSubagents: Schema.optional(Schema.Boolean),
+    },
+    success: Schema.Boolean,
+    error: PoolCallError,
+  }),
+  /** False when the continuation is no longer current. True holds it until it is settled. */
+  Rpc.make("claimContinuation", {
+    payload: { continuationId: TrimmedNonEmptyString },
+    success: Schema.Boolean,
+    error: PoolCallError,
+  }),
+  Rpc.make("settleContinuation", {
+    payload: {
+      continuationId: TrimmedNonEmptyString,
+      outcome: Schema.Literals(["dispatched", "failed", "cleared", "ended_without_starting"]),
+    },
+    error: PoolCallError,
+  }),
+);
+
+export class PoolCommandError extends Schema.TaggedError<PoolCommandError>()("PoolCommandError", {
+  reason: Schema.Literals(["declined", "start_failed", "cwd_missing"]),
+}) {
+  override get message(): string {
+    switch (this.reason) {
+      case "declined":
+        return "The user declined this command.";
+      case "start_failed":
+        return "The command could not be started on the project's machine.";
+      case "cwd_missing":
+        return "The command's folder does not exist in the project.";
+    }
+  }
+}
+
+export const PoolCommandEvent = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("output"),
+    stream: Schema.Literals(["stdout", "stderr"]),
+    text: Schema.String.check(Schema.isMaxLength(MAX_POOL_COMMAND_OUTPUT_CHARS)),
+  }),
+  /** Always the last event. A null code means a signal ended it. */
+  Schema.Struct({ type: Schema.Literal("exited"), exitCode: Schema.NullOr(Schema.Int) }),
+]);
+export type PoolCommandEvent = typeof PoolCommandEvent.Type;
+
+/** What the project's machine answers: the functions an adapter is given, and commands. */
+export const PoolProjectRpcs = RpcGroup.make(
+  Rpc.make("offerPrompt", { payload: { runId: RunId }, error: PoolCallError }),
+  Rpc.make("bareCommandSent", { payload: { runId: RunId }, error: PoolCallError }),
+  Rpc.make("latestProviderTurnOrdinal", {
+    payload: { threadId: ThreadId, providerThreadId: ProviderThreadId },
+    success: NonNegativeInt,
+    error: PoolCallError,
+  }),
+  /** Work left in the background finished and the agent wants another run. */
+  Rpc.make("requestContinuation", {
+    payload: {
+      continuationId: TrimmedNonEmptyString,
+      threadId: ThreadId,
+      providerThreadId: ProviderThreadId,
+      detail: Schema.NullOr(Schema.String),
+      notification: Schema.optional(OrchestrationV2Notification),
+      delivery: Schema.optional(Schema.Literals(["adapter_buffered", "message_text"])),
+      messageId: Schema.optional(MessageId),
+      /** Whether `claimContinuation` has to succeed before the run is dispatched. */
+      mustClaim: Schema.Boolean,
+    },
+    error: PoolCallError,
+  }),
+  /** T3's own MCP tools ask on the project's machine, but the agent's adapter shows the request. */
+  Rpc.make("findApprovalRequest", {
+    payload: { threadId: ThreadId, message: Schema.String },
+    success: Schema.NullOr(
+      Schema.Struct({
+        id: Schema.String,
+        message: Schema.String,
+        pushHooks: Schema.optional(ProviderApprovalPushHooks),
+        state: Schema.optional(Schema.String),
+        approved: Schema.optional(Schema.Boolean),
+      }),
+    ),
+    error: PoolCallError,
+  }),
+  Rpc.make("answerApprovalRequests", {
+    payload: { threadId: ThreadId, message: Schema.String, approved: Schema.Boolean },
+    error: PoolCallError,
+  }),
+  /** Interrupting the stream stops the command and everything it started. */
+  Rpc.make("runCommand", {
+    payload: {
+      command: Schema.String.check(Schema.isMaxLength(MAX_POOL_COMMAND_CHARS)),
+      /** Null is the project's folder. */
+      cwd: Schema.NullOr(PoolRelativePath),
+    },
+    success: PoolCommandEvent,
+    error: PoolCommandError,
+    stream: true,
+  }),
+);

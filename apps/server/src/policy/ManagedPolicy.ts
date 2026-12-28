@@ -174,6 +174,7 @@ function summarizeLimits(
     updates,
   } = document.limits ?? {};
   const connect = ManagedLimits.allowsConnect({ document });
+  const agentPool = ManagedLimits.allowsAgentPool({ document });
   return {
     ...(maxRuntimeMode === undefined ? {} : { maxRuntimeMode }),
     ...(clients === undefined ? {} : { clients }),
@@ -185,6 +186,7 @@ function summarizeLimits(
     ...(worktreeLayoutCommands === undefined ? {} : { worktreeLayoutCommands }),
     ...(linkedEnvironments === undefined ? {} : { linkedEnvironments }),
     ...(mcpGateway === undefined ? {} : { mcpGateway }),
+    ...(agentPool ? {} : { agentPool: false }),
     ...(providers?.allowedDrivers === undefined && Object.keys(lockedInstanceFields).length === 0
       ? {}
       : {

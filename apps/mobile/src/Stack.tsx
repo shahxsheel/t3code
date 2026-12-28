@@ -129,6 +129,7 @@ import {
   SettingsAgentPoolSetupRouteScreen,
   SettingsAgentPoolSkillRouteScreen,
 } from "./features/settings/pool/SettingsAgentPoolSetupRouteScreen";
+import { SettingsAgentPoolFilesRouteScreen } from "./features/settings/pool/SettingsAgentPoolFilesRouteScreen";
 import { SettingsAccessClientRouteScreen } from "./features/settings/access/SettingsAccessClientRouteScreen";
 import {
   SettingsAccessPermissionsRouteScreen,
@@ -230,6 +231,7 @@ const ROUTE_TITLES: Readonly<Record<string, string | Msg>> = {
   SettingsAgentPoolInstructions: msg("Instructions"),
   SettingsAgentPoolSkill: msg("Add skill"),
   SettingsAgentPoolMcpServer: msg("MCP server"),
+  SettingsAgentPoolFiles: msg("Files Git ignores"),
   SettingsProviderEnvironments: msg("Account"),
   SettingsUsageSource: msg("Usage source"),
   SettingsTextGenerator: msg("Text generator"),
@@ -360,6 +362,10 @@ const SETTINGS_SCREENS = {
   }),
   SettingsAgentPoolMcpServer: createNativeStackScreen({
     screen: SettingsAgentPoolMcpRouteScreen,
+    options: settingsPage(),
+  }),
+  SettingsAgentPoolFiles: createNativeStackScreen({
+    screen: SettingsAgentPoolFilesRouteScreen,
     options: settingsPage(),
   }),
   // Old links to New threads and Agent behavior open Threads, which absorbed them.

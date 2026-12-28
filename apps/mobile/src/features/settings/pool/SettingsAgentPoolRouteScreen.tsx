@@ -27,6 +27,7 @@ import { useSettingsEnvironmentMenu } from "../components/SettingsEnvironmentFil
 import { SettingsSection } from "../components/SettingsSection";
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "../settings-environment-filter";
 import { pushSettingsPage } from "../settings-navigation";
+import { PoolIgnoredFilesSection } from "./PoolIgnoredFilesSection";
 import { PoolNote, PoolPage, usePoolCommand } from "./poolPage";
 
 type Member = PoolStatus["members"][number];
@@ -91,6 +92,7 @@ function PoolEnvironment(props: {
         <PoolMachineSection environmentId={environmentId} label={label} title={title} pool={pool} />
         <PoolMembersSection environmentId={environmentId} pool={pool} providers={providers} />
         <PoolLinks environmentId={environmentId} />
+        <PoolIgnoredFilesSection environmentId={environmentId} pool={pool} />
       </>
     );
   }

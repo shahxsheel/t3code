@@ -1,5 +1,5 @@
 import * as NodeWS from "@effect/platform-node/NodeWS";
-import type { PoolState } from "@t3tools/contracts/agentPool";
+import type { PoolMachineAgent, PoolState } from "@t3tools/contracts/agentPool";
 import {
   MAX_POOL_COPIES_PER_FRAME,
   MAX_POOL_FRAME_BYTES,
@@ -221,7 +221,10 @@ export class PoolConnection extends Context.Service<
       readonly heldCopies: (project: EnvironmentId) => Effect.Effect<ReadonlyArray<ThreadId>>;
     }) => Effect.Effect<never, never, Scope.Scope>;
     /** B. Replaces what connected members, and those that connect later, see. */
-    readonly announceAgents: (agents: ReadonlyArray<PoolSharedAgent>) => Effect.Effect<void>;
+    readonly announceAgents: (
+      agents: ReadonlyArray<PoolSharedAgent>,
+      machineAgents?: ReadonlyArray<PoolMachineAgent>,
+    ) => Effect.Effect<void>;
   }
 >()("t3/agentPool/PoolConnection") {}
 
@@ -425,6 +428,7 @@ export const ProtocolVersion = Context.Reference<number>("t3/agentPool/ProtocolV
 const make = Effect.gen(function* () {
   const protocolVersion = yield* ProtocolVersion;
   const membership = yield* PoolMembership.PoolMembership;
+  const { self } = membership;
   const policy = yield* ManagedPolicy.ManagedPolicy;
   const random = yield* SecureRandom.SecureRandom;
   const webSockets = yield* Socket.WebSocketConstructor;
@@ -433,7 +437,10 @@ const make = Effect.gen(function* () {
   const hosts = new Map<EnvironmentId, Host>();
   const projects = new Map<EnvironmentId, Peer<HostCore>>();
   let hosting: Hosting | null = null;
-  let shared: ReadonlyArray<PoolSharedAgent> | null = null;
+  let shared: {
+    readonly agents: ReadonlyArray<PoolSharedAgent>;
+    readonly machineAgents: ReadonlyArray<PoolMachineAgent>;
+  } | null = null;
   const heldCopies = yield* Queue.unbounded<HeldCopies>();
 
   const uuid = random.uuidV4().pipe(Effect.orDie);
@@ -443,9 +450,16 @@ const make = Effect.gen(function* () {
       Effect.map((state) => PoolMembership.activeMember(state, environmentId)),
     );
 
-  const endAll = (peer: Peer<ProjectCore> | Peer<HostCore>, reason: PoolSessionEndReason) => {
+  const endAll = (
+    peer: Peer<ProjectCore> | Peer<HostCore>,
+    reason: PoolSessionEndReason,
+    detail?: string,
+  ) => {
     for (const session of peer.sessions.values()) {
-      session.end(new PoolSessionEndedError({ reason }), true);
+      session.end(
+        new PoolSessionEndedError({ reason, ...(detail === undefined ? {} : { detail }) }),
+        true,
+      );
     }
   };
   /** Replaying a frame that can't be read would only break the next socket too. */
@@ -535,7 +549,13 @@ const make = Effect.gen(function* () {
   };
 
   /** A member is online while this machine reaches it. Its own socket to here may be another kind. */
-  const reportLinks = (environmentId: EnvironmentId, agents?: ReadonlyArray<PoolSharedAgent>) =>
+  const reportLinks = (
+    environmentId: EnvironmentId,
+    lists?: {
+      readonly agents: ReadonlyArray<PoolSharedAgent>;
+      readonly machineAgents: ReadonlyArray<PoolMachineAgent>;
+    },
+  ) =>
     Effect.suspend(() => {
       const open = [hosts.get(environmentId), projects.get(environmentId)].filter(
         (peer) => peer !== undefined && peer.link !== null,
@@ -544,7 +564,9 @@ const make = Effect.gen(function* () {
         environmentId,
         online: open.includes(hosts.get(environmentId)),
         encrypted: open.every((peer) => peer?.encrypted),
-        ...(agents === undefined ? {} : { agents }),
+        ...(lists === undefined
+          ? {}
+          : { agents: lists.agents, machineAgents: lists.machineAgents }),
       });
     });
 
@@ -582,7 +604,7 @@ const make = Effect.gen(function* () {
       case "pool_state":
         return merge(environmentId, frame.state);
       case "shared_agents":
-        return reportLinks(environmentId, frame.agents);
+        return reportLinks(environmentId, frame);
       case "held_copies":
         return Queue.offer(heldCopies, { host: environmentId, threadIds: frame.threadIds });
       case "session_closed":
@@ -787,23 +809,28 @@ const make = Effect.gen(function* () {
       case "session_open": {
         const { sessionId, threadId, instanceId, projectRoot } = frame;
         if (project.sessions.has(sessionId)) return Effect.void;
-        if (hosting === null) {
-          return Effect.sync(() => link.send(encodeToProject(closed(sessionId, "not_shared"))));
-        }
-        return makeHostSession({
-          sessionId,
-          project: environmentId,
-          request: { threadId, instanceId, projectRoot },
-          open: hosting.open,
-          onEnded: () => project.sessions.delete(sessionId),
-        }).pipe(
-          Scope.provide(scope),
-          Effect.flatMap((session) => {
-            if (session.isOver()) return Effect.void;
-            project.sessions.set(sessionId, session);
-            return session.attach(link, 0);
-          }),
-        );
+        return Effect.flatMap(membership.state, (state) => {
+          const off = PoolMembership.offReason(Option.getOrNull(state), self, environmentId);
+          if (hosting === null || off !== undefined) {
+            return Effect.sync(() =>
+              link.send(encodeToProject(closed(sessionId, "not_shared", off))),
+            );
+          }
+          return makeHostSession({
+            sessionId,
+            project: environmentId,
+            request: { threadId, instanceId, projectRoot },
+            open: hosting.open,
+            onEnded: () => project.sessions.delete(sessionId),
+          }).pipe(
+            Scope.provide(scope),
+            Effect.flatMap((session) => {
+              if (session.isOver()) return Effect.void;
+              project.sessions.set(sessionId, session);
+              return session.attach(link, 0);
+            }),
+          );
+        });
       }
       case "session_closed":
       case "session_message":
@@ -854,8 +881,7 @@ const make = Effect.gen(function* () {
         session.end(new PoolSessionEndedError({ reason: "ended" }), false);
       }
       link.send(encodeToProject({ ...welcome, linked: true, sessions: openSessions(project) }));
-      if (shared !== null)
-        link.send(encodeToProject({ type: "shared_agents", agents: shared, machineAgents: [] }));
+      if (shared !== null) link.send(encodeToProject({ type: "shared_agents", ...shared }));
       // It is awake and on a network, so it may answer now too.
       wake(environmentId);
       const readFrame = next.pipe(
@@ -916,6 +942,14 @@ const make = Effect.gen(function* () {
     if ((yield* memberNow(environmentId)) === undefined) {
       return yield* new PoolHostUnreachableError({ environmentId });
     }
+    const off = PoolMembership.offReason(
+      Option.getOrNull(yield* membership.state),
+      environmentId,
+      self,
+    );
+    if (off !== undefined) {
+      return yield* new PoolSessionEndedError({ reason: "not_shared", detail: off });
+    }
     const host = yield* linkTo(environmentId);
     const sessionId = PoolSessionId.make(yield* uuid);
     const core = yield* Effect.acquireRelease(
@@ -955,8 +989,15 @@ const make = Effect.gen(function* () {
 
   const links = yield* FiberMap.make<EnvironmentId>();
   const urls = new Map<EnvironmentId, string>();
-  const { self } = membership;
   const follow = Effect.fnUntraced(function* (state: PoolState | null) {
+    for (const [environmentId, peer] of hosts) {
+      const off = PoolMembership.offReason(state, environmentId, self);
+      if (off !== undefined) endAll(peer, "not_shared", off);
+    }
+    for (const [environmentId, peer] of projects) {
+      const off = PoolMembership.offReason(state, self, environmentId);
+      if (off !== undefined) endAll(peer, "not_shared", off);
+    }
     for (const [environmentId, peer] of [...hosts, ...projects]) {
       if (PoolMembership.activeMember(state, environmentId) !== undefined) continue;
       endAll(peer, "member_removed");
@@ -1015,10 +1056,13 @@ const make = Effect.gen(function* () {
       }
       return yield* Effect.never;
     }),
-    announceAgents: Effect.fn("PoolConnection.announceAgents")(function* (agents) {
+    announceAgents: Effect.fn("PoolConnection.announceAgents")(function* (
+      agents,
+      machineAgents = [],
+    ) {
       yield* Effect.sync(() => {
-        shared = agents;
-        const frame = encodeToProject({ type: "shared_agents", agents, machineAgents: [] });
+        shared = { agents, machineAgents };
+        const frame = encodeToProject({ type: "shared_agents", agents, machineAgents });
         for (const project of projects.values()) project.link?.send(frame);
       });
     }),

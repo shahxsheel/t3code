@@ -41,16 +41,17 @@ const runtimeFiles = [
 export function buildLinuxSandboxArgs(input: {
   readonly launcher: string;
   readonly copyRoot: string;
-  readonly temp: string;
-  readonly stateFolder: string;
-  readonly writableState: ReadonlyArray<string>;
+  /** Its home first, then its saved sessions and login. */
+  readonly writable: ReadonlyArray<string>;
   readonly programs: ReadonlyArray<{ readonly path: string; readonly staged: string }>;
   readonly command: string;
   readonly args: ReadonlyArray<string>;
   readonly loopbackPort: number | undefined;
-  readonly probe?: { readonly blocked: string; readonly decoy: string };
+  /** Whether it may accept connections, on a port the system picks. */
+  readonly listens: boolean;
+  readonly probe?: { readonly blocked: string; readonly decoy: string; readonly temp: string };
 }): ReadonlyArray<string> {
-  const noexecPaths = [input.stateFolder, ...input.writableState, input.copyRoot, input.temp];
+  const noexecPaths = [...input.writable, input.copyRoot];
   const programPaths = input.programs.map((program) => program.path);
   const runtime = [
     ...runtimeFiles,
@@ -86,17 +87,8 @@ export function buildLinuxSandboxArgs(input: {
     "--ro-bind",
     input.launcher,
     linuxSandboxLauncher,
-    "--ro-bind",
-    input.stateFolder,
-    input.stateFolder,
-    ...input.writableState.flatMap((source) => ["--bind", source, source]),
+    ...noexecPaths.flatMap((source) => ["--bind", source, source]),
     ...input.programs.flatMap((program) => ["--ro-bind", program.staged, program.path]),
-    "--bind",
-    input.copyRoot,
-    input.copyRoot,
-    "--bind",
-    input.temp,
-    input.temp,
     ...(input.probe === undefined ? [] : ["--ro-bind", input.probe.blocked, input.probe.blocked]),
     "--remount-ro",
     "/dev",
@@ -111,12 +103,13 @@ export function buildLinuxSandboxArgs(input: {
     "--",
     linuxSandboxLauncher,
     String(input.loopbackPort ?? 0),
+    input.listens ? "listen" : "no-listen",
     ...noexecPaths,
     "--",
     ...programPaths,
     "--",
     ...(input.probe === undefined
       ? [input.command, ...input.args]
-      : ["--probe", input.probe.blocked, input.probe.decoy, input.temp]),
+      : ["--probe", input.probe.blocked, input.probe.decoy, input.probe.temp]),
   ];
 }

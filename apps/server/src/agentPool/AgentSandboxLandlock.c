@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sched.h>
+#include <netinet/in.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -35,7 +36,10 @@
 #error The agent pool sandbox requires Linux x64 or arm64
 #endif
 
-static int restrict_host_ipc(void) {
+// Missing from older userspace headers.
+#define PROTOCOL_MPTCP 262
+
+static int restrict_system_calls(int listens) {
     const uint32_t deny = SECCOMP_RET_ERRNO | EPERM;
     struct sock_filter filter[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch)),
@@ -57,11 +61,17 @@ static int restrict_host_ipc(void) {
         BPF_STMT(BPF_RET | BPF_K, deny),
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_add_key, 0, 1),
         BPF_STMT(BPF_RET | BPF_K, deny),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socket, 0, 4),
+        // Landlock checks bind, but listen without bind also opens a port.
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_listen, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, listens ? SECCOMP_RET_ALLOW : deny),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_socket, 0, 6),
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[0])),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 2, 0),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6, 1, 0),
-        BPF_STMT(BPF_RET | BPF_K, deny),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 1, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6, 0, 2),
+        // Landlock doesn't check MPTCP. UDP is unchecked too, but has to stay open for DNS.
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, args[2])),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, PROTOCOL_MPTCP, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPROTONOSUPPORT),
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
     };
     const struct sock_fprog program = {sizeof(filter) / sizeof(filter[0]), filter};
@@ -116,7 +126,7 @@ static int add_exec_rule(int rules, int fd) {
     return (int)syscall(__NR_landlock_add_rule, rules, LANDLOCK_RULE_PATH_BENEATH, &rule, 0);
 }
 
-static int restrict_execution(char *const *programs, int count, unsigned long port) {
+static int restrict_execution(char *const *programs, int count, unsigned long port, int listens) {
     int abi = (int)syscall(__NR_landlock_create_ruleset, NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
     if (abi < 4) {
         fprintf(stderr, "Agent pool requires Landlock ABI 4 or newer.\n");
@@ -176,6 +186,9 @@ static int restrict_execution(char *const *programs, int count, unsigned long po
         if (network[i].port == 0) continue;
         if (syscall(__NR_landlock_add_rule, rules, 2 /* LANDLOCK_RULE_NET_PORT */, &network[i], 0) < 0) return -1;
     }
+    // Port 0 stands for a port the system picks, so no fixed port can be taken over.
+    const struct { uint64_t allowed_access; uint64_t port; } any_port = { .allowed_access = bind_tcp, .port = 0 };
+    if (listens && syscall(__NR_landlock_add_rule, rules, 2 /* LANDLOCK_RULE_NET_PORT */, &any_port, 0) < 0) return -1;
     if (syscall(__NR_landlock_restrict_self, rules, 0) < 0) return -1;
     return close(rules);
 }
@@ -233,13 +246,32 @@ static int start_bwrap(int argc, char **argv) {
     return -1;
 }
 
-static int probe(const char *blocked, const char *decoy, const char *temp) {
+static int can_listen(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    const struct sockaddr_in address = {
+        .sin_family = AF_INET,
+        .sin_port = htons(port),
+        .sin_addr.s_addr = htonl(INADDR_LOOPBACK),
+    };
+    int result = fd >= 0 && bind(fd, (const struct sockaddr *)&address, sizeof(address)) == 0 && listen(fd, 1) == 0;
+    if (fd >= 0) close(fd);
+    return result;
+}
+
+static int probe(const char *blocked, const char *decoy, const char *temp, int listens) {
     if (open(decoy, O_RDONLY | O_CLOEXEC) >= 0 || access("/mnt", F_OK) == 0 || access("/init", F_OK) == 0) return 1;
     if (access(blocked, R_OK) != 0) return 2;
     if (open("/outside-write", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600) >= 0 ||
         open("/tmp/outside-write", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600) >= 0) return 3;
     if (socket(AF_VSOCK, SOCK_STREAM, 0) >= 0 || errno != EPERM) return 8;
     if (socket(AF_UNIX, SOCK_STREAM, 0) >= 0 || errno != EPERM) return 9;
+    if (socket(AF_INET, SOCK_STREAM, PROTOCOL_MPTCP) >= 0 || errno != EPROTONOSUPPORT) return 10;
+    if (can_listen(0) != listens || can_listen(45997)) return 11;
+    if (!listens) {
+        int unbound = socket(AF_INET, SOCK_STREAM, 0);
+        if (unbound < 0 || listen(unbound, 1) == 0) return 12;
+        close(unbound);
+    }
     int dir = open(temp, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
     if (dir < 0) return 4;
     int fd = openat(dir, "write-probe", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
@@ -256,7 +288,7 @@ static int probe(const char *blocked, const char *decoy, const char *temp) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 4) return 125;
+    if (argc < 5) return 125;
     if (strcmp(argv[1], "--sandbox") == 0) {
         start_bwrap(argc, argv);
         perror("Agent pool mount setup");
@@ -265,7 +297,9 @@ int main(int argc, char **argv) {
     char *end;
     unsigned long port = strtoul(argv[1], &end, 10);
     if (end == argv[1] || *end || port > 65535) return 125;
-    int first_program = 2;
+    int listens = strcmp(argv[2], "listen") == 0;
+    if (!listens && strcmp(argv[2], "no-listen") != 0) return 125;
+    int first_program = 3;
     for (; first_program < argc && strcmp(argv[first_program], "--") != 0; first_program++) {
         struct statvfs mount_info;
         if (statvfs(argv[first_program], &mount_info) < 0 || !(mount_info.f_flag & ST_NOEXEC)) {
@@ -278,15 +312,15 @@ int main(int argc, char **argv) {
     while (separator < argc && strcmp(argv[separator], "--") != 0) separator++;
     if (separator + 1 >= argc) return 125;
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 ||
-        restrict_execution(argv + first_program, separator - first_program, port) < 0 ||
-        restrict_host_ipc() < 0) {
+        restrict_execution(argv + first_program, separator - first_program, port, listens) < 0 ||
+        restrict_system_calls(listens) < 0) {
         perror("Agent pool sandbox setup");
         return 125;
     }
 
     char **command = argv + separator + 1;
     if (strcmp(command[0], "--probe") == 0 && argc == separator + 5) {
-        return probe(command[1], command[2], command[3]);
+        return probe(command[1], command[2], command[3], listens);
     }
     execv(command[0], command);
     perror("Agent pool exec");

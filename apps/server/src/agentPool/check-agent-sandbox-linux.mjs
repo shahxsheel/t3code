@@ -42,9 +42,8 @@ async function check(arch) {
       listen(blockedServer),
     ]);
     const copyRoot = NodePath.join(root, 'project " [fixture]');
-    const stateFolder = NodePath.join(root, "state");
-    const temp = NodePath.join(root, "scratch");
-    for (const directory of [copyRoot, stateFolder, temp]) {
+    const home = NodePath.join(root, "home");
+    for (const directory of [copyRoot, home]) {
       NodeFS.mkdirSync(directory, { mode: 0o700 });
     }
 
@@ -69,7 +68,7 @@ async function check(arch) {
     NodeFS.chmodSync(projectProgram, 0o700);
     NodeFS.writeFileSync(decoy, "synthetic personal file\n", { mode: 0o600 });
     NodeFS.writeFileSync(staged, "", { mode: 0o600 });
-    const env = { HOME: root, TMPDIR: temp, PATH: "/usr/bin:/bin", LANG: "C" };
+    const env = { HOME: home, TMPDIR: home, PATH: "/usr/bin:/bin", LANG: "C" };
     const systemProgram = "/usr/bin/true";
     const loader = arch === "x64" ? "/lib64/ld-linux-x86-64.so.2" : "/lib/ld-linux-aarch64.so.1";
 
@@ -83,22 +82,23 @@ async function check(arch) {
     const input = {
       launcher,
       copyRoot,
-      stateFolder,
-      temp,
-      writableState: [],
+      writable: [home],
       programs: [{ path: staticAgent, staged }],
       command: staticAgent,
       args: [],
       loopbackPort,
+      listens: false,
     };
-    const output = run(
-      launcher,
-      buildLinuxSandboxArgs({ ...input, probe: { blocked, decoy } }),
-      env,
-      root,
-    );
-    if (output !== "pool confinement probe passed")
-      throw new Error("The confinement probe failed.");
+    for (const listens of [false, true]) {
+      const output = run(
+        launcher,
+        buildLinuxSandboxArgs({ ...input, listens, probe: { blocked, decoy, temp: home } }),
+        env,
+        root,
+      );
+      if (output !== "pool confinement probe passed")
+        throw new Error("The confinement probe failed.");
+    }
     run(launcher, buildLinuxSandboxArgs(input), env, root);
     run(
       launcher,

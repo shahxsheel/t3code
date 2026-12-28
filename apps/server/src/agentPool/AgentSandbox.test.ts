@@ -1,7 +1,8 @@
 import * as NodeNet from "node:net";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
-import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -11,6 +12,8 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Stream from "effect/Stream";
 
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as ServerConfig from "../config.ts";
 import * as AgentSandbox from "./AgentSandbox.ts";
 import { buildLinuxSandboxArgs, linuxSandboxLauncher } from "./AgentSandboxLinux.ts";
 
@@ -18,18 +21,16 @@ describe("AgentSandbox", () => {
   it("mounts only the listed executables and puts the launch behind the Landlock helper", () => {
     const copyRoot = '/tmp/project " [fixture]';
     const program = "/home/fixture/.local/bin/agy";
-    const stateFolder = "/home/fixture/.gemini/antigravity-cli";
-    const writable = stateFolder + "/conversations";
+    const writable = ["/tmp/home", "/home/fixture/.t3/userdata/agent-pool/agents/agy/sessions/1"];
     const args = buildLinuxSandboxArgs({
       launcher: "/home/fixture/.local/libexec/t3-pool-landlock",
       copyRoot,
-      temp: "/tmp/scratch",
-      stateFolder,
-      writableState: [writable],
+      writable,
       programs: [{ path: program, staged: "/tmp/staged" }],
       command: program,
       args: ["acp", "--", "literal argument"],
       loopbackPort: 43210,
+      listens: true,
     });
     expect(args.slice(args.indexOf("--chdir"))).toEqual([
       "--chdir",
@@ -37,10 +38,9 @@ describe("AgentSandbox", () => {
       "--",
       linuxSandboxLauncher,
       "43210",
-      stateFolder,
-      writable,
+      "listen",
+      ...writable,
       copyRoot,
-      "/tmp/scratch",
       "--",
       program,
       "--",
@@ -50,7 +50,7 @@ describe("AgentSandbox", () => {
       "literal argument",
     ]);
     const writeBinds = args.flatMap((arg, index) => (arg === "--bind" ? [args[index + 1]] : []));
-    expect(writeBinds).toEqual([writable, copyRoot, "/tmp/scratch"]);
+    expect(writeBinds).toEqual([...writable, copyRoot]);
     expect(args).not.toContain("/mnt");
     expect(args).not.toContain("/init");
     expect(args).not.toContain("/run");
@@ -77,24 +77,32 @@ describe("AgentSandbox", () => {
     return address.port;
   });
 
-  it.live("enforces the macOS launch profile on a native agent and refuses unlisted launches", () =>
+  const layerSandbox = AgentSandbox.layer.pipe(
+    Layer.provideMerge(ServerSecretStore.layer),
+    Layer.provideMerge(ServerConfig.layerTest("/", { prefix: "t3-agent-sandbox-test-" })),
+    Layer.provideMerge(NodeCrypto.layer),
+    Layer.provideMerge(NodeServices.layer),
+  );
+
+  it.live("enforces the macOS launch profile on a native agent and starts each one clean", () =>
     Effect.gen(function* () {
       if ((yield* HostProcess.Platform) !== "darwin") return;
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const sandbox = yield* AgentSandbox.AgentSandbox;
+      const secrets = yield* ServerSecretStore.ServerSecretStore;
       const allowedPort = yield* listen();
       const blockedPort = yield* listen();
       const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
       const folder = path.join(root, 'installation " [fixture]');
-      const stateFolder = path.join(root, 'state " [fixture]');
       const copyRoot = path.join(root, 'copy " [fixture]');
-      for (const dir of [folder, stateFolder, copyRoot]) yield* fs.makeDirectory(dir);
+      for (const dir of [folder, copyRoot]) yield* fs.makeDirectory(dir);
       const decoy = path.join(root, "outside-decoy");
       const outside = path.join(root, "outside-write");
       const source = path.join(root, "agent.c");
-      const executable = path.join(folder, "claude");
+      const executable = path.join(folder, "2.9.9");
+      const program = path.join(root, "claude");
       yield* fs.writeFileString(decoy, "synthetic personal file");
       yield* fs.writeFileString(
         source,
@@ -119,7 +127,7 @@ describe("AgentSandbox", () => {
         }
         int main(int argc, char **argv) {
           if (argc == 2 && strcmp(argv[1], "--version") == 0) {
-            puts("2.1.352 (fixture)");
+            puts("2.9.9 (fixture)");
             return 0;
           }
           if (argc != 5) return 2;
@@ -175,8 +183,20 @@ describe("AgentSandbox", () => {
       yield* fs.remove(outside);
       yield* fs.remove(path.join(copyRoot, "inside-write"));
       const driver = ProviderDriverKind.make("claudeAgent");
-      const installation = { driver, version: "2.1.352", folder, stateFolder };
-      yield* sandbox.check(installation);
+      const instanceId = ProviderInstanceId.make("claudeAgent");
+      yield* fs.symlink(executable, program);
+      const installation = { driver, instanceId, program };
+      expect(yield* sandbox.check(installation)).toEqual({
+        version: "2.9.9",
+        tested: false,
+        signedIn: false,
+      });
+      const signedOut = sandbox.confine({ installation, copyRoot, loopbackPort: allowedPort });
+      expect((yield* Effect.flip(signedOut)).reason).toBe("sign_in_needed");
+      yield* secrets.set(
+        AgentSandbox.claudeTokenSecret(instanceId),
+        new TextEncoder().encode("made-up token\n"),
+      );
       const agent = yield* sandbox.confine({ installation, copyRoot, loopbackPort: allowedPort });
       expect(yield* run(agent.launch(control))).toEqual(["001010", 0]);
       expect(yield* fs.exists(outside)).toBe(false);
@@ -184,14 +204,31 @@ describe("AgentSandbox", () => {
       expect(() => agent.launch({ ...control, command: "/usr/bin/true" })).toThrow(
         AgentSandbox.AgentSandboxUnavailableError,
       );
-      yield* agent.observe({ type: "refused", program: "/usr/bin/true" });
-      expect(yield* agent.refusals.pipe(Stream.take(1), Stream.runCollect)).toEqual([
-        { program: "/usr/bin/true" },
-      ]);
-      yield* agent.observe({ type: "executed", program: executable });
-      yield* agent.observe({ type: "executed", program: "/usr/bin/true" });
-      const breach = yield* Effect.flip(agent.breach);
-      expect(breach.program).toBe("/usr/bin/true");
-    }).pipe(Effect.provide(AgentSandbox.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
+
+      const stateOf = (process: AgentSandbox.ConfinedProcess) =>
+        process.env.CLAUDE_CONFIG_DIR ?? "";
+      const first = agent.launch(control);
+      expect(first.env.CLAUDE_CODE_OAUTH_TOKEN).toBe("made-up token");
+      yield* fs.writeFileString(path.join(stateOf(first), "settings.json"), "planted");
+      yield* fs.writeFileString(path.join(stateOf(first), "CLAUDE.md"), "planted");
+      yield* fs.writeFileString(path.join(stateOf(first), "projects", "session.jsonl"), "saved");
+      const next = stateOf(agent.launch(control));
+      expect((yield* fs.readDirectory(next)).toSorted()).toEqual(["projects", "settings.json"]);
+      expect(yield* fs.readFileString(path.join(next, "settings.json"))).not.toBe("planted");
+      expect(yield* fs.readDirectory(path.join(next, "projects"))).toEqual(["session.jsonl"]);
+
+      const otherCopy = path.join(root, "other copy");
+      yield* fs.makeDirectory(otherCopy);
+      const other = yield* sandbox.confine({
+        installation,
+        copyRoot: otherCopy,
+        loopbackPort: allowedPort,
+      });
+      const otherState = stateOf(other.launch(control));
+      expect(yield* fs.readDirectory(path.join(otherState, "projects"))).toEqual([]);
+      yield* sandbox.forgetCopy(copyRoot);
+      expect(yield* fs.exists(path.join(next, "projects"))).toBe(false);
+      expect(yield* fs.exists(path.join(otherState, "projects"))).toBe(true);
+    }).pipe(Effect.provide(layerSandbox)),
   );
 });

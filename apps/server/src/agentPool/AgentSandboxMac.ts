@@ -13,14 +13,13 @@ function pathRule(operation: string, filter: "literal" | "subpath", paths: Reado
 }
 
 export function buildMacSandboxProfile(input: {
-  readonly copyRoot: string;
-  readonly temp: string;
-  readonly readTrees: ReadonlyArray<string>;
-  readonly readFiles: ReadonlyArray<string>;
-  readonly metadata: ReadonlyArray<string>;
-  readonly writableState: ReadonlyArray<string>;
+  /** All it can read and write: the project's copy, its home, its sessions and its login. */
+  readonly trees: ReadonlyArray<string>;
   readonly programs: ReadonlyArray<string>;
-  readonly keychain: boolean;
+  readonly metadata: ReadonlyArray<string>;
+  /** Codex stops at startup when it can't ask for managed preferences. */
+  readonly preferences: boolean;
+  readonly listens: boolean;
   readonly loopbackPort: number | undefined;
 }) {
   return [
@@ -28,6 +27,9 @@ export function buildMacSandboxProfile(input: {
     "(deny default)",
     "(allow process-fork)",
     "(allow signal (target self))",
+    // The default rule still lets a process read another's environment by its ID.
+    "(deny process-info*)",
+    "(allow process-info* (target self))",
     '(allow sysctl-read (sysctl-name-prefix "hw.") (sysctl-name-prefix "vm.") (sysctl-name "kern.hostname" "kern.osproductversion" "kern.osrelease" "kern.ostype" "kern.osversion" "kern.version" "kern.maxfilesperproc" "kern.usrstack64" "kern.osvariant_status" "sysctl.proc_cputype"))',
     "(allow system-socket (socket-domain AF_INET) (socket-domain AF_INET6) (socket-domain AF_UNIX))",
     '(allow network-outbound (remote ip "*:443") (remote ip "*:53") (literal "/private/var/run/mDNSResponder"))',
@@ -35,16 +37,20 @@ export function buildMacSandboxProfile(input: {
     ...(input.loopbackPort === undefined
       ? []
       : [`(allow network-outbound (remote tcp "localhost:${input.loopbackPort}"))`]),
-    '(allow mach-lookup (global-name "com.apple.dnssd.service" "com.apple.trustd" "com.apple.trustd.agent"))',
-    ...(input.keychain
-      ? ['(allow mach-lookup (global-name "com.apple.securityd" "com.apple.SecurityServer"))']
+    ...(input.listens
+      ? [
+          '(allow network-bind (local ip "localhost:*"))',
+          '(allow network-inbound (local ip "localhost:*"))',
+        ]
       : []),
-    ...pathRule("allow file-read*", "subpath", [
-      ...runtimeTrees,
-      ...input.readTrees,
-      input.copyRoot,
-      input.temp,
-    ]),
+    '(allow mach-lookup (global-name "com.apple.dnssd.service" "com.apple.trustd" "com.apple.trustd.agent"))',
+    ...(input.preferences
+      ? [
+          '(allow mach-lookup (global-name "com.apple.cfprefsd.agent" "com.apple.cfprefsd.daemon"))',
+          '(allow ipc-posix-shm-read* (ipc-posix-name-prefix "apple.cfprefs."))',
+        ]
+      : []),
+    ...pathRule("allow file-read*", "subpath", [...runtimeTrees, ...input.trees]),
     ...pathRule("allow file-read*", "literal", [
       "/",
       "/dev/null",
@@ -54,15 +60,10 @@ export function buildMacSandboxProfile(input: {
       "/private/etc/resolv.conf",
       "/private/etc/localtime",
       "/private/etc/ssl/cert.pem",
-      ...input.readFiles,
       ...input.programs,
     ]),
-    ...pathRule("allow file-read-metadata", "literal", input.metadata),
-    ...pathRule("allow file-write*", "subpath", [
-      input.copyRoot,
-      input.temp,
-      ...input.writableState,
-    ]),
+    ...pathRule("allow file-read-metadata", "literal", ["/etc", "/private/etc", ...input.metadata]),
+    ...pathRule("allow file-write*", "subpath", input.trees),
     '(allow file-write-data (literal "/dev/null"))',
     ...pathRule("allow file-map-executable", "subpath", runtimeTrees),
     ...pathRule("allow file-map-executable", "literal", input.programs),

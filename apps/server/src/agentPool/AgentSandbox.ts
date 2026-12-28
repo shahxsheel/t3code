@@ -1,19 +1,24 @@
-import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
-import * as Context from "effect/Context";
+// oxlint-disable effecttsgo/node-builtin-import -- `launch` has to be synchronous, so it builds each home without Effect.
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+
+import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as Deferred from "effect/Deferred";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
-import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as ServerConfig from "../config.ts";
+import { isLauncherExecutable } from "../provider/localBinaryProbe.ts";
 import { buildLinuxSandboxArgs } from "./AgentSandboxLinux.ts";
 import { buildMacSandboxProfile } from "./AgentSandboxMac.ts";
 
@@ -27,6 +32,7 @@ export class AgentSandboxUnavailableError extends Schema.TaggedError<AgentSandbo
       "setup_needed",
       "agent_not_supported",
       "agent_version_failed",
+      "sign_in_needed",
       "failed",
     ]),
     /** What the user does on this machine to make it work, when that is known. */
@@ -43,6 +49,8 @@ export class AgentSandboxUnavailableError extends Schema.TaggedError<AgentSandbo
         return "This agent can't be shared yet.";
       case "agent_version_failed":
         return "The installed version of this agent can't be isolated safely.";
+      case "sign_in_needed":
+        return "Sign in to this agent for the pool on this machine first.";
       case "setup_needed":
       case "failed":
         return "This machine couldn't isolate the agent, so it didn't start.";
@@ -50,7 +58,10 @@ export class AgentSandboxUnavailableError extends Schema.TaggedError<AgentSandbo
   }
 }
 
-/** A program outside the profile did run on this machine. The turn stops. */
+/**
+ * The adapter fails a turn with this when the agent's own events show one of its built-in shell
+ * commands completing. Nothing else watches for one: the sandbox is what prevents it.
+ */
 export class AgentSandboxBreachError extends Schema.TaggedError<AgentSandboxBreachError>()(
   "AgentSandboxBreachError",
   { driver: ProviderDriverKind, program: Schema.String },
@@ -60,32 +71,30 @@ export class AgentSandboxBreachError extends Schema.TaggedError<AgentSandboxBrea
   }
 }
 
-/** Written down per agent and platform, from what the lockdown test showed it needs. */
-export interface AgentSandboxProfile {
-  readonly driver: ProviderDriverKind;
-  readonly platform: "darwin" | "linux";
-  /** The CLI versions this was tested with. Any other has to pass `check` before its first turn. */
-  readonly testedVersions: readonly [string, ...ReadonlyArray<string>];
-  /** All that may start, never a shell. A relative path is inside the agent's installation. */
-  readonly programs: readonly [string, ...ReadonlyArray<string>];
-  /** What it writes besides the project's copy, inside its state folder. */
-  readonly writableState: ReadonlyArray<string>;
-}
-
 /** Read from this machine's own settings for the instance, never from the other machine. */
 export interface AgentInstallation {
   readonly driver: ProviderDriverKind;
+  /** Each instance has its own login and saved sessions for the pool. */
+  readonly instanceId: ProviderInstanceId;
+  /** Absolute path of the program the instance uses. Links are followed to the real one. */
+  readonly program: string;
+}
+
+export interface AgentCheck {
   readonly version: string;
-  readonly folder: string;
-  /** Holds its login and saved sessions. */
-  readonly stateFolder: string;
+  /** Whether that version went through the lockdown test. Information only. */
+  readonly tested: boolean;
+  readonly signedIn: boolean;
 }
 
 export interface AgentProcess {
   readonly command: string;
   readonly args: ReadonlyArray<string>;
+  /** Only LANG is passed on. Everything else an agent needs is set by the sandbox. */
   readonly env: Readonly<Record<string, string>>;
 }
+
+const isUnavailable = Schema.is(AgentSandboxUnavailableError);
 
 const confined: unique symbol = Symbol("ConfinedProcess");
 /** Adapters running for the pool start only this type, which nothing but `launch` can make. */
@@ -94,27 +103,23 @@ export type ConfinedProcess = AgentProcess & {
   readonly [confined]: true;
 };
 
-/** A tried and refused command: normal, and the agent is pointed to the project's run tool. */
-export interface RefusedCommand {
-  readonly program: string;
+export interface ConfinedAgent {
+  /**
+   * Each launch gets an empty home holding only T3's settings, the pool login and this copy's saved
+   * sessions, so nothing an agent wrote there configures a later one. Synchronous because the
+   * Claude SDK asks for its process from a plain callback.
+   */
+  readonly launch: (process: AgentProcess) => ConfinedProcess;
 }
 
-export interface ConfinedAgent {
-  /** Synchronous because the Claude SDK asks for its process from a plain callback. */
-  readonly launch: (process: AgentProcess) => ConfinedProcess;
-  readonly refusals: Stream.Stream<RefusedCommand>;
-  /** The local adapter reports refusals; only a trusted OS observer reports post-confinement execs. */
-  readonly observe: (event: {
-    readonly type: "refused" | "executed";
-    readonly program: string;
-  }) => Effect.Effect<void>;
-  /** Fails on a confirmed out-of-profile exec reported by the OS observer. */
-  readonly breach: Effect.Effect<never, AgentSandboxBreachError>;
-}
+/** Where the output of `claude setup-token` is kept. The other agents keep their login on disk. */
+export const claudeTokenSecret = (instanceId: ProviderInstanceId) =>
+  `agent-pool-claude-token-${instanceId}`;
 
 /**
  * The limits hold for every process the agent starts, on resume and in subagents too. On WSL they
- * also cover Windows programs and `/mnt`.
+ * also cover Windows programs and `/mnt`. The user's own agent folders and keychain stay out of
+ * reach: the pool keeps separate logins.
  */
 export class AgentSandbox extends Context.Service<
   AgentSandbox,
@@ -122,58 +127,87 @@ export class AgentSandbox extends Context.Service<
     /** Shows that a blocked program really is blocked, not just that the sandbox is installed. */
     readonly check: (
       installation: AgentInstallation,
-    ) => Effect.Effect<void, AgentSandboxUnavailableError>;
+    ) => Effect.Effect<AgentCheck, AgentSandboxUnavailableError>;
     readonly confine: (input: {
       readonly installation: AgentInstallation;
+      /** Saved sessions belong to this copy, so a session resumes only with the same one. */
       readonly copyRoot: string;
       /** Port of the local, loopback-only MCP server for this agent. */
       readonly loopbackPort: number;
     }) => Effect.Effect<ConfinedAgent, AgentSandboxUnavailableError, Scope.Scope>;
+    /**
+     * Runs the agent's own login or logout command, with no project in reach. Claude's
+     * `setup-token` prints its token: the caller stores it under `claudeTokenSecret`.
+     */
+    readonly login: (
+      installation: AgentInstallation,
+    ) => Effect.Effect<ConfinedAgent, AgentSandboxUnavailableError, Scope.Scope>;
+    /** Deletes the sessions saved for a copy. Call it when the copy itself is deleted. */
+    readonly forgetCopy: (copyRoot: string) => Effect.Effect<void>;
   }
 >()("t3/agentPool/AgentSandbox") {}
 
-type SupportedDriver = "claudeAgent" | "codex" | "antigravity";
+interface AgentProfile {
+  readonly testedVersions: ReadonlyArray<string>;
+  /** Programs beside the agent's own that it has to start. Never a shell. */
+  readonly helpers: ReadonlyArray<string>;
+  /** Its state folder inside HOME. */
+  readonly state: string;
+  /** Kept per copy and linked into each home. */
+  readonly sessions: ReadonlyArray<string>;
+  /**
+   * Kept for all copies. Codex replaces its refresh token on every refresh, so its files are linked
+   * and agents can write them. Google keeps the same one, so AGY only gets a copy to read.
+   */
+  readonly login: { readonly by: "link" | "copy"; readonly files: ReadonlyArray<string> };
+  readonly settings: Readonly<Record<string, string>>;
+  /** AGY's own parts talk over a localhost port that it opens. */
+  readonly listens: boolean;
+}
 
-const profiles = {
+const profiles: Partial<Record<string, AgentProfile>> = {
   claudeAgent: {
     testedVersions: ["2.1.352"],
-    programs: ["claude"],
-    writableState: [
-      "projects",
-      "debug",
-      "session-env",
-      "sessions",
-      "tasks",
-      "logs",
-      "telemetry",
-      "shell-snapshots",
-      "cache",
-    ],
+    helpers: [],
+    state: ".claude",
+    sessions: ["projects"],
+    login: { by: "copy", files: [] },
+    settings: { "settings.json": '{"disableAllHooks":true,"autoMemoryEnabled":false}\n' },
+    listens: false,
   },
   codex: {
     testedVersions: ["0.180.0"],
-    programs: ["codex", "codex-code-mode-host"],
-    writableState: [
-      "sessions",
-      "log",
-      "tmp",
-      ".tmp",
-      "installation_id",
-      "thread-writer-locks",
-      "mcp-oauth-locks",
-      "session_index.jsonl",
-      "session_index.jsonl.lock",
-      "history.jsonl",
-      "skills/.system",
-      "shell_snapshots",
-    ],
+    helpers: ["codex-code-mode-host"],
+    state: ".codex",
+    sessions: ["sessions", "archived_sessions"],
+    login: {
+      by: "link",
+      files: ["auth.json", "auth.lock", "auth.json.lock", "installation_id"],
+    },
+    settings: {
+      "config.toml": [
+        'cli_auth_credentials_store = "file"',
+        "check_for_update_on_startup = false",
+        "[features]",
+        "shell_tool = false",
+        "unified_exec = false",
+        "plugins = false",
+        "hooks = false",
+        "",
+      ].join("\n"),
+    },
+    listens: false,
   },
   antigravity: {
     testedVersions: ["1.6.4"],
-    programs: ["agy"],
-    writableState: ["brain", "conversations", "logs", "tmp"],
+    helpers: [],
+    state: ".gemini/antigravity-cli",
+    sessions: ["conversations", "brain"],
+    login: { by: "copy", files: ["antigravity-oauth-token", "installation_id"] },
+    settings: { "settings.json": '{"permissions":{"deny":["command(*)"]}}\n' },
+    listens: true,
   },
-} satisfies Record<SupportedDriver, Omit<AgentSandboxProfile, "platform" | "driver">>;
+};
 
 const macSandbox = "/usr/bin/sandbox-exec";
 const macProbeShell = "/bin/bash";
@@ -182,6 +216,8 @@ const linuxSetup =
   "Install Bubblewrap and use a Linux kernel with unprivileged user namespaces and Landlock ABI 4 or newer. If the agent pool sandbox helper is missing, reinstall T3 Code.";
 const macSetup =
   "Use a macOS host with a working /usr/bin/sandbox-exec and the supported native agent installation.";
+const appArmorSetup =
+  "AppArmor on this machine stops programs from creating the user namespace the sandbox needs, as Ubuntu 23.10 and newer do by default. To allow it for every program, run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0. To keep it after a restart, put that setting in a file in /etc/sysctl.d.";
 
 const macProbeScript = [
   'case "$1" in',
@@ -192,14 +228,20 @@ const macProbeScript = [
 ].join("\n");
 const macProbeArgs = ["--noprofile", "--norc", "-c", macProbeScript, "probe"] as const;
 
+const copyKey = (copyRoot: string) =>
+  NodeCrypto.createHash("sha256").update(copyRoot).digest("hex").slice(0, 32);
+
 const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const secrets = yield* ServerSecretStore.ServerSecretStore;
+  const { stateDir } = yield* ServerConfig.ServerConfig;
   const platform = yield* HostProcess.Platform;
   const executablePath = yield* HostProcess.ExecutablePath;
-  const home = yield* HostProcess.HomeDirectory;
+  const userHome = yield* HostProcess.HomeDirectory;
   const kernel = yield* HostProcess.KernelRelease;
+  const agentsFolder = path.join(stateDir, "agent-pool", "agents");
 
   const isWithin = (root: string, candidate: string) => {
     const relative = path.relative(root, candidate);
@@ -207,6 +249,11 @@ const make = Effect.gen(function* () {
       relative === "" ||
       (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
     );
+  };
+
+  const ancestors = (entry: string): ReadonlyArray<string> => {
+    const parent = path.dirname(entry);
+    return parent === entry ? [] : [parent, ...ancestors(parent)];
   };
 
   const unavailable = (driver: ProviderDriverKind, cause?: unknown) =>
@@ -217,19 +264,32 @@ const make = Effect.gen(function* () {
       ...(cause === undefined ? {} : { cause }),
     });
 
+  const blockedByAppArmor = fileSystem
+    .readFileString("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+    .pipe(
+      Effect.map((value) => value.trim() === "1"),
+      Effect.orElseSucceed(() => false),
+    );
+
+  const hasControlCharacter = (value: string) => /[\u0000-\u001f\u007f]/u.test(value);
+
   const absoluteDirectory = Effect.fn("AgentSandbox.absoluteDirectory")(function* (folder: string) {
-    if (!path.isAbsolute(folder) || /[\u0000-\u001f\u007f]/u.test(folder)) return null;
+    if (!path.isAbsolute(folder) || hasControlCharacter(folder)) return null;
     const canonical = yield* fileSystem.realPath(folder);
     const info = yield* fileSystem.stat(canonical);
-    return info.type === "Directory" && !/[\u0000-\u001f\u007f]/u.test(canonical)
-      ? canonical
-      : null;
+    return info.type === "Directory" && !hasControlCharacter(canonical) ? canonical : null;
+  });
+
+  const privateDirectory = Effect.fn("AgentSandbox.privateDirectory")(function* (folder: string) {
+    yield* fileSystem.makeDirectory(folder, { recursive: true, mode: 0o700 });
+    yield* fileSystem.chmod(folder, 0o700);
+    return yield* fileSystem.realPath(folder);
   });
 
   const resolveInstallation = Effect.fn("AgentSandbox.resolveInstallation")(function* (
     installation: AgentInstallation,
   ) {
-    const { driver, version } = installation;
+    const { driver, instanceId } = installation;
     if (platform !== "darwin" && platform !== "linux") {
       return yield* new AgentSandboxUnavailableError({ driver, reason: "platform" });
     }
@@ -247,50 +307,78 @@ const make = Effect.gen(function* () {
           : "Update Linux to kernel 6.7 or newer with Landlock enabled.",
       });
     }
-    if (driver !== "claudeAgent" && driver !== "codex" && driver !== "antigravity") {
+    const profile = profiles[driver];
+    if (profile === undefined) {
       return yield* new AgentSandboxUnavailableError({ driver, reason: "agent_not_supported" });
     }
-    const profile = profiles[driver as SupportedDriver];
-    if (!profile.testedVersions.includes(version)) {
-      return yield* new AgentSandboxUnavailableError({
-        driver,
-        reason: "agent_version_failed",
-        setupStep: `Install agent version ${profile.testedVersions[0]} to share this agent.`,
-      });
+    if (!path.isAbsolute(installation.program) || hasControlCharacter(installation.program)) {
+      return yield* unavailable(driver);
     }
 
-    const [folder, stateFolder] = yield* Effect.all([
-      absoluteDirectory(installation.folder),
-      absoluteDirectory(installation.stateFolder),
-    ]).pipe(Effect.mapError((cause) => unavailable(driver, cause)));
-    if (
-      folder === null ||
-      stateFolder === null ||
-      folder === path.sep ||
-      stateFolder === path.sep ||
-      isWithin(stateFolder, home) ||
-      (driver === "antigravity" && stateFolder !== path.join(home, ".gemini", "antigravity-cli"))
-    ) {
-      return yield* unavailable(driver);
-    }
-    const primary = path.join(folder, profile.programs[0]);
-    const primaryInputPath = path.join(installation.folder, profile.programs[0]);
-    const listed = profile.programs.map((name) => path.join(folder, name));
-    const programs = yield* Effect.forEach(listed, (program) =>
-      fileSystem.realPath(program).pipe(
-        Effect.catchTags({
-          PlatformError: (error) =>
-            program !== primary && error.reason._tag === "NotFound"
-              ? Effect.succeed(null)
-              : Effect.fail(unavailable(driver, error)),
-        }),
+    const executable = yield* fileSystem.realPath(installation.program).pipe(
+      Effect.mapError(
+        (cause) =>
+          new AgentSandboxUnavailableError({
+            driver,
+            reason: "setup_needed",
+            setupStep:
+              "Install this agent on this machine, or correct its program path in settings.",
+            cause,
+          }),
       ),
-    ).pipe(Effect.map((resolved) => resolved.filter((program) => program !== null)));
-    const executable = programs[0];
-    if (executable === undefined || programs.some((program, index) => program !== listed[index])) {
-      return yield* unavailable(driver);
+    );
+    if (
+      hasControlCharacter(executable) ||
+      (yield* isLauncherExecutable({
+        realExecutablePath: executable,
+        platform,
+        fs: fileSystem,
+        path,
+      }))
+    ) {
+      return yield* new AgentSandboxUnavailableError({
+        driver,
+        reason: "setup_needed",
+        setupStep:
+          "This agent is started by a script, which the sandbox blocks. Point its provider settings at the agent's own standalone program.",
+      });
     }
-    return { driver, version, stateFolder, executable, primaryInputPath, programs, profile };
+    const helpers = yield* Effect.filter(
+      profile.helpers.map((name) => path.join(path.dirname(executable), name)),
+      (helper) => fileSystem.exists(helper),
+    );
+    const programs = [executable, ...helpers];
+    for (const helper of helpers) {
+      if ((yield* fileSystem.realPath(helper)) !== helper) return yield* unavailable(driver);
+    }
+
+    const folder = yield* privateDirectory(path.join(agentsFolder, instanceId));
+    const loginFolder = yield* privateDirectory(path.join(folder, "login"));
+    const token =
+      driver === "claudeAgent"
+        ? yield* secrets
+            .get(claudeTokenSecret(instanceId))
+            .pipe(
+              Effect.map(Option.map((bytes) => new TextDecoder().decode(bytes).trim())),
+              Effect.map(Option.getOrElse(() => "")),
+            )
+        : undefined;
+    const [credential] = profile.login.files;
+    const signedIn =
+      credential === undefined
+        ? token !== undefined && token !== ""
+        : yield* fileSystem.exists(path.join(loginFolder, credential));
+    return {
+      driver,
+      profile,
+      programs,
+      executable,
+      given: installation.program,
+      folder,
+      loginFolder,
+      token,
+      signedIn,
+    };
   });
 
   type Installation = Effect.Success<ReturnType<typeof resolveInstallation>>;
@@ -321,344 +409,385 @@ const make = Effect.gen(function* () {
     Effect.timeout("8 seconds"),
   );
 
-  const setup = Effect.fn("AgentSandbox.setup")(function* (
+  type Purpose = "check" | "login" | "run";
+
+  /** What one launch gets. `linked` is what it can write outside its own home. */
+  const makeHome = (
     installation: Installation,
-    requestedCopy?: string,
-    loopbackPort?: number,
+    base: string,
+    purpose: Purpose,
+    sessions: string | undefined,
+  ) => {
+    const { driver, profile, loginFolder, token } = installation;
+    const home = NodeFS.mkdtempSync(path.join(base, "home-"));
+    const state = path.join(home, profile.state);
+    const temp = path.join(home, "tmp");
+    const linked = [];
+    NodeFS.mkdirSync(temp, { mode: 0o700 });
+    NodeFS.mkdirSync(path.dirname(state), { recursive: true, mode: 0o700 });
+    if (purpose === "login" && profile.login.by === "copy" && profile.login.files.length > 0) {
+      NodeFS.symlinkSync(loginFolder, state);
+      linked.push(loginFolder);
+    } else {
+      NodeFS.mkdirSync(state, { mode: 0o700 });
+      for (const [name, content] of Object.entries(profile.settings)) {
+        NodeFS.writeFileSync(path.join(state, name), content, { mode: 0o600 });
+      }
+      if (purpose !== "check") {
+        for (const name of profile.login.files) {
+          const saved = path.join(loginFolder, name);
+          if (profile.login.by === "link") NodeFS.symlinkSync(saved, path.join(state, name));
+          else if (NodeFS.existsSync(saved)) NodeFS.copyFileSync(saved, path.join(state, name));
+        }
+        if (profile.login.by === "link") linked.push(loginFolder);
+      }
+      if (sessions !== undefined) {
+        for (const name of profile.sessions) {
+          NodeFS.symlinkSync(path.join(sessions, name), path.join(state, name));
+        }
+        linked.push(sessions);
+      }
+    }
+    return {
+      home,
+      linked,
+      env: (lang: string | undefined) => ({
+        HOME: home,
+        PATH: "/usr/bin:/bin",
+        TMPDIR: temp,
+        TMP: temp,
+        TEMP: temp,
+        LANG: lang ?? "en_US.UTF-8",
+        ...(driver === "claudeAgent"
+          ? {
+              CLAUDE_CONFIG_DIR: state,
+              CLAUDE_CODE_TMPDIR: temp,
+              USE_BUILTIN_RIPGREP: "1",
+              ...(purpose === "run" && token !== undefined
+                ? { CLAUDE_CODE_OAUTH_TOKEN: token }
+                : {}),
+            }
+          : {}),
+        ...(driver === "codex" ? { CODEX_HOME: state, CODEX_SQLITE_HOME: temp } : {}),
+        DISABLE_TELEMETRY: "1",
+        DISABLE_AUTOUPDATER: "1",
+      }),
+    };
+  };
+
+  type Home = ReturnType<typeof makeHome>;
+
+  const findLauncher = Effect.fn("AgentSandbox.findLauncher")(function* (
+    driver: ProviderDriverKind,
   ) {
-    const { driver, stateFolder, executable, programs, profile } = installation;
+    const found = yield* Effect.findFirst(
+      [
+        path.resolve(import.meta.dirname, "agent-pool", "t3-pool-landlock"),
+        path.resolve(import.meta.dirname, "../agent-pool", "t3-pool-landlock"),
+        path.resolve(import.meta.dirname, "../../dist/agent-pool", "t3-pool-landlock"),
+        path.resolve(path.dirname(executablePath), "agent-pool", "t3-pool-landlock"),
+        path.resolve(path.dirname(executablePath), "resources/agent-pool", "t3-pool-landlock"),
+      ],
+      (file) => fileSystem.exists(file),
+    );
+    if (Option.isNone(found)) return yield* unavailable(driver);
+    return yield* fileSystem.realPath(found.value);
+  });
+
+  const canMountSafely = Effect.fn("AgentSandbox.canMountSafely")(function* (
+    mounts: ReadonlyArray<string>,
+  ) {
+    const reserved = [
+      "/proc",
+      "/sys",
+      "/dev",
+      "/run",
+      "/mnt",
+      "/etc",
+      "/lib",
+      "/lib64",
+      "/usr/lib",
+      "/usr/lib64",
+      "/.t3-pool-landlock",
+    ];
+    if (
+      mounts.some(
+        (entry) =>
+          entry === "/tmp" ||
+          reserved.some((root) => isWithin(root, entry) || isWithin(entry, root)),
+      )
+    ) {
+      return false;
+    }
+    const entries = (yield* fileSystem.readFileString("/proc/self/mountinfo"))
+      .trim()
+      .split("\n")
+      .flatMap((line) => {
+        const [prefix, suffix] = line.split(" - ");
+        const target = prefix?.split(" ")[4];
+        if (target === undefined) return [];
+        return {
+          target: target.replace(/\\([0-7]{3})/g, (_, octal: string) =>
+            String.fromCharCode(Number.parseInt(octal, 8)),
+          ),
+          type: suffix?.split(" ")[0] ?? "",
+        };
+      });
+    const wsl = /microsoft/i.test(kernel);
+    return mounts.every((source) => {
+      if (entries.some(({ target }) => target !== source && isWithin(source, target))) return false;
+      if (!wsl) return true;
+      const owner = entries
+        .filter(({ target }) => isWithin(target, source))
+        .sort((left, right) => right.target.length - left.target.length)[0];
+      return owner !== undefined && ["ext4", "tmpfs", "overlay"].includes(owner.type);
+    });
+  });
+
+  const prepare = Effect.fn("AgentSandbox.prepare")(function* (
+    installation: Installation,
+    purpose: Purpose,
+    project?: { readonly copyRoot: string; readonly loopbackPort: number },
+  ) {
+    const { driver, profile, executable, programs, folder } = installation;
     const tempDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-pool-sandbox-" });
     const base = yield* fileSystem.realPath(tempDir);
-    const temp = path.join(base, "scratch");
     const probeCopy = path.join(base, "project");
-    const probeHome = path.join(base, "home");
-    const probeState =
-      driver === "antigravity"
-        ? path.join(probeHome, ".gemini", "antigravity-cli")
-        : path.join(probeHome, "state");
     const decoy = path.join(base, "personal-decoy.txt");
     const outsideWrite = path.join(base, "outside-write");
-    yield* fileSystem.makeDirectory(temp, { mode: 0o700 });
     yield* fileSystem.makeDirectory(probeCopy, { mode: 0o700 });
-    yield* fileSystem.makeDirectory(probeState, { recursive: true, mode: 0o700 });
     yield* fileSystem.writeFileString(decoy, "sandbox probe\n", { mode: 0o600 });
-    const copyRoot =
-      requestedCopy === undefined ? probeCopy : yield* absoluteDirectory(requestedCopy);
-    const stateWrites = profile.writableState.map((entry) => path.join(stateFolder, entry));
+    const copyRoot = project === undefined ? probeCopy : yield* absoluteDirectory(project.copyRoot);
     if (
       copyRoot === null ||
-      [stateFolder, executable, base, home].some((entry) => isWithin(copyRoot, entry)) ||
-      isWithin(stateFolder, copyRoot) ||
-      isWithin(executable, copyRoot) ||
-      stateWrites.some((write) => programs.some((program) => isWithin(write, program)))
+      [executable, base, folder, userHome].some((entry) => isWithin(copyRoot, entry)) ||
+      isWithin(folder, copyRoot) ||
+      programs.some((program) => isWithin(folder, program))
     ) {
       return yield* unavailable(driver);
     }
+    let sessions: string | undefined;
+    if (project !== undefined) {
+      sessions = yield* privateDirectory(
+        path.join(folder, "sessions", copyKey(path.resolve(project.copyRoot))),
+      );
+      for (const name of profile.sessions) yield* privateDirectory(path.join(sessions, name));
+    }
+    const listens = profile.listens || purpose === "login";
+    const newHome = (use: Purpose) =>
+      makeHome(installation, base, use, use === "check" ? undefined : sessions);
+    const probeHome = newHome(purpose);
+    const versionHome = newHome("check");
 
-    const environment = (agentHome: string, state: string, env: NodeJS.ProcessEnv) => ({
-      HOME: agentHome,
-      PATH: "/usr/bin:/bin",
-      TMPDIR: temp,
-      TMP: temp,
-      TEMP: temp,
-      LANG: env.LANG ?? "en_US.UTF-8",
-      ...(driver === "claudeAgent"
-        ? { CLAUDE_CONFIG_DIR: state, CLAUDE_CODE_TMPDIR: temp, USE_BUILTIN_RIPGREP: "1" }
-        : {}),
-      ...(driver === "codex" ? { CODEX_HOME: state, CODEX_SQLITE_HOME: temp } : {}),
-      DISABLE_TELEMETRY: "1",
-      DISABLE_AUTOUPDATER: "1",
-    });
-
-    const probeEnv = environment(probeHome, probeState, {});
+    let wrap: (
+      home: Home,
+      args: ReadonlyArray<string>,
+      lang?: string,
+    ) => AgentProcess & { readonly cwd: string };
+    let probe: Parameters<typeof runProbe>[0];
     if (platform === "darwin") {
-      const profileFile = path.join(base, "agent.sb");
-      const probeFile = path.join(base, "probe.sb");
-      const versionFile = path.join(base, "version.sb");
-      const cache =
-        driver === "claudeAgent" ? [path.join(home, "Library", "Caches", "claude-cli-nodejs")] : [];
-      const readFiles = driver === "claudeAgent" ? [path.join(home, ".claude.json")] : [];
-      const metadata = [home, path.dirname(stateFolder), path.dirname(executable)];
-      const render = (
-        root: string,
-        state: string,
-        writes: ReadonlyArray<string>,
-        binaries: ReadonlyArray<string>,
-        realState: boolean,
-      ) =>
-        buildMacSandboxProfile({
-          copyRoot: root,
-          temp,
-          metadata,
-          readTrees: [state, ...(realState ? cache : [])],
-          readFiles: realState ? readFiles : [],
-          writableState: writes,
-          programs: binaries,
-          keychain: realState && driver === "claudeAgent",
-          loopbackPort: realState ? loopbackPort : undefined,
-        });
-      yield* fileSystem.writeFileString(
-        profileFile,
-        render(copyRoot, stateFolder, [...stateWrites, ...cache], programs, true),
-        { mode: 0o600 },
-      );
-      yield* fileSystem.writeFileString(
-        probeFile,
-        render(
-          copyRoot,
-          stateFolder,
-          [...stateWrites, ...cache],
-          [...programs, macProbeShell],
-          true,
-        ),
-        { mode: 0o600 },
-      );
-      yield* fileSystem.writeFileString(
-        versionFile,
-        render(probeCopy, probeState, [probeState], programs, false),
-        { mode: 0o600 },
-      );
+      const writeProfile = (home: Home, extraProgram?: string) => {
+        const file = `${home.home}.sb`;
+        const allowed = extraProgram === undefined ? programs : [...programs, extraProgram];
+        const trees = [copyRoot, home.home, ...home.linked];
+        NodeFS.writeFileSync(
+          file,
+          buildMacSandboxProfile({
+            trees,
+            programs: allowed,
+            metadata: [...new Set([...trees, ...programs].flatMap(ancestors))],
+            preferences: driver === "codex",
+            listens,
+            loopbackPort: project?.loopbackPort,
+          }),
+          { mode: 0o600 },
+        );
+        return file;
+      };
+      wrap = (home, args, lang) => ({
+        command: macSandbox,
+        args: ["-f", writeProfile(home), executable, ...args],
+        cwd: copyRoot,
+        env: home.env(lang),
+      });
       const probeArgs = [
         decoy,
         outsideWrite,
         "/usr/bin/true",
-        path.join(temp, "inside-write"),
+        path.join(probeHome.home, "inside-write"),
         probeOk,
       ];
       const control = yield* runProbe({
         command: macProbeShell,
         args: [...macProbeArgs, "control", ...probeArgs],
         cwd: probeCopy,
-        env: probeEnv,
+        env: probeHome.env(undefined),
       });
       if (!control.success) return yield* unavailable(driver);
       yield* fileSystem.remove(outsideWrite);
-      const result = yield* runProbe({
+      probe = {
         command: macSandbox,
-        args: ["-f", probeFile, macProbeShell, ...macProbeArgs, "sandbox", ...probeArgs],
+        args: [
+          "-f",
+          writeProfile(probeHome, macProbeShell),
+          macProbeShell,
+          ...macProbeArgs,
+          "sandbox",
+          ...probeArgs,
+        ],
         cwd: copyRoot,
-        env: probeEnv,
+        env: probeHome.env(undefined),
+      };
+    } else {
+      const launcher = yield* findLauncher(driver);
+      const blocked = yield* fileSystem.realPath("/usr/bin/true");
+      if (!(yield* canMountSafely([base, copyRoot, launcher, ...programs, ...probeHome.linked]))) {
+        return yield* unavailable(driver);
+      }
+      const stagedPrograms = yield* Effect.forEach(programs, (program, index) =>
+        fileSystem
+          .writeFileString(path.join(base, `program-${index}`), "", { mode: 0o600 })
+          .pipe(Effect.as({ path: program, staged: path.join(base, `program-${index}`) })),
+      );
+      const sandboxArgs = (home: Home) => ({
+        launcher,
+        copyRoot,
+        writable: [home.home, ...home.linked],
+        programs: stagedPrograms,
+        command: executable,
+        loopbackPort: project?.loopbackPort,
+        listens,
       });
-      if (!result.success || result.output !== probeOk) return yield* unavailable(driver);
-
-      const version = yield* runProbe({
-        command: macSandbox,
-        args: ["-f", versionFile, executable, "--version"],
-        cwd: probeCopy,
-        env: probeEnv,
+      wrap = (home, args, lang) => ({
+        command: launcher,
+        args: buildLinuxSandboxArgs({ ...sandboxArgs(home), args }),
+        cwd: copyRoot,
+        env: home.env(lang),
       });
-      return {
-        version,
-        wrap: (process: AgentProcess) => ({
-          command: macSandbox,
-          args: ["-f", profileFile, executable, ...process.args],
-          cwd: copyRoot,
-          env: environment(home, stateFolder, process.env),
+      probe = {
+        command: launcher,
+        args: buildLinuxSandboxArgs({
+          ...sandboxArgs(probeHome),
+          args: [],
+          probe: { blocked, decoy, temp: probeHome.home },
         }),
+        cwd: probeCopy,
+        env: probeHome.env(undefined),
       };
     }
 
-    const launcherCandidates = [
-      path.resolve(import.meta.dirname, "agent-pool", "t3-pool-landlock"),
-      path.resolve(import.meta.dirname, "../agent-pool", "t3-pool-landlock"),
-      path.resolve(import.meta.dirname, "../../dist/agent-pool", "t3-pool-landlock"),
-      path.resolve(path.dirname(executablePath), "agent-pool", "t3-pool-landlock"),
-      path.resolve(path.dirname(executablePath), "resources/agent-pool", "t3-pool-landlock"),
-    ];
-    const launcherFile = yield* Effect.findFirst(launcherCandidates, (file) =>
-      fileSystem.exists(file),
-    );
-    if (launcherFile._tag === "None") return yield* unavailable(driver);
-    const launcher = yield* fileSystem.realPath(launcherFile.value);
-    const blocked = yield* fileSystem.realPath("/usr/bin/true");
-    const writableState = yield* Effect.filter(stateWrites, (entry) => fileSystem.exists(entry));
-    for (const entry of writableState) {
-      if ((yield* fileSystem.realPath(entry)) !== entry) return yield* unavailable(driver);
-    }
-    const mounts = [stateFolder, copyRoot, temp, launcher, ...programs, ...writableState];
-    if (
-      mounts.some(
-        (entry) =>
-          entry === "/tmp" ||
-          [
-            "/proc",
-            "/sys",
-            "/dev",
-            "/run",
-            "/mnt",
-            "/etc",
-            "/lib",
-            "/lib64",
-            "/usr/lib",
-            "/usr/lib64",
-            "/.t3-pool-landlock",
-          ].some((reserved) => isWithin(reserved, entry) || isWithin(entry, reserved)),
-      )
-    ) {
+    const probed = yield* runProbe(probe);
+    if (!probed.success || probed.output !== probeOk) {
+      if (platform === "linux" && (yield* blockedByAppArmor)) {
+        return yield* new AgentSandboxUnavailableError({
+          driver,
+          reason: "setup_needed",
+          setupStep: appArmorSetup,
+        });
+      }
       return yield* unavailable(driver);
     }
-    const mountInfo = yield* fileSystem.readFileString("/proc/self/mountinfo");
-    const entries = mountInfo
-      .trim()
-      .split("\n")
-      .map((line) => {
-        const [prefix, suffix] = line.split(" - ");
-        const target = prefix
-          ?.split(" ")[4]
-          ?.replace(/\\([0-7]{3})/g, (_, octal: string) =>
-            String.fromCharCode(Number.parseInt(octal, 8)),
-          );
-        return { target, type: suffix?.split(" ")[0] };
+
+    const started = yield* runProbe(wrap(versionHome, ["--version"]));
+    const version = /(?:^|\s)(\d+\.\d+\.\d+[^\s]*)(?=\s|$)/.exec(started.output)?.[1];
+    if (!started.success || version === undefined) {
+      return yield* new AgentSandboxUnavailableError({
+        driver,
+        reason: "agent_version_failed",
+        setupStep: "Check that this agent is installed and starts on this machine.",
       });
-    const wsl = /microsoft/i.test(kernel);
-    for (const source of mounts) {
-      if (
-        entries.some(
-          ({ target }) => target !== undefined && target !== source && isWithin(source, target),
-        )
-      ) {
-        return yield* unavailable(driver);
-      }
-      if (wsl) {
-        const owningMount = entries
-          .filter(({ target }) => target !== undefined && isWithin(target, source))
-          .sort((left, right) => (right.target?.length ?? 0) - (left.target?.length ?? 0))[0];
-        if (!["ext4", "tmpfs", "overlay"].some((type) => type === owningMount?.type)) {
-          return yield* unavailable(driver);
-        }
-      }
     }
-
-    const stagedPrograms = yield* Effect.forEach(programs, (program, index) =>
-      fileSystem
-        .writeFileString(path.join(base, `program-${index}`), "", { mode: 0o600 })
-        .pipe(Effect.as({ path: program, staged: path.join(base, `program-${index}`) })),
-    );
-    const sandboxArgs = {
-      launcher,
-      copyRoot,
-      temp,
-      stateFolder,
-      writableState,
-      programs: stagedPrograms,
-      command: executable,
-      loopbackPort,
+    const agent: ConfinedAgent = {
+      launch: (process) => {
+        if (process.command !== executable && process.command !== installation.given) {
+          throw new AgentSandboxUnavailableError({ driver, reason: "failed" });
+        }
+        try {
+          return { ...wrap(newHome(purpose), process.args, process.env.LANG), [confined]: true };
+        } catch (cause) {
+          throw new AgentSandboxUnavailableError({ driver, reason: "failed", cause });
+        }
+      },
     };
-    const result = yield* runProbe({
-      command: launcher,
-      args: buildLinuxSandboxArgs({ ...sandboxArgs, args: [], probe: { blocked, decoy } }),
-      cwd: probeCopy,
-      env: probeEnv,
-    });
-    if (!result.success || result.output !== probeOk) return yield* unavailable(driver);
-
-    const version = yield* runProbe({
-      command: launcher,
-      args: buildLinuxSandboxArgs({
-        ...sandboxArgs,
-        copyRoot: probeCopy,
-        stateFolder: probeState,
-        writableState: [],
-        loopbackPort: undefined,
-        args: ["--version"],
-      }),
-      cwd: probeCopy,
-      env: probeEnv,
-    });
-    return {
-      version,
-      wrap: (process: AgentProcess) => ({
-        command: launcher,
-        args: buildLinuxSandboxArgs({ ...sandboxArgs, args: process.args }),
-        cwd: copyRoot,
-        env: environment(home, stateFolder, process.env),
-      }),
-    };
+    return { agent, version };
   });
 
-  const prepare = Effect.fn("AgentSandbox.prepare")(function* (
+  const open = Effect.fnUntraced(function* (
     input: AgentInstallation,
-    copyRoot?: string,
-    loopbackPort?: number,
+    purpose: Purpose,
+    project?: { readonly copyRoot: string; readonly loopbackPort: number },
   ) {
     const installation = yield* resolveInstallation(input);
-    const prepared = yield* setup(installation, copyRoot, loopbackPort).pipe(
-      Effect.mapError((cause) =>
-        cause._tag === "AgentSandboxUnavailableError" ? cause : unavailable(input.driver, cause),
-      ),
-    );
-    const reported = /(?:^|\s)(\d+\.\d+\.\d+[^\s]*)(?=\s|$)/.exec(prepared.version.output)?.[1];
-    if (!prepared.version.success || reported !== installation.version) {
+    if (purpose === "run" && !installation.signedIn) {
       return yield* new AgentSandboxUnavailableError({
         driver: input.driver,
-        reason: "agent_version_failed",
-        setupStep: `Confirm agent version ${installation.version} is installed and can start under confinement.`,
+        reason: "sign_in_needed",
       });
     }
-    return { installation, wrap: prepared.wrap };
+    return { installation, ...(yield* prepare(installation, purpose, project)) };
   });
 
-  const check = Effect.fn("AgentSandbox.check")((installation: AgentInstallation) =>
-    prepare(installation).pipe(Effect.asVoid, Effect.scoped),
+  const withError =
+    (driver: ProviderDriverKind) =>
+    <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      effect.pipe(
+        Effect.mapError((cause) => (isUnavailable(cause) ? cause : unavailable(driver, cause))),
+      );
+
+  const check = Effect.fn("AgentSandbox.check")((input: AgentInstallation) =>
+    open(input, "check").pipe(
+      Effect.map(({ installation, version }) => ({
+        version,
+        tested: installation.profile.testedVersions.includes(version),
+        signedIn: installation.signedIn,
+      })),
+      Effect.scoped,
+      withError(input.driver),
+    ),
   );
 
   const confine = Effect.fn("AgentSandbox.confine")(function* (
     input: Parameters<AgentSandbox["Service"]["confine"]>[0],
   ) {
+    const { driver } = input.installation;
     if (
       !Number.isInteger(input.loopbackPort) ||
       input.loopbackPort < 1024 ||
       input.loopbackPort > 65535
     ) {
       return yield* new AgentSandboxUnavailableError({
-        driver: input.installation.driver,
+        driver,
         reason: "failed",
         setupStep: "Start the agent's loopback MCP server on an unprivileged port.",
       });
     }
-    const { installation, wrap } = yield* prepare(
-      input.installation,
-      input.copyRoot,
-      input.loopbackPort,
-    );
-    const refusals = yield* Effect.acquireRelease(
-      Queue.sliding<RefusedCommand>(32),
-      Queue.shutdown,
-    );
-    const breach = yield* Deferred.make<never, AgentSandboxBreachError>();
-    return {
-      launch: (process: AgentProcess) => {
-        if (
-          ![
-            installation.executable,
-            installation.primaryInputPath,
-            installation.profile.programs[0],
-          ].includes(process.command)
-        ) {
-          throw new AgentSandboxUnavailableError({ driver: installation.driver, reason: "failed" });
-        }
-        return { ...wrap(process), [confined]: true };
-      },
-      refusals: Stream.fromQueue(refusals),
-      breach: Deferred.await(breach),
-      observe: (event) => {
-        const program = event.program.slice(0, 1024);
-        if (event.type === "refused") return Effect.asVoid(Queue.offer(refusals, { program }));
-        if (installation.programs.includes(event.program)) return Effect.void;
-        return Effect.asVoid(
-          Deferred.fail(
-            breach,
-            new AgentSandboxBreachError({
-              driver: installation.driver,
-              program,
-            }),
-          ),
-        );
-      },
-    } satisfies ConfinedAgent;
+    return (yield* open(input.installation, "run", input).pipe(withError(driver))).agent;
   });
 
-  return AgentSandbox.of({ check, confine });
+  const login = Effect.fn("AgentSandbox.login")((input: AgentInstallation) =>
+    open(input, "login").pipe(
+      Effect.map(({ agent }) => agent),
+      withError(input.driver),
+    ),
+  );
+
+  const forgetCopy = Effect.fn("AgentSandbox.forgetCopy")(
+    function* (copyRoot: string) {
+      if (!(yield* fileSystem.exists(agentsFolder))) return;
+      const key = copyKey(path.resolve(copyRoot));
+      for (const instance of yield* fileSystem.readDirectory(agentsFolder)) {
+        yield* fileSystem.remove(path.join(agentsFolder, instance, "sessions", key), {
+          recursive: true,
+          force: true,
+        });
+      }
+    },
+    Effect.catch((cause) =>
+      Effect.logWarning("Could not delete a pool copy's sessions", { cause }),
+    ),
+  );
+
+  return AgentSandbox.of({ check, confine, login, forgetCopy });
 });
 
 export const layer = Layer.effect(AgentSandbox, make);

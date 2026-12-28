@@ -1,0 +1,243 @@
+// oxlint-disable effecttsgo/node-builtin-import -- owns the scoped watcher and streams immutable pool blobs
+import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
+import * as Effect from "effect/Effect";
+import * as Deferred from "effect/Deferred";
+import * as Queue from "effect/Queue";
+import * as Semaphore from "effect/Semaphore";
+import {
+  MAX_POOL_BLOB_CHUNK_BYTES,
+  MAX_POOL_FILES_PER_MESSAGE,
+  type PoolContentHash,
+  type PoolFile,
+} from "@t3tools/contracts/agentPoolWire";
+import type { PoolRelativePath } from "@t3tools/contracts/agentPool";
+
+import {
+  closeEntry,
+  fileChunks,
+  hasCode,
+  isGitName,
+  isStagingName,
+  pacer,
+  poolPath,
+  type PoolTree,
+} from "./PoolFilesystem.ts";
+import type { BlobChunk, LeftOutReason, PoolSnapshot } from "./PoolSnapshot.ts";
+import type { ProjectSyncError } from "./ProjectSync.ts";
+import { PoolSessionEndedError } from "./PoolConnection.ts";
+
+type SyncError = ProjectSyncError | PoolSessionEndedError;
+type SyncOperation = Effect.Effect<void, SyncError>;
+
+export function* batches<A>(items: Iterable<A>, count = MAX_POOL_FILES_PER_MESSAGE) {
+  let batch: A[] = [];
+  for (const item of items) {
+    batch.push(item);
+    if (batch.length !== count) continue;
+    yield batch;
+    batch = [];
+  }
+  if (batch.length > 0) yield batch;
+}
+
+// Incoming handlers enqueue replies. They must return before a full outgoing window can drain.
+export const makeOutbox = Effect.fn("ProjectSync.outbox")(function* (
+  ended: Effect.Effect<PoolSessionEndedError>,
+) {
+  const queue = yield* Queue.unbounded<SyncOperation>();
+  const failed = yield* Deferred.make<never, SyncError>();
+  const fail = (error: SyncError) => Deferred.fail(failed, error).pipe(Effect.asVoid);
+  const failure = Deferred.await(failed);
+  yield* Effect.addFinalizer(() => fail(new PoolSessionEndedError({ reason: "ended" })));
+  yield* ended.pipe(Effect.flatMap(fail), Effect.forkScoped);
+  const offer = (work: SyncOperation) => Queue.offer(queue, work).pipe(Effect.asVoid);
+  yield* Queue.take(queue).pipe(
+    Effect.flatten,
+    Effect.forever,
+    Effect.catch(fail),
+    Effect.forkScoped,
+  );
+  const drain = Effect.fnUntraced(function* () {
+    const ticket = yield* Deferred.make<void>();
+    yield* offer(Deferred.succeed(ticket, undefined).pipe(Effect.asVoid));
+    yield* Effect.raceFirst(Deferred.await(ticket), failure);
+  });
+  /** Nothing may be applied once something was refused, though more is on its way. */
+  const open = Effect.suspend(() => (Deferred.isDoneUnsafe(failed) ? failure : Effect.void));
+  return { offer, drain, fail, failure, open };
+});
+
+export const makeSender = <Message>(
+  snapshot: PoolSnapshot,
+  send: (message: Message | BlobChunk) => Effect.Effect<void, PoolSessionEndedError>,
+  io: <A>(work: (signal: AbortSignal) => Promise<A>) => Effect.Effect<A, ProjectSyncError>,
+) => {
+  const sent = new Set<PoolContentHash>();
+  const sendBlob = Effect.fnUntraced(function* (hash: PoolContentHash, force = false) {
+    if (!force && sent.has(hash)) return;
+    const blob = snapshot.blobs.path(hash);
+    const { size } = yield* io(() => NodeFSP.stat(blob));
+    if (size === 0)
+      yield* send({ type: "blob_chunk", hash, size, offset: 0, bytes: new Uint8Array() });
+    else {
+      const chunks = fileChunks(blob, MAX_POOL_BLOB_CHUNK_BYTES);
+      yield* Effect.acquireUseRelease(
+        Effect.succeed(chunks),
+        Effect.fnUntraced(function* (chunks) {
+          let offset = 0;
+          while (true) {
+            const chunk = yield* io(() => chunks.next());
+            if (chunk.done) return;
+            yield* send({ type: "blob_chunk", hash, size, offset, bytes: chunk.value });
+            offset += chunk.value.length;
+          }
+        }),
+        (chunks) => Effect.promise(() => chunks.return(undefined)),
+      );
+    }
+    sent.add(hash);
+  });
+  const withFiles = Effect.fnUntraced(function* (
+    message: Message,
+    files: Iterable<PoolFile | null>,
+  ) {
+    for (const file of files) if (file?.type === "file") yield* sendBlob(file.hash);
+    yield* send(message);
+  });
+  return { sendBlob, withFiles };
+};
+
+export const syncLock = Semaphore.make(1);
+
+export async function* walk(
+  tree: PoolTree,
+  root?: PoolRelativePath,
+  options: {
+    readonly signal?: AbortSignal;
+    readonly pace?: () => Promise<void>;
+    readonly leaveOut?: (path: PoolRelativePath, reason: LeftOutReason) => void;
+  } = {},
+): AsyncGenerator<PoolRelativePath> {
+  const pace = options.pace ?? pacer(options.signal);
+  const path = root ?? "";
+  const names = tree.list(path);
+  while (true) {
+    await pace();
+    let name: string;
+    try {
+      const next = names.next();
+      if (next.done) return;
+      name = next.value;
+    } catch (error) {
+      if (!root || !hasCode(error, "EACCES", "EPERM")) throw error;
+      options.leaveOut?.(root, "unreadable");
+      return;
+    }
+    const child = poolPath(path ? `${path}/${name}` : name);
+    const node = tree.entry(child);
+    closeEntry(node);
+    if (node?.kind === "directory") yield* walk(tree, child, { ...options, pace });
+    else if (node?.kind === "special")
+      options.leaveOut?.(child, node.unreadable ? "unreadable" : "not_a_file");
+    else if (node) yield child;
+  }
+}
+
+const MAX_CHANGED_PATHS = 200;
+
+/** What the watcher saw since the last scan, or that it can't say and everything is to be read. */
+class ChangedPaths {
+  #paths = new Set<string>();
+  #all = false;
+  readonly wake: Queue.Queue<void>;
+  /** Paths whose changes don't matter until the next turn: ignored folders, such as logs. */
+  readonly quiet = new Set<string>();
+
+  constructor(wake: Queue.Queue<void>) {
+    this.wake = wake;
+  }
+
+  add(name: string | null) {
+    if (name !== null) {
+      for (const part of name.split("/")) if (isGitName(part) || isStagingName(part)) return;
+      if (this.quiet.size > 0) {
+        for (let end = name.length; end > 0; end = name.lastIndexOf("/", end - 1))
+          if (this.quiet.has(name.slice(0, end))) return;
+      }
+    }
+    // The paths kept after an overflow still show which ignored folder caused it.
+    if (name === null || this.#paths.size >= MAX_CHANGED_PATHS) this.#all = true;
+    else this.#paths.add(name);
+    Queue.offerUnsafe(this.wake, undefined);
+  }
+
+  take() {
+    const names = this.#paths;
+    const incomplete = this.#all;
+    this.#paths = new Set();
+    this.#all = false;
+    const paths = [...names].flatMap((path) => {
+      try {
+        return [poolPath(path)];
+      } catch {
+        return [];
+      }
+    });
+    return { paths, incomplete };
+  }
+}
+
+export const makeChangedPaths = Queue.sliding<void>(1).pipe(
+  Effect.map((wake) => new ChangedPaths(wake)),
+);
+
+/**
+ * Scans what the watcher names soon after it changes. The watcher can miss things, so everything
+ * is read again now and then, and always before a command and between turns.
+ */
+export const watchAttached = Effect.fn("ProjectSync.watchAttached")(function* (
+  root: string,
+  changes: ChangedPaths,
+  /** With `everything`, the paths are only some of what changed. */
+  scan: (
+    paths: ReadonlyArray<PoolRelativePath>,
+    everything: boolean,
+  ) => Effect.Effect<ReadonlyArray<PoolRelativePath>, SyncError>,
+  fail: (error: SyncError) => Effect.Effect<void>,
+) {
+  let healthy = false;
+  yield* Effect.acquireRelease(
+    Effect.sync(() => {
+      try {
+        const observer = NodeFS.watch(
+          root,
+          { recursive: true, persistent: false },
+          (_event, name) => changes.add(name),
+        );
+        healthy = true;
+        observer.on("error", () => {
+          healthy = false;
+          observer.close();
+          changes.add(null);
+        });
+        return observer;
+      } catch {
+        return undefined;
+      }
+    }),
+    (observer) => Effect.sync(() => observer?.close()),
+  );
+  let again: ReadonlyArray<PoolRelativePath> = [];
+  yield* Effect.gen(function* () {
+    const woken = yield* Queue.take(changes.wake).pipe(
+      Effect.timeoutOption(again.length > 0 ? "2 seconds" : healthy ? "1 minute" : "20 seconds"),
+    );
+    if (woken._tag === "Some") yield* Effect.sleep("80 millis");
+    yield* Queue.clear(changes.wake);
+    const { paths, incomplete } = changes.take();
+    const overdue = woken._tag === "None" && again.length === 0;
+    again = yield* scan([...paths, ...again], incomplete || overdue);
+  }).pipe(Effect.forever, Effect.catch(fail), Effect.forkScoped);
+});
+export type { ChangedPaths };

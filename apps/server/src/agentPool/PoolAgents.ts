@@ -12,7 +12,10 @@ import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type { McpProviderSessions } from "@t3tools/provider-core/server/McpProviderSessions";
 import type * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import type { ModelCatalog } from "@t3tools/provider-core/server/ModelCatalog";
-import type { ProviderAdapter } from "@t3tools/provider-core/server/ProviderAdapter";
+import type {
+  ProviderAdapter,
+  ProviderAdapterError,
+} from "@t3tools/provider-core/server/ProviderAdapter";
 import type { ProviderContinuationRequest } from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import type { ProviderEventLoggers } from "@t3tools/provider-core/server/ProviderEventLoggers";
 import type { PtyAdapter } from "@t3tools/shared/PtyAdapter";
@@ -118,6 +121,8 @@ export interface PoolAgent {
   ) => Effect.Effect<ProviderAuthController, never, PoolSignInEnv | Scope.Scope>;
   /** Whether a failed turn says that the sign-in no longer works. */
   readonly isSignedOut: (failure: OrchestrationV2ProviderFailure) => boolean;
+  /** For an agent that checks its sign-in before a turn, where only a call can fail. */
+  readonly refusedSignIn?: (error: ProviderAdapterError) => boolean;
   /** False gives it the pool's own tools for reading and searching the copy. */
   readonly readsFiles: boolean;
   readonly probe?: (

@@ -1128,6 +1128,8 @@ const layerMakeRoutes = Layer.mergeAll(
     Layer.provide(PoolAgentHost.layer),
     Layer.provide(CopyFileTools.layer),
     Layer.provide(IdAllocator.layer),
+    // A pooled Grok Build adapter asks its host where attachments are.
+    Layer.provide(ProviderHostLive.layer),
   ),
 ).pipe(
   Layer.provide(PoolLogins.layer),

@@ -117,6 +117,13 @@ export const agent: PoolAgent = {
   command: () => process.execPath,
   signIn,
   isSignedOut: ({ message }) => /api key|unauthenticated|authenticat/iu.test(message),
+  // Opening its thread exchanges the key, so an expired one fails there, before any turn.
+  refusedSignIn: (error) => {
+    for (let cause: unknown = error; cause instanceof Error; cause = cause.cause) {
+      if (cause.name === "AuthenticationError") return true;
+    }
+    return false;
+  },
   // Its own list and search tools start ripgrep, which the sandbox refuses.
   readsFiles: false,
   start: (input) =>

@@ -94,6 +94,15 @@ export function EnvironmentScreen() {
             navigation.push("Access");
           }}
         />
+        <GroupedRow
+          icon="square.grid.2x2"
+          title={m(msg("Agent pool"))}
+          chevron
+          onPress={() => {
+            selectOnlySettingsEnvironment(environmentId);
+            navigation.push("AgentPool", { environmentId });
+          }}
+        />
       </GroupedSection>
       {connected ? <SharedThreadsSection environmentId={environmentId} /> : null}
       {outdated ? (

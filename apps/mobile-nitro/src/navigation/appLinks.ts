@@ -107,6 +107,15 @@ export type SettingsLinkScreen =
         keyof SettingsRoutes,
         | "Environment"
         | "AccessPermissions"
+        | "AgentPoolJoin"
+        | "AgentPoolShare"
+        | "AgentPoolSetup"
+        | "AgentPoolInstructions"
+        | "AgentPoolSkill"
+        | "AgentPoolMcp"
+        | "AgentPoolSecret"
+        | "AgentPoolApprove"
+        | "AgentPoolIgnoredFilesSettings"
         | "AccessClient"
         | "PairingLink"
         | "AddEnvironment"
@@ -161,6 +170,7 @@ const SETTINGS_PAGES: Readonly<Record<string, SettingsLinkScreen>> = {
   "": { name: "Settings" },
   environments: { name: "Environments" },
   access: { name: "Access" },
+  pool: { name: "AgentPool" },
   "environment-new": { name: "AddEnvironment" },
   notifications: { name: "Notifications" },
   appearance: { name: "Appearance" },

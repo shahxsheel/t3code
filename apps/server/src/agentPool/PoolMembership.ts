@@ -11,6 +11,7 @@ import {
   type PoolSetupEdit,
   PoolSetupEntry,
   type PoolSharedModel,
+  type PoolTask,
   type PoolTaskLimit,
   PoolState,
   PoolStatus,
@@ -226,6 +227,10 @@ export class PoolMembership extends Context.Service<
       models: ReadonlyArray<PoolSharedModel>,
       taskLimits?: ReadonlyArray<PoolTaskLimit>,
     ) => Effect.Effect<void, PoolNotJoinedError | PoolStorageError>;
+    /** Only writes it. What runs when the pool is turned off is stopped by the caller. */
+    readonly setEnabled: (
+      enabled: boolean,
+    ) => Effect.Effect<void, PoolNotJoinedError | PoolStorageError>;
     readonly setup: Effect.Effect<ReadonlyArray<PoolSetupEntry>, PoolNotJoinedError>;
     /** Keeps on this machine every MCP value the user didn't mark safe, and shares only its name. */
     readonly editSetup: (
@@ -309,6 +314,11 @@ export class PoolMembership extends Context.Service<
       readonly agents?: ReadonlyArray<PoolSharedAgent>;
     }) => Effect.Effect<void>;
     readonly reportShareableAgents: (agents: PoolStatus["shareableAgents"]) => Effect.Effect<void>;
+    /** What `PoolTasks` holds, for this machine's clients. */
+    readonly reportTasks: (input: {
+      readonly tasks: ReadonlyArray<PoolTask>;
+      readonly pendingChange: PoolStatus["pendingChange"];
+    }) => Effect.Effect<void>;
     readonly peerAgent: (
       hostedOn: ProviderInstanceHostedOn,
     ) => Effect.Effect<Option.Option<PeerAgent>>;
@@ -367,6 +377,8 @@ interface View {
   /** The members with a socket, and whether it is encrypted. */
   readonly online: ReadonlyMap<EnvironmentId, boolean>;
   readonly shareable: PoolStatus["shareableAgents"];
+  readonly tasks: PoolStatus["tasks"];
+  readonly pendingChange: PoolStatus["pendingChange"];
   readonly missingSecrets: ReadonlyArray<PoolSecretRef>;
   /** The provider instance of each agent other members share. */
   readonly instances: ReadonlyMap<ProviderInstanceId, ProviderInstanceHostedOn>;
@@ -392,6 +404,8 @@ const EMPTY: View = {
   unapproved: [],
   online: new Map(),
   shareable: [],
+  tasks: [],
+  pendingChange: null,
   missingSecrets: [],
   instances: new Map(),
 };
@@ -1028,8 +1042,8 @@ const make = Effect.gen(function* () {
     ),
     shareableAgents: current.shareable,
     taskLimits: activeMember(current.state, self)?.taskLimits ?? [],
-    tasks: [],
-    pendingChange: null,
+    tasks: current.tasks,
+    pendingChange: current.pendingChange,
     formerAgents: [],
     hasAddress: (activeMember(current.state, self)?.urls.length ?? 0) > 0,
     setupRevision: (current.state?.setup ?? [])
@@ -1141,6 +1155,9 @@ const make = Effect.gen(function* () {
         });
       },
     ),
+    setEnabled: Effect.fn("PoolMembership.setEnabled")(function* (enabled) {
+      yield* editMember(self, { off: !enabled });
+    }),
     setup: joined.pipe(Effect.map(({ state }) => state.setup)),
     editSetup,
     saveSecret,
@@ -1173,6 +1190,9 @@ const make = Effect.gen(function* () {
     reportPeer,
     reportShareableAgents: Effect.fn("PoolMembership.reportShareableAgents")(function* (shareable) {
       yield* SubscriptionRef.update(view, (current) => ({ ...current, shareable }));
+    }),
+    reportTasks: Effect.fn("PoolMembership.reportTasks")(function* (held) {
+      yield* SubscriptionRef.update(view, (current) => ({ ...current, ...held }));
     }),
     peerAgent: Effect.fn("PoolMembership.peerAgent")(function* (hostedOn) {
       return Option.fromNullOr(peerAgentIn(yield* SubscriptionRef.get(view), hostedOn));

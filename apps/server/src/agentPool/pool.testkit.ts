@@ -23,8 +23,12 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { descriptorOf } from "../peer/PeerLinks.testkit.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as NodePtyAdapter from "../terminal/NodePtyAdapter.ts";
+import * as AgentSandbox from "./AgentSandbox.ts";
 import * as PoolConnection from "./PoolConnection.ts";
+import * as PoolLogins from "./PoolLogins.ts";
 import * as PoolMembership from "./PoolMembership.ts";
+import * as PoolTasks from "./PoolTasks.ts";
 
 /** The network in front of one machine: it can drop every connection at once, or go away. */
 const makeNetwork = Effect.gen(function* () {
@@ -84,7 +88,9 @@ export const startMachine = (
     const descriptor = descriptorOf(name, name);
     const ownEndpoints = () =>
       network.addresses.map((httpBaseUrl) => ({ kind: "lan" as const, httpBaseUrl }));
-    const layerMachine = PoolConnection.layer.pipe(
+    const layerMachine = Layer.merge(PoolConnection.layer, PoolTasks.layer).pipe(
+      Layer.provide(PoolLogins.layer),
+      Layer.provide(AgentSandbox.layer),
       Layer.provideMerge(PoolMembership.layer),
       Layer.provideMerge(EnvironmentKeys.layer),
       Layer.provideMerge(ServerSecretStore.layer),
@@ -123,6 +129,7 @@ export const startMachine = (
       Layer.provideMerge(
         Layer.mergeAll(
           FetchHttpClient.layer,
+          NodePtyAdapter.layer.pipe(Layer.provide(NodeServices.layer)),
           NodeServices.layer,
           NodeCrypto.layer,
           Layer.succeed(
@@ -154,6 +161,7 @@ export const startMachine = (
         ),
       membership: Context.get(services, PoolMembership.PoolMembership),
       connection: Context.get(services, PoolConnection.PoolConnection),
+      tasks: Context.get(services, PoolTasks.PoolTasks),
       settings: Context.get(services, ServerSettings.ServerSettingsService),
       services,
       network,

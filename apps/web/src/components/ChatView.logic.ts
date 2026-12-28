@@ -37,6 +37,7 @@ import {
   isProviderDriverKind,
   ProviderDriverKind,
   type ProviderInstanceId,
+  isPooledInstanceId,
 } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ThreadLinkedPullRequest } from "@t3tools/contracts/threadPullRequest";
@@ -594,19 +595,27 @@ export function resolveComposerProviderSelection(input: {
       (!lockedContinuationGroupKey || entry.continuationGroupKey === lockedContinuationGroupKey) &&
       (!requiresExactInstance || entry.instanceId === input.lockedInstanceId),
   );
-  const selectedProviderEntry =
-    input.candidateInstanceIds
-      .map((candidate) =>
-        compatibleEntries.find(
-          (entry) => entry.instanceId === candidate && entry.enabled && entry.isAvailable,
-        ),
-      )
-      .find((entry) => entry !== undefined) ??
-    resolveSelectableProviderInstanceEntry(
-      compatibleEntries.filter((entry) => entry.driverKind === requestedDriverKind),
-      undefined,
-    ) ??
-    resolveSelectableProviderInstanceEntry(compatibleEntries, undefined);
+  // Another machine's agent that went away stays picked. Only the user picks a different one.
+  const holdsPick =
+    requestedInstanceId != null &&
+    isPooledInstanceId(requestedInstanceId) &&
+    !input.entries.some(
+      (entry) => entry.instanceId === requestedInstanceId && entry.enabled && entry.isAvailable,
+    );
+  const selectedProviderEntry = holdsPick
+    ? undefined
+    : (input.candidateInstanceIds
+        .map((candidate) =>
+          compatibleEntries.find(
+            (entry) => entry.instanceId === candidate && entry.enabled && entry.isAvailable,
+          ),
+        )
+        .find((entry) => entry !== undefined) ??
+      resolveSelectableProviderInstanceEntry(
+        compatibleEntries.filter((entry) => entry.driverKind === requestedDriverKind),
+        undefined,
+      ) ??
+      resolveSelectableProviderInstanceEntry(compatibleEntries, undefined));
   const unavailableProviderInstanceId = selectedProviderEntry
     ? undefined
     : input.lockedProvider

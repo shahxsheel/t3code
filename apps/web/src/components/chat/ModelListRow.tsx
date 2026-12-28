@@ -22,6 +22,10 @@ export const ModelListRow = memo(function ModelListRow(props: {
   driverKind: ProviderDriverKind;
   providerDisplayName: string;
   providerAccentColor?: string | undefined;
+  /** Set for another machine's model, which the row always names. */
+  machineLabel?: string | undefined;
+  /** That machine is about to stop sharing it. */
+  ending?: boolean;
   acpRegistryAgentId?: string | undefined;
   acpRegistryIconUrl?: string | undefined;
   isFavorite: boolean;
@@ -86,6 +90,15 @@ export const ModelListRow = memo(function ModelListRow(props: {
             {/* The logo is decorative, so name the provider for screen readers. */}
             <span className="sr-only">, {props.providerDisplayName}</span>
           </div>
+          {props.machineLabel ? (
+            // Screen readers already hear it in the provider name.
+            <bdi
+              aria-hidden="true"
+              className="max-w-28 shrink-0 truncate text-xs text-muted-foreground"
+            >
+              {props.machineLabel}
+            </bdi>
+          ) : null}
           {props.isSelected ? <CheckIcon className="size-3.5 shrink-0" aria-hidden="true" /> : null}
           {props.subProvider ? (
             <span className="min-w-0 shrink truncate text-xs text-muted-foreground/70">
@@ -99,6 +112,11 @@ export const ModelListRow = memo(function ModelListRow(props: {
             >
               {gt({ context: "badge on a newly added model" })`New`}
             </span>
+          ) : null}
+          {props.ending ? (
+            <Badge variant="outline" size="sm">
+              <T context="badge on a model about to be taken away">Ending</T>
+            </Badge>
           ) : null}
           {props.unavailable ? (
             <Badge variant="outline" size="sm">

@@ -41,6 +41,8 @@ export function ThreadCommandSubtitle(props: {
   isCurrent: boolean;
   driverKind?: ProviderDriverKind | null;
   providerDisplayName?: string | null;
+  /** Set when the thread's agent is another machine's. */
+  providerMachineLabel?: string | undefined;
   acpRegistryAgentId?: string | undefined;
   acpRegistryIconUrl?: string | undefined;
   variant?: ThreadCommandSubtitleVariant;
@@ -103,6 +105,9 @@ export function ThreadCommandSubtitle(props: {
             acpRegistryIconUrl={props.acpRegistryIconUrl}
             iconClassName="size-3 shrink-0 opacity-70"
           />
+          {props.providerMachineLabel ? (
+            <bdi className="max-w-28 shrink-0 truncate">{props.providerMachineLabel}</bdi>
+          ) : null}
         </>
       ) : null}
 

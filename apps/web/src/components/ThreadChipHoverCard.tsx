@@ -1,3 +1,4 @@
+import { withMachineLabel } from "@t3tools/client-runtime/agent-pool";
 import { useAtomValue } from "@effect/atom-react";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import {
@@ -99,7 +100,9 @@ export function ThreadChipHoverCard(props: {
             acpRegistryIconUrl={provider.iconUrl}
             iconClassName="size-3 shrink-0 opacity-60"
           />
-          <div className="min-w-0 truncate text-foreground/75">{modelLabel}</div>
+          <div className="min-w-0 truncate text-foreground/75">
+            {withMachineLabel(modelLabel, provider)}
+          </div>
         </div>
       ) : null}
       {props.unreadable ? (

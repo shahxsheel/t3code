@@ -185,6 +185,7 @@ export type SidebarProviderEntry = Pick<
   | "instanceId"
   | "driverKind"
   | "brandDriverKind"
+  | "machineLabel"
   | "enabled"
   | "displayName"
   | "accentColor"
@@ -301,8 +302,18 @@ export function SidebarProviderStack(props: {
       iconClassName="opacity-60"
     />
   );
+  const machine = currentEntry.machineLabel ? (
+    <bdi className="ml-1 max-w-20 truncate text-2xs text-muted-foreground">
+      {currentEntry.machineLabel}
+    </bdi>
+  ) : null;
   if (stack.length === 1) {
-    return <span className="inline-flex shrink-0 items-center">{current}</span>;
+    return (
+      <span className="inline-flex shrink-0 items-center">
+        {current}
+        {machine}
+      </span>
+    );
   }
   return (
     <span className="inline-flex shrink-0 items-center">
@@ -324,6 +335,7 @@ export function SidebarProviderStack(props: {
         );
       })}
       {current}
+      {machine}
     </span>
   );
 }
@@ -455,7 +467,7 @@ function SidebarThreadTooltip({
               iconClassName="size-3 shrink-0 opacity-60"
             />
             <div className="min-w-0 truncate text-foreground/75">
-              {showInstanceBadge && providerEntry
+              {providerEntry && (showInstanceBadge || providerEntry.machineLabel)
                 ? `${modelLabel} · ${providerEntry.displayName}`
                 : modelLabel}
             </div>

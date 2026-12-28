@@ -94,7 +94,9 @@ export function useComposerResume(input: ComposerResumeInput) {
       isRevertingCheckpoint ||
       threadDetailLoading ||
       activeEnvironmentUnavailable ||
-      sendInFlightRef.current
+      sendInFlightRef.current ||
+      // Resuming a turn sends with the picked model, which may be gone.
+      (resumableRunId !== null && composerRef.current?.getSendContext().poolPickBlocked)
     ) {
       return;
     }

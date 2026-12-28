@@ -1,3 +1,4 @@
+import { withMachineLabel } from "@t3tools/client-runtime/agent-pool";
 import {
   POOL_CONTINUE_MESSAGE,
   poolContinueOffer,
@@ -2203,9 +2204,12 @@ export default function ChatView(props: ChatViewProps) {
   const providerSubagentCatalogModel = providerSubagentModels.find(
     (model) => model.slug === providerSubagentModelSlug,
   );
-  const providerSubagentModelLabel = providerSubagentCatalogModel
-    ? getTriggerDisplayModelName(providerSubagentCatalogModel, selectedProviderEntry?.driverKind)
-    : formatModelSlugName(activeThread?.modelSelection.model ?? "");
+  const providerSubagentModelLabel = withMachineLabel(
+    providerSubagentCatalogModel
+      ? getTriggerDisplayModelName(providerSubagentCatalogModel, selectedProviderEntry?.driverKind)
+      : formatModelSlugName(activeThread?.modelSelection.model ?? ""),
+    selectedProviderEntry?.snapshot,
+  );
   const providerSubagentEffortLabel =
     activeThread === undefined
       ? null

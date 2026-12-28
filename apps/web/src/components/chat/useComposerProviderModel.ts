@@ -67,6 +67,20 @@ export function useComposerProviderModel(
     lockedProvider,
     lockedInstanceId,
   });
+  const draftApplies = draftModelSelectionApplies(draftModelState, threadStarted);
+  const { requestedInstanceId } = selection;
+  // What was asked for, before any fallback to a model that is still there.
+  const requestedPick =
+    requestedInstanceId == null
+      ? null
+      : ((draftApplies
+          ? draftModelState.modelSelectionByProvider[requestedInstanceId]
+          : undefined) ??
+        [threadModelSelection, projectModelSelection].find(
+          (held) => held?.instanceId === requestedInstanceId,
+        ) ??
+        null);
+  const requestedModel = requestedPick?.model ?? "";
   const selectedInstanceId =
     selection.selectedProviderEntry?.instanceId ?? NO_PROVIDER_MODEL_SELECTION.instanceId;
   const selectedProvider: ProviderDriverKind =
@@ -93,6 +107,7 @@ export function useComposerProviderModel(
   return {
     providerInstanceEntries,
     ...selection,
+    requestedModel,
     selectedInstanceId,
     selectedProvider,
     selectedProviderModels,

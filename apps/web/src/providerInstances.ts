@@ -36,6 +36,8 @@ export interface ProviderInstanceEntry {
   readonly driverKind: ProviderDriverKind;
   /** Whose logo to show, where it isn't the driver's own. */
   readonly brandDriverKind?: ProviderDriverKind | undefined;
+  /** The machine of an agent that runs on another one. */
+  readonly machineLabel?: string | undefined;
   readonly displayName: string;
   readonly accentColor?: string | undefined;
   readonly acpRegistryAgentId?: string | undefined;
@@ -88,7 +90,9 @@ export function deriveProviderInstanceEntries(
     return {
       instanceId,
       driverKind,
-      ...(snapshot.hostedOn ? { brandDriverKind: snapshot.hostedOn.driver } : {}),
+      ...(snapshot.hostedOn
+        ? { brandDriverKind: snapshot.hostedOn.driver, machineLabel: snapshot.hostedOn.label }
+        : {}),
       displayName: resolveProviderInstanceDisplayName(snapshot),
       accentColor: normalizeProviderAccentColor(snapshot.accentColor),
       ...(driverKind === "acpRegistry" && snapshot.iconUrl

@@ -74,10 +74,13 @@ const ModelPickerSidebarItem = memo(function ModelPickerSidebarItem(props: {
       ? (props.getDisabledInstanceTooltip?.(props.entry) ?? props.entry.displayName)
       : props.entry.displayName;
 
+  const machine = props.entry.snapshot.hostedOn?.label;
+
   const button = (
     <Toolbar.Button
       className={cn(
         RAIL_BUTTON_CLASS_NAME,
+        machine && "aspect-auto flex-col gap-1 px-0.5 py-1.5",
         isDisabled && "opacity-50 cursor-not-allowed hover:bg-transparent",
       )}
       data-provider-accent-color={props.entry.accentColor}
@@ -118,6 +121,11 @@ const ModelPickerSidebarItem = memo(function ModelPickerSidebarItem(props: {
               : "color-mix(in oklab, var(--muted) 30%, transparent)"
         }
       />
+      {machine ? (
+        <bdi className="block w-full truncate text-center text-3xs leading-none text-muted-foreground">
+          {machine}
+        </bdi>
+      ) : null}
     </Toolbar.Button>
   );
 
@@ -181,7 +189,11 @@ export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
 
   return (
     <Toolbar.Root
-      className="flex w-11 shrink-0 flex-col overflow-hidden bg-muted/30"
+      className={cn(
+        "flex shrink-0 flex-col overflow-hidden bg-muted/30",
+        // Room to name a machine under its agent's logo.
+        props.instanceEntries.some((entry) => entry.snapshot.hostedOn) ? "w-16" : "w-11",
+      )}
       data-model-picker-sidebar="true"
       aria-label={m(msg("Providers"))}
       orientation="vertical"

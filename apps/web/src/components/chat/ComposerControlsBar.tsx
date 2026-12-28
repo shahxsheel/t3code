@@ -1,3 +1,4 @@
+import type { PoolPickProblem } from "@t3tools/client-runtime/agent-pool";
 import type { ChatComposerProps } from "./ChatComposer";
 import type { PromptUltrathink } from "./TraitsPicker";
 import type { ProviderInstanceEntry } from "../../providerInstances";
@@ -65,6 +66,8 @@ export function ComposerControlsBar(props: {
   showProviderUnavailable: boolean;
   /** Nothing is selected until the user picks another machine's agent. */
   needsModelPick: boolean;
+  /** The picked model of another machine that can't be used, if any. */
+  pickProblem: PoolPickProblem | null;
   providerSetupInstanceId: ProviderInstanceId | undefined;
   onOpenProviderSetup: ChatComposerProps["onOpenProviderSetup"];
   onAddProvider: (() => void) | undefined;
@@ -111,6 +114,7 @@ export function ComposerControlsBar(props: {
     iconOnlyBlockCount,
     showProviderUnavailable,
     needsModelPick,
+    pickProblem,
     providerSetupInstanceId,
     onOpenProviderSetup,
     onAddProvider,
@@ -199,20 +203,21 @@ export function ComposerControlsBar(props: {
       multipleModelsEnabled={multipleModelsEnabled && !needsModelPick}
       multipleModelSelections={multipleModelSelections}
       {...(needsModelPick ? { triggerLabel: gt`Pick a model` } : {})}
+      {...(pickProblem === null ? {} : { pickProblem })}
       onMultipleModelSelectionsChange={onMultipleModelSelectionsChange}
       selectedModelSelection={selectedModelSelection}
       onProviderModelSelect={onProviderModelSelect}
       activeInstanceId={
         providerCatalogPending
           ? (activeThreadModelSelection?.instanceId ?? selectedInstanceId)
-          : selectedInstanceId
+          : (pickProblem?.instanceId ?? selectedInstanceId)
       }
       model={
         providerCatalogPending
           ? (activeThreadModelSelection?.model ?? selectedModelForPickerWithCustomFallback)
           : needsModelPick
             ? ""
-            : selectedModelForPickerWithCustomFallback
+            : (pickProblem?.model ?? selectedModelForPickerWithCustomFallback)
       }
       lockedProvider={lockedProvider}
       lockedContinuationGroupKey={lockedContinuationGroupKey}

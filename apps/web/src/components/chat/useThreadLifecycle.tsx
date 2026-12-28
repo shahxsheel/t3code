@@ -612,7 +612,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
   ) => {
     if (!activeThread || !clientSettingsHydrated || sendInFlightRef.current) return;
     const context = composerRef.current?.getSendContext();
-    if (!context?.providerAvailable) return;
+    if (!context?.providerAvailable || context.steerOnlyReason !== null) return;
 
     const threadId = activeThread.id;
     const messageId = newMessageId();

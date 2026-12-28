@@ -1,3 +1,7 @@
+// oxlint-disable effecttsgo/node-builtin-import -- links have to be followed the way the system does it.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+
 const mapStrings = (value: unknown, map: (text: string) => string): unknown => {
   if (typeof value === "string") return map(value);
   if (Array.isArray(value)) return value.map((item) => mapStrings(item, map));
@@ -35,6 +39,37 @@ const spellings = (folder: string) => {
 const dashed = (folder: string) => folder.replace(/[^a-zA-Z0-9]/gu, "-");
 
 const isInside = (path: string, folder: string) => path === folder || path.startsWith(`${folder}/`);
+
+/**
+ * Whether writing to `path` stays inside `folders` once the links on the way are followed. What
+ * can't be followed, such as a link to nothing, counts as outside.
+ */
+export const landsInside = (path: string, folders: ReadonlyArray<string>) => {
+  // `..` and a slash at the end can make two spellings of one path, or name another file.
+  if (!NodePath.isAbsolute(path) || NodePath.normalize(path) !== path || path.endsWith("/")) {
+    return false;
+  }
+  try {
+    // A temporary folder goes with its process.
+    const roots = folders
+      .filter((folder) => NodeFS.existsSync(folder))
+      .map((folder) => NodeFS.realpathSync.native(folder));
+    const lands = (target: string) => {
+      const missing: Array<string> = [];
+      let existing = target;
+      while (NodeFS.lstatSync(existing, { throwIfNoEntry: false }) === undefined) {
+        missing.unshift(NodePath.basename(existing));
+        existing = NodePath.dirname(existing);
+      }
+      const real = NodePath.join(NodeFS.realpathSync.native(existing), ...missing);
+      return roots.some((root) => isInside(real, root));
+    };
+    // The file itself can be a link: deleting one changes its folder, writing follows it.
+    return lands(path) && lands(NodePath.dirname(path));
+  } catch {
+    return false;
+  }
+};
 
 /** A path inside a JSON string can have its slashes escaped, once or twice. */
 const pattern = (folder: string) =>

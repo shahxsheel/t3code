@@ -291,7 +291,7 @@ const make = Effect.gen(function* () {
             Effect.provideService(CopyFileTools.CopyFileTools, files),
           );
       const server = yield* makePoolToolServer({
-        tools: [...runTools, ...fileTools],
+        tools: [...runTools, ...fileTools, ...(agent.tools ?? [])],
         forward: (name, client, message) =>
           session.send({
             type: "mcp",

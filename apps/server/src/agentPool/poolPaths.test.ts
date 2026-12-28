@@ -1,6 +1,11 @@
+// oxlint-disable effecttsgo/node-builtin-import -- the check follows real links.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
 import { assert, it } from "@effect/vitest";
 
-import { makePoolPaths } from "./poolPaths.ts";
+import { landsInside, makePoolPaths } from "./poolPaths.ts";
 
 const folders = {
   state: ["/home/bo/.t3/userdata"],
@@ -73,4 +78,29 @@ it("holds back the start of a private folder, and answers to what was shown get 
   assert.deepEqual(paths.toCopy<Record<string, string>>({ "Delete /agent-private/x?": "yes" }), {
     "Delete /home/bo/x?": "yes",
   });
+});
+
+it("refuses a path that reaches outside the writable folders", () => {
+  const base = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-pool-paths-"));
+  try {
+    const copy = NodePath.join(base, "copy");
+    NodeFS.mkdirSync(NodePath.join(copy, "src"), { recursive: true });
+    NodeFS.writeFileSync(NodePath.join(base, "login"), "");
+    NodeFS.symlinkSync(base, NodePath.join(copy, "up"));
+    NodeFS.symlinkSync("../login", NodePath.join(copy, "login"));
+    NodeFS.symlinkSync("../gone", NodePath.join(copy, "dangling"));
+    NodeFS.symlinkSync("src", NodePath.join(copy, "alias"));
+    // A folder that's gone takes nothing with it.
+    const folders = [copy, NodePath.join(base, "gone-temporary")];
+    for (const path of ["src/a", "new/deep/a", "alias/a", "up/copy/a"]) {
+      assert.isTrue(landsInside(`${copy}/${path}`, folders), path);
+    }
+    for (const path of ["up/login", "login", "dangling", "up", "../login", "src/a/", "."]) {
+      assert.isFalse(landsInside(`${copy}/${path}`, folders), path);
+    }
+    assert.isFalse(landsInside("src/a", folders));
+    assert.isFalse(landsInside(NodePath.join(base, "login"), folders));
+  } finally {
+    NodeFS.rmSync(base, { recursive: true, force: true });
+  }
 });

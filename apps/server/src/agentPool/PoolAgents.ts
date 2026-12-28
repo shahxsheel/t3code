@@ -31,6 +31,7 @@ import type * as ServerSettings from "../serverSettings.ts";
 import type { ConfinedAgent, ConfinedProcess, ConfinedProjectAgent } from "./AgentSandbox.ts";
 import * as ClaudePoolAgent from "./agents/ClaudePoolAgent.ts";
 import * as CodexPoolAgent from "./agents/CodexPoolAgent.ts";
+import type { ProjectTool } from "./projectTools.ts";
 
 export type PoolAgentEnv =
   | ChildProcessSpawner.ChildProcessSpawner
@@ -117,6 +118,8 @@ export interface PoolAgent {
   readonly isSignedOut: (failure: OrchestrationV2ProviderFailure) => boolean;
   /** False gives it the pool's own tools for reading and searching the copy. */
   readonly readsFiles: boolean;
+  /** Tools of this machine that it needs besides the project's. */
+  readonly tools?: ReadonlyArray<ProjectTool>;
   readonly probe?: (
     executable: string,
     confined: ConfinedAgent,

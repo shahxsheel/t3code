@@ -11,6 +11,7 @@ import { codexRateLimitsToLimits } from "../../provider/codexUsageLimits.ts";
 import { makeCodexCliAuth } from "../../provider/CodexCliAuth.ts";
 import { AgentSandboxUnavailableError, type ConfinedAgent } from "../AgentSandbox.ts";
 import type { PoolAgent, PoolSignInInput } from "../PoolAgents.ts";
+import { patchCheckTool } from "./codexPatchHook.ts";
 import { makeConfinedSpawner } from "./confinedSpawner.ts";
 
 export const decodeCodexConfig = Schema.decodeUnknownOption(CodexSettings);
@@ -117,6 +118,7 @@ export const agent: PoolAgent = {
   probe,
   isSignedOut: ({ code, message }) => code === "unauthorized" || SIGNED_OUT.test(message),
   readsFiles: false,
+  tools: [patchCheckTool],
   start: (input) =>
     Effect.promise(() => import("./CodexPoolAdapter.ts")).pipe(
       Effect.flatMap(({ start }) => start(input)),

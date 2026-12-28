@@ -53,4 +53,20 @@ describe("saving a shared MCP server", () => {
 
     expect(server.safe).not.toContain("sk-1");
   });
+
+  it("keeps a secret value back when another field shares the same text", () => {
+    const { server } = poolMcpServer(
+      {
+        ...poolMcpDraft("docs", null),
+        command: "npx",
+        variables: [
+          { ...newVariableDraft(), name: "DB_USER", value: "admin", sensitive: false },
+          { ...newVariableDraft(), name: "DB_PASSWORD", value: "admin" },
+        ],
+      },
+      { saved: null, shareArguments: false },
+    );
+
+    expect(server.safe).not.toContain("admin");
+  });
 });

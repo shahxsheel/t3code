@@ -135,6 +135,12 @@ export function poolMcpServer(
   const kept = new Set(
     options.saved !== null && poolMcpSharesArguments(options.saved) ? [] : options.saved?.safe,
   );
+  // `safe` lists values, not places: one that is also a secret somewhere must not be in it.
+  const withheld = new Set(
+    draft.variables.flatMap((variable) =>
+      variable.sensitive && variable.value !== "" ? [variable.value] : [],
+    ),
+  );
   return {
     server: {
       ...server,
@@ -145,7 +151,7 @@ export function poolMcpServer(
           ),
           ...(options.shareArguments ? plain : plain.filter((part) => kept.has(part))),
         ]),
-      ],
+      ].filter((value) => !withheld.has(value)),
     },
     clientSecret: draft.kind === "http" && oauth.manual ? clientSecret : null,
   };

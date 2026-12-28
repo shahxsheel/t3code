@@ -1,6 +1,13 @@
-import { assert, it } from "@effect/vitest";
+// oxlint-disable effecttsgo/node-builtin-import -- the check follows real links.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
 
-import { makePoolPaths } from "./poolPaths.ts";
+import { assert, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+
+import { patchCheckTool } from "./agents/codexPatchHook.ts";
+import { landsInside, makePoolPaths } from "./poolPaths.ts";
 
 const folders = {
   state: ["/home/bo/.t3/userdata"],
@@ -74,3 +81,64 @@ it("holds back the start of a private folder, and answers to what was shown get 
     "Delete /home/bo/x?": "yes",
   });
 });
+
+it("refuses a path that reaches outside the writable folders", () => {
+  const base = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-pool-paths-"));
+  try {
+    const copy = NodePath.join(base, "copy");
+    NodeFS.mkdirSync(NodePath.join(copy, "src"), { recursive: true });
+    NodeFS.writeFileSync(NodePath.join(base, "login"), "");
+    NodeFS.symlinkSync(base, NodePath.join(copy, "up"));
+    NodeFS.symlinkSync("../login", NodePath.join(copy, "login"));
+    NodeFS.symlinkSync("../gone", NodePath.join(copy, "dangling"));
+    NodeFS.symlinkSync("src", NodePath.join(copy, "alias"));
+    NodeFS.symlinkSync("copy/src", NodePath.join(base, "into"));
+    // A folder that's gone takes nothing with it.
+    const folders = [copy, NodePath.join(base, "gone-temporary")];
+    for (const path of ["src/a", "new/deep/a", "alias/a", "up/copy/a"]) {
+      assert.isTrue(landsInside(`${copy}/${path}`, folders), path);
+    }
+    for (const path of ["up/login", "login", "dangling", "up", "../login", "src/a/", "."]) {
+      assert.isFalse(landsInside(`${copy}/${path}`, folders), path);
+    }
+    // Reaching inside by a way that isn't the folder's name.
+    assert.isFalse(landsInside(NodePath.join(base, "into/a"), folders));
+    assert.isFalse(landsInside("src/a", folders));
+    assert.isFalse(landsInside(NodePath.join(base, "login"), folders));
+  } finally {
+    NodeFS.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+// The hook's check, which has to hold when Codex applies a patch without asking.
+it.effect("refuses a patch whose files it can't place inside the project", () =>
+  Effect.gen(function* () {
+    const copy = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-pool-patch-"));
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => NodeFS.rmSync(copy, { recursive: true, force: true })),
+    );
+    const tool = patchCheckTool(new Set([copy]));
+    const check = (...lines: ReadonlyArray<string>) =>
+      tool.call({ patch: ["*** Begin Patch", ...lines, "*** End Patch"].join("\n"), cwd: copy });
+    // A header's own text inside an update is the file's.
+    for (const lines of [
+      ["*** Add File: a", "+x/"],
+      [`*** Update File: ${copy}/a`, "*** Move to: b", "@@", " *** Add File: /etc/x"],
+    ]) {
+      assert.equal(yield* check(...lines), "{}", lines.join());
+    }
+    for (const lines of [
+      ["*** Add File: ../x"],
+      ["\u0085*** Delete File: /etc/x "],
+      ["*** Update File: a", "*** Move to: /etc/x"],
+      // Codex would show this as one new file, and ask nothing about the move.
+      ["*** Update File: a", "*** Move to: b", `*** Add File: ${copy}/a/`],
+      ["*** Environment ID: other", "*** Add File: a"],
+      ["*** Rename File: a"],
+      [],
+    ]) {
+      assert.include(yield* check(...lines), "block", lines.join());
+    }
+    assert.include(yield* tool.call({ patch: "*** Add File: a" }), "block");
+  }),
+);

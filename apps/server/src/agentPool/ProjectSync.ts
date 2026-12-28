@@ -342,6 +342,20 @@ function answers(choice: PoolIgnoredFilesChoice | undefined) {
   };
 }
 
+/**
+ * A link that could lead out of the copy isn't made there: the agent's own tools follow links, and
+ * its machine checks where they point before writing, not while. Only leading `..` can be judged,
+ * since one after a name starts wherever that name leads.
+ */
+function leavesCopy(path: PoolRelativePath, target: string) {
+  if (NodePath.isAbsolute(target)) return true;
+  const up = /^(\.\.?(\/+|$))*/.exec(target)![0];
+  return (
+    up.split("/").filter((part) => part === "..").length >= path.split("/").length ||
+    target.slice(up.length).split("/").includes("..")
+  );
+}
+
 const openTree = Effect.fnUntraced(function* (root: string) {
   return yield* Effect.acquireRelease(
     io(async () => new PoolTree(await NodeFSP.realpath(root))),
@@ -873,6 +887,10 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
           ? null
           : previous
         : edited;
+    // Such a link is held back like a path that can't be written, and nothing replaces it.
+    const held = file?.type === "link" && leavesCopy(path, file.target);
+    const wanted = held ? null : file;
+    const settled: JournalEntry = held ? { path, file, blocked: true } : { path, file };
     // Whatever can't be replaced now is taken for the agent's edit, which the project judges.
     let entry: JournalEntry = { path, file, editBase: expected ?? null };
     for (let attempt = 0; attempt < 4; attempt++) {
@@ -887,16 +905,16 @@ const copySession = Effect.fn("ProjectSync.copySession")(function* (input: {
       }
       const local = inspected.success;
       const reconciled = yield* Effect.gen(function* () {
-        if (sameFile(local.file, file)) {
-          entry = { path, file };
+        if (sameFile(local.file, wanted)) {
+          entry = settled;
           return true;
         }
         if ((!ack && pending.has(path)) || !sameFile(local.file, expected)) return true;
-        const result = yield* io(() => snapshot.apply(path, local.entry, file, names), path).pipe(
+        const result = yield* io(() => snapshot.apply(path, local.entry, wanted, names), path).pipe(
           Effect.result,
         );
         if (result._tag === "Success") {
-          entry = { path, file };
+          entry = settled;
           return true;
         }
         if (result.failure.reason === "file_changed") return false;

@@ -88,6 +88,8 @@ model.
   [Codex](../../apps/server/src/agentPool/agents/CodexPoolAdapter.ts)). The saved sessions it writes
   are read by T3 only through
   [`savedSessions`](../../apps/server/src/agentPool/agents/savedSessions.ts). A new agent needs both.
+  The sandbox also has to let an agent reach its own login, so it doesn't keep that from the agent's
+  own file tools. A new agent's tools have to be checked against it, as Codex's patches are.
 - **Local MCP commands belong to one provider session.** Only its current credential can use its
   gateway routes. Worktrees of the same project share discovery replies on disk. Keep credentials,
   command arguments and environment settings out of those files.

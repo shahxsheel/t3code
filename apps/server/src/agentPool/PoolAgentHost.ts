@@ -290,8 +290,9 @@ const make = Effect.gen(function* () {
         : yield* makeFileTools(copy.root, setup, attachments.dir).pipe(
             Effect.provideService(CopyFileTools.CopyFileTools, files),
           );
+      const writable = new Set([copy.root]);
       const server = yield* makePoolToolServer({
-        tools: [...runTools, ...fileTools],
+        tools: [...runTools, ...fileTools, ...(agent.tools?.(writable) ?? [])],
         forward: (name, client, message) =>
           session.send({
             type: "mcp",
@@ -594,6 +595,8 @@ const make = Effect.gen(function* () {
             confined,
             setup,
             copyRoot: copy.root,
+            writable,
+            endSession: (detail) => session.end(ended("failed", detail)),
             readCopyFile: (name) =>
               files.read(copy.root, { path: PoolRelativePath.make(name) }).pipe(
                 Effect.map(({ text }) => text),

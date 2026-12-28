@@ -46,6 +46,7 @@ To change your answer, use **Files Git ignores** on the Agent pool page. Ignored
 ## Where the work happens
 
 - The agent edits a temporary copy of your project on the machine with the login. Its edits appear in your project as it works, and your changes reach its copy.
+- Symbolic links that point outside your project, or to a full path, aren't in the copy.
 - Commands, tests, and dev servers run on your project's machine.
 - If you and the agent change the same lines, yours stay. The thread keeps the agent's version, and the agent is asked to redo its change.
 - Archiving or deleting the thread removes the copy. So do 7 days without use; the next message makes a new one.

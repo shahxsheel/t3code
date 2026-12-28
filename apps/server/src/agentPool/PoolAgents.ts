@@ -36,6 +36,7 @@ import type { ConfinedAgent, ConfinedProcess, ConfinedProjectAgent } from "./Age
 import * as ClaudePoolAgent from "./agents/ClaudePoolAgent.ts";
 import * as CodexPoolAgent from "./agents/CodexPoolAgent.ts";
 import * as GrokPoolAgent from "./agents/GrokPoolAgent.ts";
+import type { ProjectTool } from "./projectTools.ts";
 
 export type PoolAgentEnv =
   | ChildProcessSpawner.ChildProcessSpawner
@@ -98,6 +99,10 @@ export interface PoolAgentStart {
   readonly readCopyFile: (path: string) => Effect.Effect<Option.Option<string>>;
   /** The models of this machine's own instance. */
   readonly models: Effect.Effect<ReadonlyArray<ServerProviderModel>>;
+  /** What the agent's own file tools may write: the copy, and what its adapter adds. */
+  readonly writable: Set<string>;
+  /** Ends the session and tells the user why. */
+  readonly endSession: (detail: string) => Effect.Effect<void>;
   /** What the agent is told about working on another machine's project. */
   readonly instructions: string;
   readonly onUsageLimits: (
@@ -125,6 +130,8 @@ export interface PoolAgent {
   readonly refusedSignIn?: (error: ProviderAdapterError) => boolean;
   /** False gives it the pool's own tools for reading and searching the copy. */
   readonly readsFiles: boolean;
+  /** Tools of this machine that it needs besides the project's. */
+  readonly tools?: (writable: ReadonlySet<string>) => ReadonlyArray<ProjectTool>;
   readonly probe?: (
     executable: string,
     confined: ConfinedAgent,

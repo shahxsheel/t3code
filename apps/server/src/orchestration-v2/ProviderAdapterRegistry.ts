@@ -22,9 +22,9 @@ const isProviderSetupError = Schema.is(ProviderSetupError);
 const formerAgentMessage = ({ name, machineLabel, reason }: PoolFormerAgent) => {
   const why = {
     not_shared: `${machineLabel} no longer shares ${name}.`,
-    off: `${machineLabel} turned the pool off, so ${name} can't be used.`,
+    off: `${machineLabel} turned the agent pool off, so ${name} can't be used.`,
     removed: `${machineLabel} is no longer in the pool, so ${name} can't be used.`,
-    self_off: `The pool is off on this machine, so ${name} on ${machineLabel} can't be used.`,
+    self_off: `The agent pool is off on this machine, so ${name} on ${machineLabel} can't be used.`,
     self_left: `This machine is no longer in the pool, so ${name} on ${machineLabel} can't be used.`,
   }[reason];
   return `${why} Pick another agent.`;

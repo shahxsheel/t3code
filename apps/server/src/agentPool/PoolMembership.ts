@@ -489,6 +489,9 @@ export const offReason = (state: PoolState | null, host: EnvironmentId, project:
   return using?.off ? `The agent pool is off on ${using.label}.` : undefined;
 };
 
+export const isOffReason = (detail: string) =>
+  detail.endsWith(" turned the agent pool off.") || detail.startsWith("The agent pool is off on ");
+
 const heardFrom = (agents: ReadonlyArray<PoolSharedAgent>): ReadonlyArray<PoolMachineAgent> =>
   agents.map(({ instanceId, driver, provider }) => ({
     instanceId,

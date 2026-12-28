@@ -255,13 +255,11 @@ const make = Effect.gen(function* () {
         const own = PoolMembership.activeMember(state, membership.self);
         if (own === undefined)
           return "This machine is no longer in the pool, so this task stopped.";
-        if (own.off === true) {
-          return "The pool was turned off on this machine, so this task stopped.";
-        }
+        const off = PoolMembership.offReason(state, hostedOn.environmentId, membership.self);
+        if (off !== undefined) return off;
         const host = PoolMembership.activeMember(state, hostedOn.environmentId);
         const shares =
           host !== undefined &&
-          host.off !== true &&
           host.sharedModels.some(({ instanceId }) => instanceId === hostedOn.instanceId);
         return shares ? undefined : stoppedSharing;
       });
@@ -287,7 +285,9 @@ const make = Effect.gen(function* () {
             detail: `This task was stopped on ${peer}.`,
           });
         }
-        if (turn?.active === true && !OWN_REASONS.has(reason)) {
+        // The host may know that the pool is off before this machine does.
+        const saysOff = error.detail !== undefined && PoolMembership.isOffReason(error.detail);
+        if (turn?.active === true && !OWN_REASONS.has(reason) && !saysOff) {
           const detail =
             (yield* takenAway) ??
             (reason === "not_shared" || reason === "member_removed" ? stoppedSharing : undefined);

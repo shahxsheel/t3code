@@ -12,6 +12,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -208,6 +209,15 @@ it.live(
               { path: poolPath("secret"), send: false },
             ],
           });
+          // The send gate's question is answered by the saved choice, without reading the project.
+          const saved = yield* service.ignoredFiles({
+            projectId,
+            projectRoot: NodePath.join(root, "not-there"),
+            host: hostPeer,
+            checkOnly: true,
+          });
+          assert.isTrue(Option.isSome(saved.choice));
+          assert.deepEqual(saved.entries, []);
 
           const copyRoot = yield* Effect.scoped(
             Effect.gen(function* () {

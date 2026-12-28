@@ -19,7 +19,7 @@ import { makePooledCommands } from "./pooledCommands.ts";
 
 const driver = ProviderDriverKind.make("agentPool");
 const turnItem = Schema.decodeUnknownSync(Schema.toType(OrchestrationV2TurnItem));
-const runTool = (id: string, command: string): ProviderAdapterEvent => ({
+const runTool = (id: string, command: string, cwd?: string): ProviderAdapterEvent => ({
   type: "turn_item.updated",
   driver,
   turnItem: turnItem({
@@ -39,7 +39,7 @@ const runTool = (id: string, command: string): ProviderAdapterEvent => ({
     updatedAt: DateTime.makeUnsafe(0),
     type: "dynamic_tool",
     toolName: "mcp__t3-project__run_command",
-    input: { command },
+    input: cwd === undefined ? { command } : { command, cwd },
   }),
 });
 
@@ -52,6 +52,9 @@ it.effect("in Ask first, a command runs only once the user accepts it", () =>
       providerSessionId: ProviderSessionId.make("session"),
       emit: (event) => Queue.offerUnsafe(events, event),
       isActive: () => true,
+      turnActive: () => true,
+      currentRun: () => "run",
+      projectRoot: "/project",
       asksFirst: () => true,
       stopTurn: Effect.void,
       execute: ({ command, approve }) =>
@@ -84,6 +87,120 @@ it.effect("in Ask first, a command runs only once the user accepts it", () =>
     assert.equal((yield* answered("make", "accept"))._tag, "Success");
     assert.equal((yield* answered("rm -rf .", "decline"))._tag, "Failure");
     assert.deepEqual(ran, ["make"]);
+    assert.isFalse(commands.isRunning());
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(IdAllocator.layer.pipe(Layer.provideMerge(NodeCrypto.layer))),
+  ),
+);
+
+it.effect("pairs identical commands with the folder they ran in", () =>
+  Effect.gen(function* () {
+    const events = yield* Queue.unbounded<ProviderAdapterEvent>();
+    const commands = yield* makePooledCommands({
+      driver,
+      providerSessionId: ProviderSessionId.make("session"),
+      emit: (event) => Queue.offerUnsafe(events, event),
+      isActive: () => true,
+      turnActive: () => true,
+      currentRun: () => "run",
+      projectRoot: "/project",
+      asksFirst: () => false,
+      stopTurn: Effect.void,
+      execute: ({ cwd }) =>
+        Stream.make(
+          { type: "output" as const, stream: "stdout" as const, text: cwd ?? "root" },
+          { type: "exited" as const, exitCode: 0 },
+        ),
+    });
+    commands.show(runTool("row-a", "pwd", "a"));
+    commands.show(runTool("row-b", "pwd", "b"));
+    yield* commands.run({ command: "pwd", cwd: "b" }).pipe(Stream.runDrain);
+    yield* commands.run({ command: "pwd", cwd: "a" }).pipe(Stream.runDrain);
+    const outputs = new Map<string, string>();
+    let event = yield* Queue.poll(events);
+    while (event._tag === "Some") {
+      if (
+        event.value.type === "turn_item.updated" &&
+        event.value.turnItem.type === "command_execution"
+      ) {
+        outputs.set(event.value.turnItem.id, event.value.turnItem.output ?? "");
+      }
+      event = yield* Queue.poll(events);
+    }
+    assert.equal(outputs.get("row-a"), "a");
+    assert.equal(outputs.get("row-b"), "b");
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(IdAllocator.layer.pipe(Layer.provideMerge(NodeCrypto.layer))),
+  ),
+);
+
+it.effect("refuses a command when this session has no active turn", () =>
+  Effect.gen(function* () {
+    const ran: Array<string> = [];
+    const commands = yield* makePooledCommands({
+      driver,
+      providerSessionId: ProviderSessionId.make("session"),
+      emit: () => undefined,
+      isActive: () => true,
+      turnActive: () => false,
+      currentRun: () => undefined,
+      projectRoot: "/project",
+      asksFirst: () => false,
+      stopTurn: Effect.void,
+      execute: ({ command }) =>
+        Stream.sync(() => {
+          ran.push(command);
+          return { type: "exited" as const, exitCode: 0 };
+        }),
+    });
+    const refused = yield* commands
+      .run({ command: "make", cwd: null })
+      .pipe(Stream.runDrain, Effect.exit);
+    assert.equal(refused._tag, "Failure");
+    assert.deepEqual(ran, []);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(IdAllocator.layer.pipe(Layer.provideMerge(NodeCrypto.layer))),
+  ),
+);
+
+it.effect("Stop ends commands of the stopped turn and leaves earlier ones running", () =>
+  Effect.gen(function* () {
+    let run = "run-1";
+    let active = true;
+    const started = yield* Queue.unbounded<string>();
+    const commands = yield* makePooledCommands({
+      driver,
+      providerSessionId: ProviderSessionId.make("session"),
+      emit: () => undefined,
+      isActive: () => true,
+      turnActive: () => active,
+      currentRun: () => run,
+      projectRoot: "/project",
+      asksFirst: () => false,
+      stopTurn: Effect.void,
+      execute: ({ command }) =>
+        Stream.unwrap(Queue.offer(started, command).pipe(Effect.as(Stream.never))),
+    });
+    const earlier = yield* commands
+      .run({ command: "serve", cwd: null })
+      .pipe(Stream.runDrain, Effect.exit, Effect.forkScoped);
+    assert.equal(yield* Queue.take(started), "serve");
+    active = false;
+    run = "run-2";
+    active = true;
+    const current = yield* commands
+      .run({ command: "test", cwd: null })
+      .pipe(Stream.runDrain, Effect.exit, Effect.forkScoped);
+    assert.equal(yield* Queue.take(started), "test");
+    active = false;
+    commands.stopTurn("run-2");
+    yield* Fiber.join(current);
+    assert.isTrue(commands.isRunning());
+    commands.stopTurn("run-1");
+    yield* Fiber.join(earlier);
     assert.isFalse(commands.isRunning());
   }).pipe(
     Effect.scoped,

@@ -417,6 +417,7 @@ export function renderThreadRowToken(
             displayName={instance.displayName}
             accentColor={instance.accentColor}
             showBadge={instance.showBadge}
+            badgeText={instance.initials}
             opacity={opacity}
           />
           {nameLabel === null ? null : (

@@ -1,3 +1,4 @@
+import { hasSharedAgent } from "@t3tools/client-runtime/agent-pool";
 import { managedRuntimeModeDenial } from "@t3tools/client-runtime/contract-labels";
 import type { WorktreeSubmodules } from "@t3tools/contracts/environment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
@@ -12,7 +13,7 @@ import {
   defaultModelSelectionsAreMixed,
   getCustomModelOptionsByInstance,
 } from "../../modelSelection";
-import { providerInstanceEntriesFor } from "../../providerInstances";
+import { NO_PROVIDER_MODEL_SELECTION, providerInstanceEntriesFor } from "../../providerInstances";
 import {
   useEnvironmentProvidersIgnoringCheckedAt,
   useEnvironments,
@@ -80,6 +81,13 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
     m,
   );
   const selection = presentation.selection;
+  // With only another machine's agents listed, nothing is preselected but the user can pick one.
+  const needsModelPick =
+    selection === null &&
+    hasSharedAgent(
+      entries.map((entry) => ({ hostedOn: entry.snapshot.hostedOn, enabled: entry.enabled })),
+    );
+  const pickerSelection = selection ?? (needsModelPick ? NO_PROVIDER_MODEL_SELECTION : null);
   const modelOptions = getCustomModelOptionsByInstance(
     settings,
     providers,
@@ -180,12 +188,12 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
         ) : null
       }
       control={
-        selection ? (
+        pickerSelection ? (
           <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5">
             <ProviderModelPicker
               environmentId={representative?.environmentId ?? null}
-              activeInstanceId={selection.instanceId}
-              model={selection.model}
+              activeInstanceId={pickerSelection.instanceId}
+              model={pickerSelection.model}
               lockedProvider={null}
               instanceEntries={entries}
               modelOptionsByInstance={modelOptions}
@@ -196,7 +204,9 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
                       ? gt`Automatic (mixed)`
                       : gt({ context: "values differ across targets" })`Mixed`,
                   }
-                : {})}
+                : needsModelPick
+                  ? { triggerLabel: gt`Pick a model` }
+                  : {})}
               getModelDisabledReason={modelDisabledReason}
               onOpenProviderSetup={(instanceId) => {
                 if (representative)
@@ -209,7 +219,11 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
                 setModel(pickModelSelection(mixedModel ? null : selection, instanceId, model))
               }
             />
-            {!mixedModel && !presentation.providerNote && !effortDisabledReason && activeEntry ? (
+            {selection &&
+            !mixedModel &&
+            !presentation.providerNote &&
+            !effortDisabledReason &&
+            activeEntry ? (
               <TraitsPicker
                 provider={activeEntry.driverKind}
                 models={activeEntry.models}

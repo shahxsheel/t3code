@@ -32,6 +32,7 @@ const DEFAULT_WAIT_SECONDS = 120;
 const MAX_WAIT_SECONDS = 600;
 /** Commands the agent left running. The oldest finished ones are forgotten first. */
 const MAX_COMMANDS = 32;
+const MAX_RUNNING_COMMANDS = 32;
 
 const waitSeconds = Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: MAX_WAIT_SECONDS }));
 const decodeFolder = Schema.decodeOption(PoolRelativePath);
@@ -73,6 +74,7 @@ export interface ProjectTool {
   readonly inputSchema: object;
   readonly call: (
     input: unknown,
+    callId?: string,
   ) => Effect.Effect<
     string,
     ProjectToolError | PoolCommandError | PoolSessionEndedError | CopyFileToolError
@@ -83,17 +85,17 @@ const defineTool = <S extends Schema.Codec<any, any>, E>(
   name: string,
   description: string,
   input: S,
-  call: (input: S["Type"]) => Effect.Effect<string, E>,
+  call: (input: S["Type"], callId?: string) => Effect.Effect<string, E>,
 ) => {
   const decode = Schema.decodeUnknownEffect(input);
   return {
     name,
     description,
     inputSchema: Schema.toJsonSchemaDocument(input).schema,
-    call: (raw: unknown) =>
+    call: (raw: unknown, callId?: string) =>
       decode(raw ?? {}).pipe(
         Effect.mapError(({ message }) => new ProjectToolError({ detail: message })),
-        Effect.flatMap(call),
+        Effect.flatMap((input) => call(input, callId)),
       ),
   };
 };
@@ -118,6 +120,7 @@ export const makeRunTools = Effect.fn("projectTools.makeRunTools")(function* (in
   readonly run: (request: {
     readonly command: string;
     readonly cwd: PoolRelativePath | null;
+    readonly id?: string;
   }) => Stream.Stream<PoolCommandEvent, PoolCommandError | PoolSessionEndedError>;
 }) {
   const scope = yield* Effect.scope;
@@ -134,13 +137,23 @@ export const makeRunTools = Effect.fn("projectTools.makeRunTools")(function* (in
       : Effect.succeed(relative.value);
   };
 
-  const begin = Effect.fnUntraced(function* (command: string, cwd: PoolRelativePath | null) {
+  const begin = Effect.fnUntraced(function* (
+    command: string,
+    cwd: PoolRelativePath | null,
+    callId?: string,
+  ) {
+    const running = [...commands.values()].filter(({ end }) => end === undefined).length;
+    if (running >= MAX_RUNNING_COMMANDS) {
+      return yield* new ProjectToolError({
+        detail: "32 commands are already running. Stop one or wait for one to finish.",
+      });
+    }
     const ended = yield* Deferred.make<void, PoolCommandError | PoolSessionEndedError>();
     const id = `cmd-${(started += 1)}`;
     const ready = yield* Deferred.make<Command>();
     const fiber = yield* Deferred.await(ready).pipe(
       Effect.flatMap((entry) =>
-        input.run({ command, cwd }).pipe(
+        input.run({ command, cwd, ...(callId === undefined ? {} : { id: callId }) }).pipe(
           Stream.runForEach((event) =>
             Effect.sync(() => {
               if (event.type === "exited") {
@@ -166,9 +179,13 @@ export const makeRunTools = Effect.fn("projectTools.makeRunTools")(function* (in
     );
     const entry: Command = { id, output: "", dropped: false, ended, fiber };
     commands.set(id, entry);
+    let finished = [...commands.values()].filter(({ end }) => end !== undefined).length;
     for (const [other, { end }] of commands) {
-      if (commands.size <= MAX_COMMANDS) break;
-      if (end !== undefined) commands.delete(other);
+      if (finished <= MAX_COMMANDS) break;
+      if (end !== undefined) {
+        commands.delete(other);
+        finished -= 1;
+      }
     }
     yield* Deferred.succeed(ready, entry);
     return entry;
@@ -205,8 +222,8 @@ export const makeRunTools = Effect.fn("projectTools.makeRunTools")(function* (in
       run,
       "Runs a shell command in the project and returns its output and exit code. The project is on another computer, and this is the only way to run anything there. If the command is still running after `wait_seconds` it keeps running, and you get an id to read or stop it with.",
       RunInput,
-      Effect.fnUntraced(function* ({ command, cwd, wait_seconds }) {
-        const entry = yield* begin(command, yield* folder(cwd));
+      Effect.fnUntraced(function* ({ command, cwd, wait_seconds }, callId) {
+        const entry = yield* begin(command, yield* folder(cwd), callId);
         yield* wait(entry, wait_seconds ?? DEFAULT_WAIT_SECONDS).pipe(
           Effect.onInterrupt(() => Fiber.interrupt(entry.fiber)),
         );

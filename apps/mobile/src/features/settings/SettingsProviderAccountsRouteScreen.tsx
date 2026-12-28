@@ -24,6 +24,7 @@ import { ProvidersAdvancedSection } from "./ProvidersAdvancedSection";
 import { UpdateAllProviders } from "./UpdateAllProviders";
 import { UsageSourcesSection } from "./UsageSourcesSection";
 import { useSettingsEnvironmentFilter } from "./settings-environment-filter";
+import { PoolProvidersSection } from "./pool/PoolProviderSections";
 import { useProviderAccounts } from "./providers";
 import { pushSettingsPage } from "./settings-navigation";
 
@@ -107,6 +108,15 @@ export function SettingsProviderAccountsRouteScreen() {
             </EnvironmentMatrix>
           </>
         )}
+        {projectSelected
+          ? null
+          : online.map((environment) => (
+              <PoolProvidersSection
+                key={environment.environmentId}
+                environmentId={environment.environmentId}
+                label={online.length > 1 ? environment.label : null}
+              />
+            ))}
         <UsageSourcesSection
           environments={environments}
           online={online}

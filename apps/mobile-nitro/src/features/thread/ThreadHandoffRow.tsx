@@ -10,6 +10,7 @@ import { resolveModelShortName } from "@t3tools/client-runtime/provider-clients"
 import {
   normalizeProviderAccentColor,
   resolveProviderInstanceDisplayName,
+  resolveProviderInstanceInitials,
   shouldShowInstanceBadge,
 } from "@t3tools/client-runtime/state/provider-instance-display";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
@@ -312,6 +313,10 @@ function HandoffEndpoint(props: {
     props.model ??
     (provider ? resolveProviderInstanceDisplayName(provider) : props.instanceId);
   const showBadge = provider !== undefined && shouldShowInstanceBadge(provider, props.providers);
+  const named = (candidate: HandoffProvider) => ({
+    ...candidate,
+    displayName: resolveProviderInstanceDisplayName(candidate),
+  });
   return (
     <Pressable
       onPress={() =>
@@ -333,6 +338,7 @@ function HandoffEndpoint(props: {
           displayName={resolveProviderInstanceDisplayName(provider)}
           accentColor={provider.accentColor}
           showBadge
+          badgeText={resolveProviderInstanceInitials(named(provider), props.providers.map(named))}
         />
       ) : (
         <ProviderIcon

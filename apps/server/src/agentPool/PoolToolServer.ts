@@ -30,6 +30,16 @@ class PoolToolServerError extends Schema.TaggedError<PoolToolServerError>()("Poo
 type JsonRpc = Readonly<Record<string, Schema.Json>>;
 const isMessage = (value: unknown): value is JsonRpc =>
   Predicate.isObject(value) && !Array.isArray(value);
+const toolCallId = (message: JsonRpc) => {
+  const params = isMessage(message.params) ? message.params : undefined;
+  const meta = params !== undefined && isMessage(params._meta) ? params._meta : undefined;
+  if (meta === undefined) return undefined;
+  for (const key of ["claudecode/toolUseId", "codex/callId", "codex/toolCallId"] as const) {
+    const value = meta[key];
+    if (typeof value === "string" && value !== "") return value;
+  }
+  return undefined;
+};
 const MessageJson = Schema.fromJsonString(Schema.Unknown);
 const decodeJson = Schema.decodeUnknownExit(MessageJson);
 const encodeJson = Schema.encodeSync(MessageJson);
@@ -50,8 +60,10 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
   /** Hands one JSON-RPC message to a server on the project's machine. */
   readonly forward: (
     server: string,
+    client: string,
     message: JsonRpc,
   ) => Effect.Effect<void, PoolSessionEndedError>;
+  readonly close?: (server: string, client: string) => Effect.Effect<void, PoolSessionEndedError>;
 }) {
   const random = yield* SecureRandom.SecureRandom;
   const secret = `Bearer ${Hex.encode(yield* random.randomBytes(32).pipe(Effect.orDie))}`;
@@ -62,10 +74,13 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
   const forwarded = new Map<
     string,
     {
-      readonly answers: Map<unknown, { readonly id: Schema.Json; readonly answer: Answer }>;
+      readonly answers: Map<
+        unknown,
+        { readonly id: Schema.Json; readonly answer: Answer; readonly client: string }
+      >;
       /** A client's own ID for a request to the one it got here. */
       readonly ids: Map<string, number>;
-      notices: Answer | undefined;
+      readonly notices: Map<string, Answer>;
     }
   >();
   let requests = 0;
@@ -107,7 +122,7 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
       return undefined;
     }
     const fiber = runFork(
-      tool.call(params.arguments).pipe(
+      tool.call(params.arguments, toolCallId(message)).pipe(
         Effect.exit,
         Effect.flatMap((exit) =>
           Effect.sync(() => {
@@ -189,7 +204,7 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
       const key = callKey(client, message.id);
       const id = (requests += 1);
       const answer = openStream(response);
-      server.answers.set(id, { id: message.id, answer });
+      server.answers.set(id, { id: message.id, answer, client });
       server.ids.set(key, id);
       sent = { ...message, id };
       response.once("close", () => {
@@ -204,7 +219,7 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
         sent = { ...message, params: { ...message.params, requestId } };
       }
     }
-    runFork(input.forward(name, sent).pipe(Effect.ignore));
+    runFork(input.forward(name, client, sent).pipe(Effect.ignore));
   };
 
   /** The agent sends these, and what Node's own callbacks throw would stop the whole server. */
@@ -225,11 +240,22 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
     const server = decodeURIComponent(name);
     if (request.method === "GET" && forwarded.has(server)) {
       const route = forwarded.get(server)!;
+      const session = request.headers["mcp-session-id"];
+      const client = typeof session === "string" ? session : "";
       const notices = openStream(response);
-      route.notices = notices;
+      if (client !== "") route.notices.set(client, notices);
       return void response.once("close", () => {
-        if (route.notices === notices) route.notices = undefined;
+        if (client !== "" && route.notices.get(client) === notices) route.notices.delete(client);
       });
+    }
+    if (request.method === "DELETE" && forwarded.has(server)) {
+      const session = request.headers["mcp-session-id"];
+      if (typeof session === "string") {
+        const route = forwarded.get(server)!;
+        route.notices.delete(session);
+        if (input.close !== undefined) runFork(input.close(server, session).pipe(Effect.ignore));
+      }
+      return void response.writeHead(204).end();
     }
     if (request.method !== "POST") return void response.writeHead(405).end();
     const chunks: Array<Buffer> = [];
@@ -248,7 +274,12 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
         }
         // An agent, and each of its subagents, can be a client of its own.
         const session = request.headers["mcp-session-id"];
-        const client = typeof session === "string" ? session : NodeCrypto.randomUUID();
+        const client =
+          typeof session === "string"
+            ? session
+            : message.value.method === "initialize"
+              ? NodeCrypto.randomUUID()
+              : "sessionless";
         if (message.value.method === "initialize") response.setHeader("mcp-session-id", client);
         if (server === PROJECT_SERVER) own(client, message.value, response);
         else relay(client, server, message.value, response);
@@ -302,12 +333,16 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
         .filter((name) => name !== PROJECT_SERVER)
         .map((name) => {
           if (!forwarded.has(name)) {
-            forwarded.set(name, { answers: new Map(), ids: new Map(), notices: undefined });
+            forwarded.set(name, {
+              answers: new Map(),
+              ids: new Map(),
+              notices: new Map(),
+            });
           }
           return describe(name);
         }),
     /** What a server on the project's machine said. Never waits. */
-    deliver: (name: string, message: JsonRpc) => {
+    deliver: (name: string, message: JsonRpc, client?: string) => {
       const server = forwarded.get(name);
       if (server === undefined) return;
       if (typeof message.method !== "string") {
@@ -316,7 +351,9 @@ export const makePoolToolServer = Effect.fn("PoolToolServer.make")(function* (in
         asked?.answer.end({ ...message, id: asked.id });
         return;
       }
-      const open = server.notices ?? [...server.answers.values()].at(-1)?.answer;
+      const open =
+        (client === undefined ? undefined : server.notices.get(client)) ??
+        [...server.answers.values()].find((asked) => asked.client === client)?.answer;
       open?.write(message);
     },
   };

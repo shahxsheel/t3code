@@ -1198,6 +1198,7 @@ function defaultThreadCard(
               displayName={provider.instance.displayName}
               accentColor={provider.instance.accentColor}
               showBadge={provider.instance.showBadge}
+              badgeText={provider.instance.initials}
               opacity={fadeOpacity}
             />
             {provider.nameLabel === null ? null : (

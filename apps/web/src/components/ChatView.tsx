@@ -1,4 +1,8 @@
-import { runsOnAnotherMachine } from "@t3tools/client-runtime/agent-pool";
+import {
+  POOL_CONTINUE_MESSAGE,
+  poolContinueOffer,
+  runsOnAnotherMachine,
+} from "@t3tools/client-runtime/agent-pool";
 import { usePoolIgnoredFilesGate } from "./settings/pool/PoolIgnoredFiles";
 import {
   composerRequiresModifier,
@@ -485,7 +489,11 @@ import { ChatRightPanel } from "./chat/ChatRightPanel";
 import type { RightPanelTabsHandle } from "./RightPanelTabs";
 import { pastedSecretReferenceFiles } from "@t3tools/client-runtime/secret-request";
 import { useDraftEnvironmentRouting } from "./chat/useDraftEnvironmentRouting";
-import { branchMismatchBannerItem, extensionStatusBannerItem } from "./chat/ThreadActivityBanners";
+import {
+  branchMismatchBannerItem,
+  extensionStatusBannerItem,
+  poolContinueBannerItem,
+} from "./chat/ThreadActivityBanners";
 import { ThreadNow, ThreadSyncStatus } from "./chat/ThreadNow";
 import { threadRuntimeIsActive, type ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import { resolveUnstartedThreadModelSelection } from "@t3tools/client-runtime/state/unstarted-thread-model";
@@ -1287,11 +1295,6 @@ export default function ChatView(props: ChatViewProps) {
     recovery: activeThreadShell?.limitRecovery,
     snoozedUntil: activeThreadShell?.snoozedUntil,
   });
-  const timelineThreadError =
-    limitRecoveryRun !== null && visibleThreadError === serverRuntime?.lastError
-      ? null
-      : visibleThreadError;
-
   const [timelineAnchor, setTimelineAnchor] = useState<{
     readonly threadKey: string | null;
     readonly messageId: MessageId | null;
@@ -2148,12 +2151,23 @@ export default function ChatView(props: ChatViewProps) {
     activeProviderStatus,
   );
   const providerStatusDismissed = useProviderStatusBannerDismissed(providerStatusDismissalKey);
-  const visibleProviderStatus = shouldShowProviderStatusBanner(
-    activeProviderStatus,
-    providerStatusDismissed,
-  )
-    ? activeProviderStatus
-    : null;
+  const machineOffline = activeProviderStatus?.hostedOn?.online === false;
+  // A message on its way is already newer than the stopped turn.
+  const poolContinue =
+    optimisticUserMessages.length > 0
+      ? null
+      : poolContinueOffer(activeThreadShell, serverProjection?.runs, providerStatuses);
+  // The recovery banners above the composer already explain these errors.
+  const timelineThreadError =
+    (limitRecoveryRun !== null || poolContinue !== null) &&
+    visibleThreadError === serverRuntime?.lastError
+      ? null
+      : visibleThreadError;
+  const visibleProviderStatus =
+    !(machineOffline && (isWorking || poolContinue !== null)) &&
+    shouldShowProviderStatusBanner(activeProviderStatus, providerStatusDismissed)
+      ? activeProviderStatus
+      : null;
   const hasTimelineTopBanner = Boolean(timelineThreadError) || visibleProviderStatus !== null;
   const activeProjectCwd = activeProject?.workspaceRoot ?? null;
   const activeThreadWorktreePath = activeThread?.worktreePath ?? null;
@@ -3295,6 +3309,32 @@ export default function ChatView(props: ChatViewProps) {
     const extensionStatusItems = extensionStatusBanner === null ? [] : [extensionStatusBanner];
     const usageLimitsItems = usageLimitsBanner === null ? [] : [usageLimitsBanner];
     const poolFilesItems = poolFiles.bannerItem === null ? [] : [poolFiles.bannerItem];
+    const poolContinueItems =
+      poolContinue === null
+        ? []
+        : [
+            poolContinueBannerItem(
+              {
+                offer: poolContinue,
+                blockedReason: poolFiles.sendBlockReason,
+                disabled:
+                  !canOperateThread ||
+                  !clientSettingsHydrated ||
+                  activeEnvironmentUnavailable ||
+                  missingWorkspace !== null ||
+                  isSendBusy ||
+                  isRevertingCheckpoint,
+                onContinue: () =>
+                  void sendStandaloneCommand(
+                    POOL_CONTINUE_MESSAGE,
+                    gt`Failed to continue the turn.`,
+                    // Continuing must not take the thread out of Plan mode.
+                    activeThreadShell?.interactionMode,
+                  ),
+              },
+              messages,
+            ),
+          ];
     const projectCloneItems = projectCloneBannerItem === null ? [] : [projectCloneBannerItem];
     // An approval's feedback goes to that approval; the armed session waits for the next message.
     const freshSessionItems =
@@ -3315,6 +3355,7 @@ export default function ChatView(props: ChatViewProps) {
         ...fallbackItems,
         ...limitRecoveryItems,
         ...extensionStatusItems,
+        ...poolContinueItems,
         ...poolFilesItems,
         ...usageLimitsItems,
         ...projectCloneItems,
@@ -3329,6 +3370,7 @@ export default function ChatView(props: ChatViewProps) {
       ...fallbackItems,
       ...limitRecoveryItems,
       ...extensionStatusItems,
+      ...poolContinueItems,
       ...poolFilesItems,
       ...usageLimitsItems,
       ...projectCloneItems,

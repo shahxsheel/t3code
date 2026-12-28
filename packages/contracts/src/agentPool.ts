@@ -15,6 +15,7 @@ import {
   IsoDateTime,
 } from "./baseSchemas.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
+import { ServerProviderModel } from "./server.ts";
 
 export const AgentPoolId = TrimmedNonEmptyString.check(Schema.isMaxLength(64)).pipe(
   Schema.brand("AgentPoolId"),
@@ -241,6 +242,7 @@ export const PoolStatus = Schema.Struct({
   shareableAgents: Schema.Array(
     Schema.Struct({
       instanceId: ProviderInstanceId,
+      models: Schema.optionalKey(Schema.Array(ServerProviderModel)),
       blockedBy: Schema.NullOr(
         Schema.Struct({
           reason: Schema.Literals([
@@ -316,6 +318,11 @@ export const PoolIgnoredFilesInput = Schema.Struct({
   environmentId: EnvironmentId,
   /** Lists the thread's worktree instead of the project folder. */
   threadId: Schema.optionalKey(ThreadId),
+  /**
+   * Only asks whether the user still has to choose: a saved choice is answered without reading
+   * the project, with no entries, and otherwise folders aren't sized.
+   */
+  checkOnly: Schema.optionalKey(Schema.Boolean),
 });
 export type PoolIgnoredFilesInput = typeof PoolIgnoredFilesInput.Type;
 

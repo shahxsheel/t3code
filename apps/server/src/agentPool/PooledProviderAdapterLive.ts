@@ -4,11 +4,18 @@ import {
   type PoolRunPolicy,
 } from "@t3tools/contracts/agentPoolWire";
 import type { PoolRelativePath } from "@t3tools/contracts/agentPool";
-import type { MessageId, ProviderTurnId, RunId } from "@t3tools/contracts/baseSchemas";
-import type {
-  OrchestrationV2ProviderCapabilities,
-  OrchestrationV2ProviderSession,
-  OrchestrationV2TurnItem,
+import {
+  type MessageId,
+  type ProviderTurnId,
+  type RunId,
+  type ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import {
+  ORCHESTRATION_V2_POOL_DISCONNECTED_CODE,
+  type OrchestrationV2ProviderCapabilities,
+  type OrchestrationV2ProviderSession,
+  type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import {
   AGENT_POOL_DRIVER,
@@ -86,6 +93,7 @@ type StartKind = CallPayload<"startTurn">["kind"];
 interface Turn {
   readonly input: ProviderAdapterTurnInput;
   active: boolean;
+  stopping: boolean;
   completed: boolean;
   providerTurnId: ProviderTurnId | undefined;
   /** Of the newest row, so what the pool adds lands after it. */
@@ -125,8 +133,24 @@ const pooledCapabilities = (
 ): OrchestrationV2ProviderCapabilities => ({
   ...capabilities,
   sessions: { ...capabilities.sessions, supportsMultipleProviderThreadsPerSession: false },
+  threads: {
+    ...capabilities.threads,
+    canForkThread: false,
+    canForkFromTurn: false,
+    canForkFromSubagentThread: false,
+  },
   tools: { ...capabilities.tools, supportsBackgroundWait: false },
 });
+
+/** Why a file the user expects the agent to see isn't synced. Other reasons pass by themselves. */
+const LEFT_OUT_LABELS: Partial<Record<ProjectSync.ProjectSyncLeftOut["reason"], string>> = {
+  too_large: "too large",
+  unreadable: "can't be read",
+  not_a_file: "not a regular file",
+  unsupported_name: "unsupported name",
+  nested_repository: "repository Git can't list",
+};
+const LEFT_OUT_LINES = 5;
 
 const refuse = (detail: string) => new PoolCallError({ detail });
 
@@ -137,7 +161,7 @@ const runPolicy = (policy: ProviderAdapterRuntimePolicy) =>
         interactionMode: policy.interactionMode,
       })
     : Effect.fail(
-        refuse("Agents on other machines run with Full access or Ask first. Pick one of the two."),
+        refuse("Agents on other machines run with Full access or Supervised. Pick one of the two."),
       );
 
 const make = Effect.gen(function* () {
@@ -152,6 +176,8 @@ const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const environment = yield* HostProcess.Environment;
   const platform = yield* HostProcess.Platform;
+  /** Kept past a session's end, so a reopened thread doesn't list the same files again. */
+  const reportedLeftOut = new Map<ThreadId, Set<string>>();
 
   const makeAdapter = Effect.fn("PooledProviderAdapter.make")(function* (options: {
     readonly instanceId: ProviderInstanceId;
@@ -196,21 +222,47 @@ const make = Effect.gen(function* () {
       let closing = false;
       let providerSession: OrchestrationV2ProviderSession | undefined;
 
+      const notShared = () => {
+        const { model } = turn?.input.modelSelection ?? input.modelSelection;
+        return `${peer} no longer shares ${model} with the pool.`;
+      };
+      // Dropping the instance closes this session before the host's own reason gets through.
+      const retirementError = Effect.gen(function* () {
+        const state = yield* membership.state;
+        // Not when this machine is the one that left.
+        if (turn?.active !== true || Option.isNone(state)) return Option.none();
+        const stillShares = PoolMembership.activeMember(
+          state.value,
+          hostedOn.environmentId,
+        )?.sharedModels.some(({ instanceId }) => instanceId === hostedOn.instanceId);
+        if (stillShares === true) return Option.none();
+        return Option.some(
+          new ProviderAdapterEventStreamError({
+            driver,
+            providerSessionId,
+            cause: new PoolSessionEndedError({ reason: "not_shared", detail: notShared() }),
+          }),
+        );
+      });
+
       const explain = Effect.fnUntraced(function* (error: PoolSessionEndedError) {
         const { reason } = error;
-        if (reason === "disconnected") {
+        // The host has the turn, so the agent can be asked to continue it.
+        const midTurn = turn?.active === true && turn.providerTurnId !== undefined;
+        // A host that quits says only that the session ended.
+        if (
+          reason === "disconnected" ||
+          (reason === "ended" && midTurn && error.detail === undefined)
+        ) {
           return new PoolSessionEndedError({
             reason,
+            ...(midTurn ? { code: ORCHESTRATION_V2_POOL_DISCONNECTED_CODE } : {}),
             detail: `The connection to ${peer} was lost, so this turn stopped. Its edits so far are in the project. Continue when ${peer} is back online.`,
           });
         }
         // Not when this machine is the one that left.
         if (reason !== "member_removed" || Option.isNone(yield* membership.state)) return error;
-        const { model } = turn?.input.modelSelection ?? input.modelSelection;
-        return new PoolSessionEndedError({
-          reason,
-          detail: `${peer} no longer shares ${model} with the pool.`,
-        });
+        return new PoolSessionEndedError({ reason, detail: notShared() });
       });
 
       // ── Commands, conflicts and MCP servers ────────────────────────
@@ -236,6 +288,9 @@ const make = Effect.gen(function* () {
         providerSessionId,
         emit,
         isActive,
+        turnActive: () => turn?.active === true && turn.stopping !== true,
+        currentRun: () => turn?.input.runId,
+        projectRoot: cwd,
         asksFirst: () =>
           policyNow.runtimeMode !== "full-access" || policyNow.interactionMode === "plan",
         stopTurn,
@@ -312,7 +367,11 @@ const make = Effect.gen(function* () {
                 ),
               );
             case "mcp":
-              return Effect.sync(() => upstreams.send(message.server, message.message));
+              return Effect.sync(() =>
+                message.closed === true
+                  ? upstreams.close(message.server, message.client)
+                  : upstreams.send(message.server, message.client, message.message),
+              );
             case "attachment":
               return Effect.void;
             default:
@@ -386,7 +445,8 @@ const make = Effect.gen(function* () {
           }),
           answerApprovalRequests: ({ message, approved }) =>
             mcpSessions.answerApprovalRequests(threadId, message, approved),
-          runCommand: ({ command, cwd: folder }) => commands.run({ command, cwd: folder }),
+          runCommand: ({ command, cwd: folder, id }) =>
+            commands.run({ command, cwd: folder, ...(id === undefined ? {} : { id }) }),
         },
       });
 
@@ -496,8 +556,8 @@ const make = Effect.gen(function* () {
                 },
                 ...(relayed?.tools?.servers ?? []).filter(({ name }) => name !== "t3-code"),
               ],
-        reply: (server, message) =>
-          session.send({ type: "mcp", server, message }).pipe(Effect.ignore),
+        reply: (server, client, message) =>
+          session.send({ type: "mcp", server, client, message }).pipe(Effect.ignore),
       });
 
       const side = yield* sync
@@ -538,6 +598,60 @@ const make = Effect.gen(function* () {
         capabilities: pooledCapabilities(opened.providerSession.capabilities),
       };
 
+      /** A row of the pool's own in the thread, under the running turn or the last one. */
+      const notice = Effect.fnUntraced(function* (level: "warning" | "error", message: string) {
+        if (turn === undefined) return;
+        const { threadId, runId, rootNodeId: nodeId, providerThread } = turn.input;
+        const now = yield* DateTime.now;
+        const id = yield* random.uuidV4().pipe(Effect.orDie);
+        emit({
+          type: "turn_item.updated",
+          driver,
+          ...(turn.active ? {} : { sessionScoped: true }),
+          turnItem: {
+            type: "system_notice",
+            id: TurnItemId.make(`turn-item:pool-notice:${id}`),
+            threadId,
+            runId,
+            nodeId,
+            providerThreadId: providerThread.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: turn.ordinal,
+            status: "completed",
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            level,
+            message,
+          },
+        });
+      });
+
+      /** Names the files the agent doesn't get, each once per thread. */
+      const reportLeftOut = Effect.fnUntraced(function* (side: ProjectSync.ProjectSide) {
+        const reported = reportedLeftOut.get(threadId) ?? new Set<string>();
+        const lines = (yield* side.leftOut).flatMap(({ path, reason }) => {
+          const label = LEFT_OUT_LABELS[reason];
+          if (label === undefined || reported.has(path)) return [];
+          reported.add(path);
+          return [`${path}: ${label}`];
+        });
+        if (lines.length === 0) return;
+        reportedLeftOut.set(threadId, reported);
+        const more = lines.length - LEFT_OUT_LINES;
+        yield* notice(
+          "warning",
+          [
+            "Not sent to the agent:",
+            ...lines.slice(0, LEFT_OUT_LINES),
+            ...(more > 0 ? [`and ${more} more`] : []),
+          ].join("\n"),
+        );
+      });
+
       /** Ends the events, which makes the orchestrator end the run and close the session. */
       const lose = Effect.fnUntraced(function* (error: PoolSessionEndedError) {
         if (closing) return;
@@ -549,6 +663,8 @@ const make = Effect.gen(function* () {
             ),
           );
         }
+        // With no run to fail, only a row of its own tells the user why the agent stopped.
+        if (error.reason === "failed") yield* notice("error", error.message);
         emit({
           type: "provider_session.updated",
           driver,
@@ -600,6 +716,7 @@ const make = Effect.gen(function* () {
           const started: Turn = {
             input: start,
             active: true,
+            stopping: false,
             completed: false,
             providerTurnId: undefined,
             ordinal: 0,
@@ -612,6 +729,7 @@ const make = Effect.gen(function* () {
               PoolSessionEndedError: (error) => Effect.flatMap(explain(error), Effect.fail),
             }),
             Effect.mapError(failed),
+            Effect.andThen(reportLeftOut(side)),
             Effect.andThen(
               call(
                 session.call.startTurn(
@@ -648,6 +766,11 @@ const make = Effect.gen(function* () {
       const interruptTurn: ProviderAdapterSessionRuntime["interruptTurn"] = Effect.fnUntraced(
         function* (interrupt) {
           const stopping = turn;
+          const wasActive = stopping?.active === true;
+          if (wasActive && stopping !== undefined) {
+            stopping.stopping = true;
+            commands.stopTurn(stopping.input.runId);
+          }
           const stopped = connected
             ? yield* call(
                 session.call.interruptTurn(toHost(interrupt)),
@@ -660,7 +783,7 @@ const make = Effect.gen(function* () {
                   }),
               ).pipe(Effect.timeoutOption(STOP_TIMEOUT))
             : Option.none();
-          if (Option.isSome(stopped) || stopping?.active !== true) return;
+          if (Option.isSome(stopped) || stopping === undefined || !wasActive) return;
           // The host can't be asked. Ending the session stops the agent as soon as it can hear it.
           stopping.active = false;
           emit({
@@ -699,6 +822,7 @@ const make = Effect.gen(function* () {
         providerSessionId,
         providerSession,
         events: Stream.fromQueue(events),
+        retirementError,
         ...(opened.canResumeAfterRestart === undefined
           ? {}
           : { canResumeAfterRestart: opened.canResumeAfterRestart }),

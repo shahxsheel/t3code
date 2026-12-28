@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- `launch` has to be synchronous, so it builds each home without Effect.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 
 import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
@@ -21,6 +22,7 @@ import * as ServerConfig from "../config.ts";
 import { isLauncherExecutable } from "../provider/localBinaryProbe.ts";
 import { buildLinuxSandboxArgs } from "./AgentSandboxLinux.ts";
 import { buildMacSandboxProfile } from "./AgentSandboxMac.ts";
+import type { PoolPrivateFolders } from "./poolPaths.ts";
 
 /** No turn may run after this error: some agents have no protection but the sandbox. */
 export class AgentSandboxUnavailableError extends Schema.TaggedError<AgentSandboxUnavailableError>()(
@@ -147,6 +149,9 @@ export class AgentSandbox extends Context.Service<
     readonly check: (
       installation: AgentInstallation,
     ) => Effect.Effect<AgentCheck, AgentSandboxUnavailableError>;
+    readonly probe: (
+      installation: AgentInstallation,
+    ) => Effect.Effect<ConfinedAgent, AgentSandboxUnavailableError, Scope.Scope>;
     readonly confine: (input: {
       readonly installation: AgentInstallation;
       /** Saved sessions belong to this copy, so a session resumes only with the same one. */
@@ -166,6 +171,8 @@ export class AgentSandbox extends Context.Service<
     ) => Effect.Effect<ConfinedAgent, AgentSandboxUnavailableError, Scope.Scope>;
     /** Deletes the sessions saved for a copy. Call it when the copy itself is deleted. */
     readonly forgetCopy: (copyRoot: string) => Effect.Effect<void>;
+    /** What an agent can see of this machine that another machine must not. */
+    readonly privateFolders: PoolPrivateFolders;
   }
 >()("t3/agentPool/AgentSandbox") {}
 
@@ -255,6 +262,8 @@ const macProbeScript = [
   "esac",
 ].join("\n");
 const macProbeArgs = ["--noprofile", "--norc", "-c", macProbeScript, "probe"] as const;
+
+const TEMPORARY_PREFIX = "t3-pool-sandbox-";
 
 const copyKey = (copyRoot: string) =>
   NodeCrypto.createHash("sha256").update(copyRoot).digest("hex").slice(0, 32);
@@ -442,7 +451,7 @@ const make = Effect.gen(function* () {
     Effect.timeout("8 seconds"),
   );
 
-  type Purpose = "check" | "login" | "run";
+  type Purpose = "check" | "login" | "probe" | "run";
 
   const readIfPresent = (file: string) =>
     NodeFS.existsSync(file) ? NodeFS.readFileSync(file, "utf8") : null;
@@ -466,7 +475,7 @@ const make = Effect.gen(function* () {
     for (const [name, content] of Object.entries(profile.settings)) {
       NodeFS.writeFileSync(path.join(state, name), content, { mode: 0o600 });
     }
-    if (purpose === "run" && profile.login.locks !== undefined) {
+    if ((purpose === "run" || purpose === "probe") && profile.login.locks !== undefined) {
       for (const name of [...profile.login.files, ...profile.login.locks]) {
         NodeFS.symlinkSync(path.join(loginFolder, name), path.join(state, name));
       }
@@ -624,7 +633,7 @@ const make = Effect.gen(function* () {
     project?: ConfinedProject,
   ) {
     const { driver, profile, executable, programs, folder } = installation;
-    const tempDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-pool-sandbox-" });
+    const tempDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: TEMPORARY_PREFIX });
     const base = yield* fileSystem.realPath(tempDir);
     const probeCopy = path.join(base, "project");
     const decoy = path.join(base, "personal-decoy.txt");
@@ -828,7 +837,7 @@ const make = Effect.gen(function* () {
     project?: ConfinedProject,
   ) {
     const installation = yield* resolveInstallation(input);
-    if (purpose === "run" && !installation.signedIn) {
+    if ((purpose === "run" || purpose === "probe") && !installation.signedIn) {
       return yield* new AgentSandboxUnavailableError({
         driver: input.driver,
         reason: "sign_in_needed",
@@ -878,6 +887,13 @@ const make = Effect.gen(function* () {
     return { ...agent, sessions };
   });
 
+  const probe = Effect.fn("AgentSandbox.probe")((input: AgentInstallation) =>
+    open(input, "probe").pipe(
+      Effect.map(({ agent }) => agent),
+      withError(input.driver),
+    ),
+  );
+
   const login = Effect.fn("AgentSandbox.login")(function* (input: AgentInstallation) {
     const { agent, homes, installation } = yield* open(input, "login").pipe(
       withError(input.driver),
@@ -907,7 +923,15 @@ const make = Effect.gen(function* () {
     ),
   );
 
-  return AgentSandbox.of({ check, confine, login, forgetCopy });
+  const realFolder = (folder: string) =>
+    fileSystem.realPath(folder).pipe(Effect.orElseSucceed(() => folder));
+  const privateFolders: PoolPrivateFolders = {
+    state: [stateDir, yield* realFolder(stateDir)],
+    home: userHome,
+    temporary: path.join(yield* realFolder(NodeOS.tmpdir()), TEMPORARY_PREFIX),
+  };
+
+  return AgentSandbox.of({ check, probe, confine, login, forgetCopy, privateFolders });
 });
 
 export const layer = Layer.effect(AgentSandbox, make);

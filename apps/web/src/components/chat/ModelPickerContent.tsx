@@ -467,7 +467,13 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
           )
         );
       });
-      return hasPickableFavorite ? "favorites" : props.activeInstanceId;
+      if (hasPickableFavorite) return "favorites";
+      // With nothing selected, open on the first provider that has models to pick.
+      const first =
+        activeEntry ??
+        instanceEntries.find(isProviderInstancePickerReady) ??
+        instanceEntries.find((entry) => entry.snapshot.hostedOn !== undefined);
+      return first?.instanceId ?? props.activeInstanceId;
     },
   );
   const { scanning: workspaceModelsScanning } = useProviderWorkspaceSnapshotRefresh({

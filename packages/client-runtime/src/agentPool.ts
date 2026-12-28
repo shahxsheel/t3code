@@ -9,9 +9,14 @@ import {
   type PoolSkillFile,
   type PoolStatus,
 } from "@t3tools/contracts/agentPool";
-import type { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  ORCHESTRATION_V2_POOL_DISCONNECTED_CODE,
+  type OrchestrationV2Run,
+} from "@t3tools/contracts/orchestrationV2";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
+import type { EnvironmentThreadShell } from "./state/models.ts";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
@@ -155,6 +160,22 @@ export function extensionStatusLine(
 export const isOnThisMachine = (provider: Pick<ServerProvider, "hostedOn">) =>
   provider.hostedOn === undefined;
 
+/**
+ * Whether another machine's agent is listed, online or not. A machine with none of its own then
+ * has something to pick, so it isn't one without an agent.
+ */
+export const hasSharedAgent = (
+  providers: ReadonlyArray<{
+    readonly enabled: boolean;
+    readonly hostedOn?: ServerProvider["hostedOn"] | undefined;
+  }>,
+) => providers.some((provider) => provider.hostedOn !== undefined && provider.enabled);
+
+/** The machine that has appeared since an invite was made, which means the invite was used. */
+export const machineJoinedSince = (before: PoolStatus["members"], members: PoolStatus["members"]) =>
+  members.find((member) => !before.some((known) => known.environmentId === member.environmentId)) ??
+  null;
+
 /** Picker order: this machine's agents, then other machines', each in the order given. */
 export const thisMachineFirst = <T>(
   items: ReadonlyArray<T>,
@@ -257,4 +278,42 @@ function machinesNeedingFiles(
     machines.set(hostedOn.environmentId, hostedOn.label);
   }
   return [...machines].map(([environmentId, label]) => ({ environmentId, label }));
+}
+
+/** Sent to the agent as written, like any message the user types. */
+export const POOL_CONTINUE_MESSAGE = "Continue where you left off.";
+
+export interface PoolContinueOffer {
+  readonly runId: RunId;
+  /** The machine whose agent ran the turn. */
+  readonly machineLabel: string;
+  /** Set while that machine is away, when nothing can be sent to it. */
+  readonly offline: boolean;
+}
+
+/**
+ * Whether the thread may continue a turn with one tap: its last turn stopped because the agent's
+ * machine was gone, and nothing was sent since. Stop, a usage limit, unsharing and sign-in errors
+ * end a turn without that failure code.
+ */
+export function poolContinueOffer(
+  thread: Pick<EnvironmentThreadShell, "latestRun" | "runtime"> | null | undefined,
+  runs: ReadonlyArray<Pick<OrchestrationV2Run, "id" | "status" | "providerInstanceId">> | undefined,
+  providers: ReadonlyArray<Pick<ServerProvider, "instanceId" | "hostedOn">>,
+): PoolContinueOffer | null {
+  const latest = thread?.latestRun;
+  if (
+    latest?.status !== "failed" ||
+    thread?.runtime?.lastErrorCode !== ORCHESTRATION_V2_POOL_DISCONNECTED_CODE ||
+    // A queued message is newer than the turn, and the held queue has its own Resume.
+    runs === undefined ||
+    runs.some((run) => run.status === "queued")
+  ) {
+    return null;
+  }
+  const instanceId = runs.find((run) => run.id === latest.runId)?.providerInstanceId;
+  // Gone from the list once the machine left the pool or stopped sharing.
+  const hostedOn = providers.find((provider) => provider.instanceId === instanceId)?.hostedOn;
+  if (hostedOn === undefined) return null;
+  return { runId: latest.runId, machineLabel: hostedOn.label, offline: !hostedOn.online };
 }

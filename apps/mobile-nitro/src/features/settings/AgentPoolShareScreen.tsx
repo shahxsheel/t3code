@@ -99,7 +99,13 @@ function ShareBody(props: {
         {props.pool.shareableAgents.length === 0 ? (
           <TextBlock
             title={m(msg("Nothing to share yet"))}
-            lines={[m(msg("Install and turn on Claude Code in Providers to share it."))]}
+            lines={[
+              m(
+                msg(
+                  "No agent on this machine can be shared. Turn one on in Providers, such as Claude Code or Codex.",
+                ),
+              ),
+            ]}
           />
         ) : (
           props.pool.shareableAgents.map((agent) => {

@@ -218,6 +218,13 @@ const SETTINGS_SEARCH_TERMS = {
     msg({ context: "settings search keyword" })`vibration`,
     msg({ context: "settings search keyword" })`vibrate`,
   ],
+  SettingsAgentPool: [
+    msg({ context: "settings search keyword" })`invite`,
+    msg({ context: "settings search keyword" })`shared skills`,
+    msg("Shared instructions"),
+    msg("Shared MCP servers"),
+    msg("Files Git ignores"),
+  ],
   SettingsArchive: [
     msg({ context: "settings search keyword" })`archive`,
     msg({ context: "settings search keyword" })`archived`,

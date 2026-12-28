@@ -1,5 +1,6 @@
-import type { ThreadToolOverrides } from "@t3tools/contracts/agentTools";
+import type { ResolvedMcpServer, ThreadToolOverrides } from "@t3tools/contracts/agentTools";
 import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { isPooledInstanceId, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerSettings } from "@t3tools/contracts/settings";
 
 import type { StdioServer } from "./StdioMcp.ts";
@@ -111,12 +112,18 @@ export const gatewayStillAllows = (
   thread: {
     readonly projectId: ProjectId | null;
     readonly toolOverrides?: ThreadToolOverrides | undefined;
+    readonly providerInstanceId?: ProviderInstanceId | undefined;
   } | null,
   upstream: McpGatewayUpstream | StdioServer,
+  poolServers: ReadonlyArray<ResolvedMcpServer> = [],
 ): boolean => {
   if (thread === null) return false;
-  const tools = resolveAgentTools(settings, thread.projectId, thread.toolOverrides);
-  const server = tools.servers.find((candidate) => candidate.name === upstream.name);
+  const pooled =
+    thread.providerInstanceId !== undefined && isPooledInstanceId(thread.providerInstanceId);
+  const servers = pooled
+    ? poolServers
+    : resolveAgentTools(settings, thread.projectId, thread.toolOverrides).servers;
+  const server = servers.find((candidate) => candidate.name === upstream.name);
   if (!server) return false;
   // The whole effective configuration, secrets included: a rotated or removed header or client
   // secret ends the route just as a new address does, so a route never outlives its credentials.
@@ -133,11 +140,16 @@ export const gatewayCandidate = (
   settings: ServerSettings,
   thread: Parameters<typeof gatewayStillAllows>[1],
   name: string,
+  poolServers: ReadonlyArray<ResolvedMcpServer> = [],
 ): McpGatewayUpstream | undefined => {
   if (thread === null) return undefined;
-  const server = resolveAgentTools(settings, thread.projectId, thread.toolOverrides).servers.find(
-    (candidate) => candidate.name === name,
-  );
+  const pooled =
+    thread.providerInstanceId !== undefined && isPooledInstanceId(thread.providerInstanceId);
+  const server = (
+    pooled
+      ? poolServers
+      : resolveAgentTools(settings, thread.projectId, thread.toolOverrides).servers
+  ).find((candidate) => candidate.name === name);
   return server?.transport.type === "http"
     ? { name: server.name, transport: server.transport }
     : undefined;

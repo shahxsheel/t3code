@@ -11,7 +11,9 @@ import {
 } from "@t3tools/contracts/agentPoolWire";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { OrchestrationV2ProviderCapabilities } from "@t3tools/contracts/orchestrationV2";
+import type { ServerProviderModel } from "@t3tools/contracts/server";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL } from "@t3tools/contracts/settings";
 import { isRuntimeModeAbove } from "@t3tools/contracts/providerPolicy";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -23,6 +25,9 @@ import {
   ProviderAdapterTurnStartError,
 } from "@t3tools/provider-core/server/ProviderAdapter";
 import type { ProviderContinuationRequest } from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
+import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
@@ -117,6 +122,40 @@ const withoutPartialPaths = (event: ProviderAdapterEvent, paths: PoolPaths) => {
   };
 };
 
+/** Why a session ended, as the project's machine may read it. */
+const hidingEnd = ({ reason, detail }: PoolSessionEndedError, paths: PoolPaths) =>
+  new PoolSessionEndedError({
+    reason,
+    ...(detail === undefined ? {} : { detail: paths.toProject(detail) }),
+  });
+
+/** An error or a defect of a call, as the project's machine may read it. */
+const hidingFailures = (calls: PoolHostHandlers["calls"], paths: () => PoolPaths) =>
+  Object.fromEntries(
+    Object.entries(calls).map(([name, call]) => [
+      name,
+      (...args: ReadonlyArray<never>) =>
+        (call as (...args: ReadonlyArray<never>) => Effect.Effect<unknown, PoolCallError>)(
+          ...args,
+        ).pipe(
+          Effect.mapError(
+            ({ detail, providerError }) =>
+              new PoolCallError({
+                detail: paths().toProject(detail).slice(0, 2_000),
+                ...(providerError === undefined
+                  ? {}
+                  : { providerError: paths().toProject(providerError) }),
+              }),
+          ),
+          Effect.catchDefect((defect) =>
+            Effect.logError("A pooled agent's call failed", defect).pipe(
+              Effect.andThen(Effect.die(paths().toProject(String(defect)))),
+            ),
+          ),
+        ),
+    ]),
+  ) as PoolHostHandlers["calls"];
+
 const make = Effect.gen(function* () {
   const config = yield* ServerConfig;
   const store = makeAttachmentStore(config.stateDir);
@@ -127,7 +166,8 @@ const make = Effect.gen(function* () {
   const sync = yield* ProjectSync.ProjectSync;
   const files = yield* CopyFileTools.CopyFileTools;
   const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
-  const { managedPolicy } = yield* ServerSettings.ServerSettingsService;
+  const settings = yield* ServerSettings.ServerSettingsService;
+  const { managedPolicy } = settings;
   const random = yield* SecureRandom.SecureRandom;
   const agentContext =
     yield* Effect.context<Exclude<PoolAgentEnv, McpProviderSessions.McpProviderSessions>>();
@@ -148,6 +188,19 @@ const make = Effect.gen(function* () {
     { driver, instance }: PoolLogins.ResolvedPoolInstance,
     program: string,
   ): AgentSandbox.AgentInstallation => ({ driver, instanceId: instance.instanceId, program });
+
+  const catalogs = new Map<
+    ProviderInstanceId,
+    {
+      program: string;
+      version: string | null;
+      checkedAt: number;
+      /** Unset while the machine's own provider had a list, so none was asked for. */
+      models: ReadonlyArray<ServerProviderModel> | undefined;
+    }
+  >();
+  const modelsFor = (instanceId: ProviderInstanceId, own: ReadonlyArray<ServerProviderModel>) =>
+    own.length > 0 ? own : (catalogs.get(instanceId)?.models ?? own);
 
   // ── Sessions ─────────────────────────────────────────────────────
 
@@ -176,8 +229,14 @@ const make = Effect.gen(function* () {
   });
 
   const open: PoolAgentHost["Service"]["open"] = Effect.fn("PoolAgentHost.open")(
-    function* (request, session) {
-      const { instanceId, threadId } = request;
+    function* (request, peerSession) {
+      const { instanceId, threadId, projectRoot } = request;
+      const folders = sandbox.privateFolders;
+      let paths = makePoolPaths({ projectRoot, folders });
+      const session = {
+        ...peerSession,
+        end: (error: PoolSessionEndedError) => peerSession.end(hidingEnd(error, paths)),
+      };
       const scope = yield* Effect.scope;
       const member = yield* self;
       const resolved = yield* logins.resolve(instanceId);
@@ -203,7 +262,7 @@ const make = Effect.gen(function* () {
 
       const failed = (error: { readonly message: string }) => ended("failed", error.message);
       const copy = yield* sync.attachCopy(session).pipe(Effect.mapError(failed));
-      const paths = makePoolPaths({ copyRoot: copy.root, projectRoot: request.projectRoot });
+      paths = makePoolPaths({ projectRoot, copyRoot: copy.root, folders });
       const flush = copy.flush.pipe(
         Effect.catchTags({
           ProjectSyncError: (error) =>
@@ -219,7 +278,8 @@ const make = Effect.gen(function* () {
         Effect.map((tools) =>
           tools.map((tool) => ({
             ...tool,
-            call: (given: unknown) => tool.call(given).pipe(Effect.map(paths.toCopy)),
+            call: (given: unknown, callId?: string) =>
+              tool.call(given, callId).pipe(Effect.map(paths.toCopy)),
           })),
         ),
       );
@@ -232,8 +292,15 @@ const make = Effect.gen(function* () {
           );
       const server = yield* makePoolToolServer({
         tools: [...runTools, ...fileTools],
-        forward: (name, message) =>
-          session.send({ type: "mcp", server: name, message: paths.toProject(message) }),
+        forward: (name, client, message) =>
+          session.send({
+            type: "mcp",
+            server: name,
+            client,
+            message: paths.toProject(message),
+          }),
+        close: (name, client) =>
+          session.send({ type: "mcp", server: name, client, message: null, closed: true }),
       }).pipe(
         Effect.provideService(SecureRandom.SecureRandom, random),
         Effect.mapError((error) => ended("failed", error.message)),
@@ -325,6 +392,10 @@ const make = Effect.gen(function* () {
       // ── Events ─────────────────────────────────────────────────────
 
       const sendEvent = Effect.fnUntraced(function* (event: ProviderAdapterEvent) {
+        // Answers come back under the questions as the other machine read them.
+        if (event.type === "turn_item.updated" && event.turnItem.type === "user_input_request") {
+          paths.keep(event.turnItem.questions);
+        }
         const encoded = yield* encodeProviderEvent(withoutPartialPaths(event, paths));
         yield* session.send({ type: "provider_event", event: paths.toProject(encoded) });
       });
@@ -445,14 +516,20 @@ const make = Effect.gen(function* () {
           McpProviderSessions.McpProviderSessions.of({
             ...own,
             findApprovalRequest: Effect.fnUntraced(function* (thread, message) {
-              return yield* session.call.findApprovalRequest({ threadId: thread, message }).pipe(
-                Effect.map((found) => (found === null ? undefined : withoutUndefined(found))),
-                Effect.orElseSucceed(() => undefined),
-              );
+              return yield* session.call
+                .findApprovalRequest({ threadId: thread, message: paths.toProject(message) })
+                .pipe(
+                  Effect.map((found) => (found === null ? undefined : withoutUndefined(found))),
+                  Effect.orElseSucceed(() => undefined),
+                );
             }),
             answerApprovalRequests: Effect.fnUntraced(function* (thread, message, approved) {
               yield* session.call
-                .answerApprovalRequests({ threadId: thread, message, approved })
+                .answerApprovalRequests({
+                  threadId: thread,
+                  message: paths.toProject(message),
+                  approved,
+                })
                 .pipe(Effect.ignore);
             }),
           }),
@@ -493,6 +570,7 @@ const make = Effect.gen(function* () {
             fingerprint: input.mcpServers.join("\n"),
           },
         });
+        const onUsageLimits = yield* logins.usageReporter(instanceId);
         const adapter = yield* agent
           .start({
             instance,
@@ -507,7 +585,7 @@ const make = Effect.gen(function* () {
               ),
             models: instances.getInstance(instanceId).pipe(
               Effect.flatMap((local) => local?.snapshot.getSnapshot ?? Effect.undefined),
-              Effect.map((provider) => provider?.models ?? []),
+              Effect.map((provider) => modelsFor(instanceId, provider?.models ?? [])),
             ),
             instructions: projectInstructions({
               ...input.project,
@@ -518,6 +596,7 @@ const make = Effect.gen(function* () {
                   .find((text) => text !== ""),
               ),
             }),
+            onUsageLimits,
             onContinuation,
           })
           .pipe(
@@ -701,8 +780,8 @@ const make = Effect.gen(function* () {
                 ) ?? Effect.succeed(false)),
           ),
       };
-      return {
-        calls,
+      const handlers: PoolHostHandlers = {
+        calls: hidingFailures(calls, () => paths),
         receive: (message) => {
           if (message.type === "attachment")
             return attachments.receive(message).pipe(Effect.mapError(failed));
@@ -714,23 +793,49 @@ const make = Effect.gen(function* () {
           return Effect.sync(() => {
             const heard: unknown = paths.toCopy(message.message);
             if (typeof heard === "object" && heard !== null && !Array.isArray(heard)) {
-              server.deliver(message.server, heard as Parameters<typeof server.deliver>[1]);
+              server.deliver(
+                message.server,
+                heard as Parameters<typeof server.deliver>[1],
+                message.client,
+              );
             }
           });
         },
       };
+      return {
+        ...handlers,
+        receive: (message: Parameters<typeof handlers.receive>[0]) =>
+          handlers.receive(message).pipe(Effect.mapError((error) => hidingEnd(error, paths))),
+      };
     },
+    (effect, request) =>
+      effect.pipe(
+        // Opening can fail before there is a copy, so this hides the folders by themselves.
+        Effect.mapError((error) =>
+          hidingEnd(
+            error,
+            makePoolPaths({
+              projectRoot: request.projectRoot,
+              folders: sandbox.privateFolders,
+            }),
+          ),
+        ),
+      ),
   );
 
   // ── Announcing ───────────────────────────────────────────────────
 
   /** Passed sandbox checks by instance, program and version. A failed one is tried again. */
   const checks = new Map<string, AgentSandbox.AgentCheck>();
+  let loginRevision = 0;
 
   const describe = Effect.fnUntraced(function* (
     instanceId: ProviderInstanceId,
     version: string | null,
+    ownModels: ReadonlyArray<ServerProviderModel>,
+    refreshMs: number,
   ) {
+    const revision = loginRevision;
     const resolved = yield* logins.resolve(instanceId);
     const blocked = (
       reason: NonNullable<Shareable["blockedBy"]>["reason"],
@@ -756,14 +861,53 @@ const make = Effect.gen(function* () {
         );
       }
       check = checked.success;
+      if (revision !== loginRevision) return undefined;
       checks.set(key, check);
     }
-    return check.signedIn && !(yield* logins.isExpired(instanceId))
-      ? { instanceId, blockedBy: null }
-      : blocked("signed_out", `Sign in to ${resolved.value.agent.name} for the pool to share it.`);
+    if (!check.signedIn || (yield* logins.isExpired(instanceId))) {
+      return blocked(
+        "signed_out",
+        `Sign in to ${resolved.value.agent.name} for the pool to share it.`,
+      );
+    }
+    if (resolved.value.agent.probe !== undefined) {
+      const checkedAt = yield* Clock.currentTimeMillis;
+      const cached = catalogs.get(instanceId);
+      const discover = ownModels.length === 0;
+      if (
+        cached?.program !== executable.value ||
+        cached.version !== version ||
+        (discover && cached.models === undefined) ||
+        // A little early, so the refresh that is due now isn't put off to the next one.
+        (refreshMs > 0 && checkedAt - cached.checkedAt >= refreshMs * 0.9)
+      ) {
+        const found = yield* logins.probe(resolved.value, executable.value, discover);
+        if (revision !== loginRevision) return undefined;
+        catalogs.set(instanceId, {
+          program: executable.value,
+          version,
+          checkedAt,
+          models: discover ? (found ?? cached?.models ?? []) : cached?.models,
+        });
+      }
+    }
+    return {
+      instanceId,
+      blockedBy: null,
+      models: modelsFor(instanceId, ownModels),
+    } satisfies Shareable;
   });
 
+  const refreshInterval = settings.getSettings.pipe(
+    Effect.map(
+      (current) => resolveServerBackgroundActivitySettings(current).providerHealthRefreshInterval,
+    ),
+    Effect.orElseSucceed(() => DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL),
+  );
+
   const announce = Effect.fn("PoolAgentHost.announce")(function* () {
+    const revision = loginRevision;
+    const refreshMs = Duration.toMillis(yield* refreshInterval);
     const sharedModels = (yield* self)?.sharedModels ?? [];
     const shareable: Array<Shareable> = [];
     const shared: Array<PoolSharedAgent> = [];
@@ -771,13 +915,14 @@ const make = Effect.gen(function* () {
       const { instanceId, driverKind } = local;
       const provider = yield* local.snapshot.getSnapshot;
       if (!local.enabled || provider.hostedOn !== undefined) continue;
-      const described = yield* describe(instanceId, provider.version);
+      const described = yield* describe(instanceId, provider.version, provider.models, refreshMs);
       if (described === undefined) continue;
       shareable.push(described);
-      const models = new Set(
+      const selected = new Set(
         sharedModels.flatMap((held) => (held.instanceId === instanceId ? [held.model] : [])),
       );
-      if (described.blockedBy !== null || models.size === 0) continue;
+      const models = described.models?.filter(({ slug }) => selected.has(slug)) ?? [];
+      if (described.blockedBy !== null || models.length === 0) continue;
       const capabilities = yield* local.orchestrationAdapter.getCapabilities().pipe(Effect.option);
       if (Option.isNone(capabilities)) continue;
       shared.push({
@@ -791,7 +936,8 @@ const make = Effect.gen(function* () {
           // The pool's own sign-in decides, whatever the state of the user's.
           status: "ready",
           message: undefined,
-          models: provider.models.filter(({ slug }) => models.has(slug)),
+          models,
+          usageLimits: yield* logins.usageLimits(instanceId),
           subProviders: provider.subProviders,
           showInteractionModeToggle: provider.showInteractionModeToggle,
           reportsContextWindow: provider.reportsContextWindow,
@@ -799,7 +945,7 @@ const make = Effect.gen(function* () {
         },
       });
     }
-    return { shareable, shared };
+    return revision === loginRevision ? [{ shareable, shared }] : [];
   });
 
   const instanceChanges = Stream.unwrap(
@@ -817,7 +963,26 @@ const make = Effect.gen(function* () {
         ),
         Stream.changes,
       ),
-      logins.changes.pipe(Stream.tap(() => Effect.sync(() => checks.clear()))),
+      logins.usageChanges,
+      logins.changes.pipe(
+        Stream.tap(() =>
+          Effect.sync(() => {
+            loginRevision++;
+            checks.clear();
+            catalogs.clear();
+          }),
+        ),
+      ),
+      settings.streamChanges.pipe(
+        Stream.map(
+          (current) =>
+            resolveServerBackgroundActivitySettings(current).providerHealthRefreshInterval,
+        ),
+        Stream.changesWith((left, right) => Duration.toMillis(left) === Duration.toMillis(right)),
+        Stream.switchMap((interval) =>
+          Duration.toMillis(interval) > 0 ? Stream.tick(interval) : Stream.succeed(undefined),
+        ),
+      ),
       instanceChanges.pipe(
         Stream.mapEffect(() => instances.listInstances),
         Stream.switchMap((list) =>
@@ -832,6 +997,7 @@ const make = Effect.gen(function* () {
   ).pipe(
     Stream.debounce("200 millis"),
     Stream.mapEffect(() => announce()),
+    Stream.flattenIterable,
     Stream.changesWith((left, right) => JSON.stringify(left) === JSON.stringify(right)),
     Stream.runForEach(({ shareable, shared }) =>
       Effect.andThen(
@@ -863,7 +1029,12 @@ const make = Effect.gen(function* () {
   );
 
   const hosting = Effect.gen(function* () {
-    yield* Effect.addFinalizer(() => membership.reportShareableAgents([]));
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        checks.clear();
+        catalogs.clear();
+      }).pipe(Effect.andThen(membership.reportShareableAgents([]))),
+    );
     yield* announceChanges.pipe(Effect.forkScoped);
     return yield* connection.host({
       open,

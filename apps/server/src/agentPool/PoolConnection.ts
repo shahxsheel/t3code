@@ -94,6 +94,8 @@ export class PoolSessionEndedError extends Schema.TaggedError<PoolSessionEndedEr
     reason: PoolSessionEndReason,
     /** The other machine's words for the user, such as the sandbox setup step. */
     detail: Schema.optionalKey(Schema.String),
+    /** The failure code the stopped turn is stored with. */
+    code: Schema.optionalKey(Schema.String),
   },
 ) {
   override get message(): string {

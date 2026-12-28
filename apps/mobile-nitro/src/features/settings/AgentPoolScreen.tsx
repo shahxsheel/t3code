@@ -1,5 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
-import { formatPoolInvite, parsePoolInvite } from "@t3tools/client-runtime/agent-pool";
+import {
+  formatPoolInvite,
+  machineJoinedSince,
+  parsePoolInvite,
+} from "@t3tools/client-runtime/agent-pool";
 import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
 import type { PoolInvite, PoolStatus } from "@t3tools/contracts/agentPool";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
@@ -226,8 +230,14 @@ function PoolMachineSection(props: {
   const leave = usePoolCommand(agentPoolEnvironment.leave);
   const createInvite = usePoolCommand(agentPoolEnvironment.createInvite);
   const cancelInvite = usePoolCommand(agentPoolEnvironment.cancelInvite);
-  const [invite, setInvite] = useState<PoolInvite | null>(null);
+  const [created, setCreated] = useState<{
+    readonly invite: PoolInvite;
+    /** Who was in the pool when it was made. */
+    readonly members: PoolStatus["members"];
+  } | null>(null);
   const [busy, setBusy] = useState(false);
+  const joined = created === null ? null : machineJoinedSince(created.members, pool.members);
+  const invite = joined === null ? (created?.invite ?? null) : null;
   const until =
     invite === null
       ? ""
@@ -242,6 +252,9 @@ function PoolMachineSection(props: {
       }
     >
       <TextBlock title={m(msg`${{ machine: label }} is in a pool`)} lines={[]} />
+      {canInvite && joined !== null ? (
+        <Note>{m(msg`${{ machine: joined.label }} joined.`)}</Note>
+      ) : null}
       {canInvite ? (
         invite === null ? (
           <ActionRow
@@ -260,18 +273,27 @@ function PoolMachineSection(props: {
               : {
                   problem: m(
                     msg(
-                      "Other machines can't reach this one. In Connections on it, turn on network access, Tailscale or T3 Connect.",
+                      "Other machines can't reach this one. On it, turn on network access or T3 Connect in Sharing & access, or set up Tailscale.",
                     ),
                   ),
                 })}
             onPress={() => {
               setBusy(true);
+              // Another machine's invite may be the one that was used, leaving ours open.
+              if (created !== null) {
+                void cancelInvite(
+                  { environmentId, input: { code: created.invite.code } },
+                  m(msg("Could not cancel the invite")),
+                );
+              }
               void createInvite(
                 { environmentId, input: {} },
                 m(msg("Could not create an invite")),
-              ).then((created) => {
+              ).then((result) => {
                 setBusy(false);
-                if (created?._tag === "Success") setInvite(created.value);
+                if (result?._tag === "Success") {
+                  setCreated({ invite: result.value, members: pool.members });
+                }
               });
             }}
           />
@@ -291,7 +313,7 @@ function PoolMachineSection(props: {
               title={m(msg("Cancel invite"))}
               onPress={() => {
                 const current = invite;
-                setInvite(null);
+                setCreated(null);
                 void cancelInvite(
                   { environmentId, input: { code: current.code } },
                   m(msg("Could not cancel the invite")),
@@ -316,7 +338,7 @@ function PoolMachineSection(props: {
               destructive: true,
             }).then((ok) => {
               if (!ok) return;
-              setInvite(null);
+              setCreated(null);
               void leave({ environmentId, input: {} }, m(msg("Could not leave the pool")));
             });
           }}

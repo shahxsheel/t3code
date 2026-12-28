@@ -126,6 +126,23 @@ describe("claudeUsageResponseToLimits", () => {
 });
 
 describe("claudeRateLimitEventToUpdate", () => {
+  it("reads every window of a rejected event, which has no utilization of its own", () => {
+    const rejected = {
+      status: "rejected" as const,
+      rateLimitType: "five_hour" as const,
+      unifiedWindows: { five_hour: { utilization: 1 }, seven_day: { utilization: 0.46 } },
+    };
+    expect(
+      claudeRateLimitEventToUpdate(rejected, noNames)?.windows.map((window) => [
+        window.id,
+        window.usedPercent,
+      ]),
+    ).toEqual([
+      ["five_hour", 100],
+      ["seven_day", 46],
+    ]);
+  });
+
   it("scales the 0–1 utilization and epoch-second reset onto the probe's window id", () => {
     expect(
       claudeRateLimitEventToUpdate(

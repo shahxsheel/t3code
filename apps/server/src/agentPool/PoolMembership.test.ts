@@ -237,12 +237,15 @@ it.effect("only leaving the pool counts as a departure, not a policy or an unrea
     expect(yield* hasDeparted(yield* startMachine("b", { stateFolder }))).toBe(true);
     expect(yield* hasDeparted(yield* startMachine("b", { stateFolder, policy }))).toBe(true);
 
-    const { stateDir } = Context.get(a.services, ServerConfig);
-    yield* Context.get(a.services, FileSystem.FileSystem).writeFileString(
+    // Alone in its pool: another member's news would have it save the file again.
+    const lone = yield* startMachine("c");
+    yield* lone.membership.join(null);
+    const { stateDir } = Context.get(lone.services, ServerConfig);
+    yield* Context.get(lone.services, FileSystem.FileSystem).writeFileString(
       `${stateDir}/agent-pool.json`,
       "{",
     );
-    const unreadable = yield* startMachine("a", { stateFolder: a.stateFolder });
+    const unreadable = yield* startMachine("c", { stateFolder: lone.stateFolder });
     expect((yield* unreadable.membership.status).poolId).toBeNull();
     expect(yield* hasDeparted(unreadable)).toBe(false);
   }),

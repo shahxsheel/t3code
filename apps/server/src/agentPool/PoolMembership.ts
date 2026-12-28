@@ -3,8 +3,10 @@ import {
   isNewerPoolVersion,
   MAX_POOL_SETUP_BYTES,
   POOL_JOIN_ROUTE,
+  PoolFormerAgent,
   type PoolInvite,
   PoolJoinRequest,
+  PoolMachineAgent,
   type PoolMember,
   PoolRequestError,
   type PoolSecretRef,
@@ -25,11 +27,12 @@ import {
   PoolSharedAgent,
 } from "@t3tools/contracts/agentPoolWire";
 import type { ResolvedMcpServer } from "@t3tools/contracts/agentTools";
-import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, TrimmedNonEmptyString } from "@t3tools/contracts/baseSchemas";
 import {
   AGENT_POOL_DRIVER,
   AgentPoolInstanceConfig,
   pooledInstanceId,
+  ProviderDriverKind,
   type ProviderInstanceHostedOn,
   ProviderInstanceId,
 } from "@t3tools/contracts/providerInstance";
@@ -62,6 +65,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
+import * as Struct from "effect/Struct";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -87,6 +91,7 @@ const POOL_FILE = "agent-pool.json";
 const INVITE_LIFETIME = Duration.minutes(10);
 const PROOF_LIFETIME = Duration.minutes(1);
 const ADDRESS_CHECK = Duration.minutes(1);
+const MAX_FORMER_AGENTS = 50;
 
 export class PoolStorageError extends Schema.TaggedError<PoolStorageError>()("PoolStorageError", {
   operation: Schema.Literals(["read", "write"]),
@@ -103,6 +108,15 @@ export class PoolNotJoinedError extends Schema.TaggedError<PoolNotJoinedError>()
 ) {
   override get message(): string {
     return "This machine has not joined an agent pool.";
+  }
+}
+
+export class PoolTurnedOffError extends Schema.TaggedError<PoolTurnedOffError>()(
+  "PoolTurnedOffError",
+  {},
+) {
+  override get message(): string {
+    return "The agent pool is off on this machine. Turn it on first.";
   }
 }
 
@@ -208,7 +222,10 @@ export class PoolMembership extends Context.Service<
       invite: PoolInvite | null,
     ) => Effect.Effect<void, PoolJoinError | PoolStorageError | ManagedPolicyRefusedError>;
     /** Kept in memory only, so a restart withdraws it, as leaving the pool does. */
-    readonly createInvite: Effect.Effect<PoolInvite, PoolNotJoinedError | PoolNoAddressError>;
+    readonly createInvite: Effect.Effect<
+      PoolInvite,
+      PoolNotJoinedError | PoolTurnedOffError | PoolNoAddressError
+    >;
     /** Withdraws one unused invite. */
     readonly cancelInvite: (code: string) => Effect.Effect<void>;
     /** Uses the code up even when a later step fails. */
@@ -223,13 +240,16 @@ export class PoolMembership extends Context.Service<
     readonly removeMember: (
       environmentId: EnvironmentId,
     ) => Effect.Effect<void, PoolNotJoinedError | PoolStorageError>;
+    /**
+     * Turns the pool off or back on for this machine, which stays a member either way. While off
+     * it shares nothing and uses nothing.
+     */
+    readonly setEnabled: (
+      enabled: boolean,
+    ) => Effect.Effect<void, PoolNotJoinedError | PoolStorageError>;
     readonly setSharedModels: (
       models: ReadonlyArray<PoolSharedModel>,
       taskLimits?: ReadonlyArray<PoolTaskLimit>,
-    ) => Effect.Effect<void, PoolNotJoinedError | PoolStorageError>;
-    /** Only writes it. What runs when the pool is turned off is stopped by the caller. */
-    readonly setEnabled: (
-      enabled: boolean,
     ) => Effect.Effect<void, PoolNotJoinedError | PoolStorageError>;
     readonly setup: Effect.Effect<ReadonlyArray<PoolSetupEntry>, PoolNotJoinedError>;
     /** Keeps on this machine every MCP value the user didn't mark safe, and shares only its name. */
@@ -312,8 +332,14 @@ export class PoolMembership extends Context.Service<
       readonly encrypted: boolean;
       /** Absent keeps the last list, so an offline machine's models stay listed. */
       readonly agents?: ReadonlyArray<PoolSharedAgent>;
+      /** Everything it has, sent with `agents`. */
+      readonly machineAgents?: ReadonlyArray<PoolMachineAgent>;
     }) => Effect.Effect<void>;
-    readonly reportShareableAgents: (agents: PoolStatus["shareableAgents"]) => Effect.Effect<void>;
+    /** `own` is what this machine announces about its agents. */
+    readonly reportShareableAgents: (
+      agents: PoolStatus["shareableAgents"],
+      own?: ReadonlyArray<PoolMachineAgent>,
+    ) => Effect.Effect<void>;
     /** What `PoolTasks` holds, for this machine's clients. */
     readonly reportTasks: (input: {
       readonly tasks: ReadonlyArray<PoolTask>;
@@ -339,6 +365,29 @@ export const toRequestError = (error: { readonly message: string }) =>
   new PoolRequestError({ message: error.message });
 
 type SharedAgents = Readonly<Record<string, ReadonlyArray<PoolSharedAgent>>>;
+type MachineAgents = Readonly<Record<string, ReadonlyArray<PoolMachineAgent>>>;
+
+/** Lists saved before `endingModels` existed still open. */
+const StoredSharedAgent = PoolSharedAgent.mapFields(
+  Struct.assign({
+    endingModels: Schema.Array(TrimmedNonEmptyString).pipe(
+      Schema.withDecodingDefaultKey(Effect.succeed([])),
+    ),
+  }),
+);
+/** Empty in a file from before the field, or when a new version can't read what is there. */
+const storedMachineAgents = Schema.Record(Schema.String, Schema.Array(PoolMachineAgent)).pipe(
+  Schema.catchDecoding(() => Effect.succeedSome({})),
+  Schema.withDecodingDefaultKey(Effect.succeed({})),
+);
+/** What the user set on a pooled provider instance, kept while the instance is gone. */
+const ShelvedInstance = Schema.Struct({
+  environmentId: EnvironmentId,
+  displayName: Schema.optionalKey(TrimmedNonEmptyString),
+  accentColor: Schema.optionalKey(TrimmedNonEmptyString),
+  enabled: Schema.optionalKey(Schema.Boolean),
+});
+type Shelved = Readonly<Record<string, typeof ShelvedInstance.Type>>;
 
 const StoredPool = Schema.Struct({
   state: Schema.NullOr(PoolState),
@@ -347,8 +396,20 @@ const StoredPool = Schema.Struct({
   /** The definition the user allowed here, as `fingerprintOf` names it, per server that runs one. */
   approved: Schema.Record(Schema.String, Schema.String),
   /** Last lists heard. Dropped when a new version can't read them: the next connection sends one. */
-  agents: Schema.Record(Schema.String, Schema.Array(PoolSharedAgent)).pipe(
+  agents: Schema.Record(Schema.String, Schema.Array(StoredSharedAgent)).pipe(
     Schema.catchDecoding(() => Effect.succeedSome({})),
+  ),
+  /** As last heard from each member. */
+  machineAgents: storedMachineAgents,
+  /** Every name heard from each member, so what goes away can still be named. */
+  heard: storedMachineAgents,
+  formerAgents: Schema.Array(PoolFormerAgent).pipe(
+    Schema.catchDecoding(() => Effect.succeedSome([])),
+    Schema.withDecodingDefaultKey(Effect.succeed([])),
+  ),
+  shelved: Schema.Record(Schema.String, ShelvedInstance).pipe(
+    Schema.catchDecoding(() => Effect.succeedSome({})),
+    Schema.withDecodingDefaultKey(Effect.succeed({})),
   ),
 });
 const StoredPoolJson = Schema.fromJsonString(Schema.toCodecJson(StoredPool));
@@ -365,6 +426,7 @@ const encodeTransport = Schema.encodeEffect(
 );
 const sameStatus = Schema.toEquivalence(PoolStatus);
 const sameAgents = Schema.toEquivalence(Schema.Array(PoolSharedAgent));
+const sameMachineAgents = Schema.toEquivalence(Schema.Array(PoolMachineAgent));
 
 interface View {
   readonly state: PoolState | null;
@@ -372,6 +434,12 @@ interface View {
   /** `left` while this machine is in no pool. */
   readonly departed: PoolState | null;
   readonly agents: SharedAgents;
+  readonly machineAgents: MachineAgents;
+  readonly heard: MachineAgents;
+  /** This machine's own. Not saved. */
+  readonly own: ReadonlyArray<PoolMachineAgent>;
+  readonly formerAgents: ReadonlyArray<PoolFormerAgent>;
+  readonly shelved: Shelved;
   readonly approved: Readonly<Record<string, string>>;
   readonly unapproved: PoolStatus["unapprovedServers"];
   /** The members with a socket, and whether it is encrypted. */
@@ -386,8 +454,10 @@ interface View {
 
 const peerAgentIn = (
   { state, agents, online }: View,
+  self: EnvironmentId,
   { environmentId, instanceId }: ProviderInstanceHostedOn,
 ): PeerAgent | null => {
+  if (offReason(state, environmentId, self) !== undefined) return null;
   const member = activeMember(state, environmentId);
   const agent = agents[environmentId]?.find((held) => held.instanceId === instanceId);
   return member === undefined || agent === undefined
@@ -400,6 +470,11 @@ const EMPTY: View = {
   left: null,
   departed: null,
   agents: {},
+  machineAgents: {},
+  heard: {},
+  own: [],
+  formerAgents: [],
+  shelved: {},
   approved: {},
   unapproved: [],
   online: new Map(),
@@ -412,6 +487,66 @@ const EMPTY: View = {
 
 export const activeMember = (state: PoolState | null, environmentId: EnvironmentId) =>
   state?.members.find((member) => member.environmentId === environmentId && !member.removed);
+
+/**
+ * Why an agent of `host` can't work for `project` while one of the two has the pool off, as the
+ * user reads it. Undefined when it can.
+ */
+export const offReason = (state: PoolState | null, host: EnvironmentId, project: EnvironmentId) => {
+  const hosting = activeMember(state, host);
+  if (hosting?.off) return `${hosting.label} turned the agent pool off.`;
+  const using = activeMember(state, project);
+  return using?.off ? `The agent pool is off on ${using.label}.` : undefined;
+};
+
+export const isOffReason = (detail: string) =>
+  detail.endsWith(" turned the agent pool off.") || detail.startsWith("The agent pool is off on ");
+
+const heardFrom = (agents: ReadonlyArray<PoolSharedAgent>): ReadonlyArray<PoolMachineAgent> =>
+  agents.map(({ instanceId, driver, provider }) => ({
+    instanceId,
+    driver,
+    name: provider.displayName?.trim() || driver,
+    state: "shared",
+    models: provider.models.map(({ slug, name }) => ({ slug, name })),
+  }));
+
+/** `held` with what `next` says, forgetting no agent or model. */
+const remember = (held: ReadonlyArray<PoolMachineAgent>, next: ReadonlyArray<PoolMachineAgent>) => {
+  const byId = new Map(held.map((agent) => [agent.instanceId, agent]));
+  for (const agent of next) {
+    const models = new Map(
+      [...(byId.get(agent.instanceId)?.models ?? []), ...agent.models].map((model) => [
+        model.slug,
+        model,
+      ]),
+    );
+    byId.set(agent.instanceId, { ...agent, models: [...models.values()] });
+  }
+  return [...byId.values()];
+};
+
+/** An agent of another member that this machine can use, with the names of its models. */
+interface Usable {
+  readonly environmentId: EnvironmentId;
+  readonly machineLabel: string;
+  readonly driver: ProviderDriverKind;
+  readonly name: string;
+  readonly models: ReadonlyMap<string, string>;
+}
+
+/** Why `usable`, which this machine could use before `next`, can't be used any more. */
+const goneReason = (
+  next: PoolState | null,
+  self: EnvironmentId,
+  { environmentId }: Usable,
+): PoolFormerAgent["reason"] => {
+  if (next === null) return "self_left";
+  if (activeMember(next, self)?.off) return "self_off";
+  const member = activeMember(next, environmentId);
+  if (member === undefined) return "removed";
+  return member.off ? "off" : "not_shared";
+};
 
 /** All that a machine learns once it, or the one telling it, is out of the pool. */
 const removalOf = (state: PoolState | null, environmentId: EnvironmentId): PoolState | null => {
@@ -566,16 +701,17 @@ const make = Effect.gen(function* () {
   /** Agents whose driver isn't known yet are listed only by id, so a restart removes none. */
   const sharedInstances = Effect.fnUntraced(function* (
     state: PoolState | null,
-    agents: SharedAgents,
+    heard: MachineAgents,
   ) {
     const shared = new Set<ProviderInstanceId>();
     const instances = new Map<ProviderInstanceId, ProviderInstanceHostedOn>();
-    for (const member of state?.members ?? []) {
-      if (member.removed || member.environmentId === self) continue;
+    const off = activeMember(state, self)?.off === true;
+    for (const member of off ? [] : (state?.members ?? [])) {
+      if (member.removed || member.off || member.environmentId === self) continue;
       for (const instanceId of new Set(member.sharedModels.map((model) => model.instanceId))) {
         const id = yield* instanceIdOf(member.environmentId, instanceId);
         shared.add(id);
-        const agent = agents[member.environmentId]?.find((held) => held.instanceId === instanceId);
+        const agent = heard[member.environmentId]?.find((held) => held.instanceId === instanceId);
         if (agent === undefined) continue;
         const { driver } = agent;
         instances.set(id, { environmentId: member.environmentId, instanceId, driver });
@@ -584,8 +720,42 @@ const make = Effect.gen(function* () {
     return { shared, instances };
   });
 
+  /** `shelved` with the user's fields of every instance that is about to go. */
+  const shelve = Effect.fnUntraced(
+    function* (shelved: Shelved, kept: ReadonlySet<ProviderInstanceId>, state: PoolState | null) {
+      const { providerInstances } = yield* settings.getSettings;
+      const next: Record<string, typeof ShelvedInstance.Type> = { ...shelved };
+      for (const [id, instance] of Object.entries(providerInstances)) {
+        if (instance.driver !== AGENT_POOL_DRIVER || kept.has(ProviderInstanceId.make(id))) {
+          continue;
+        }
+        const held = decodeInstanceConfig(instance.config);
+        if (Option.isNone(held)) continue;
+        const { displayName, accentColor, enabled } = instance;
+        const own = {
+          ...(displayName === undefined ? {} : { displayName }),
+          ...(accentColor === undefined ? {} : { accentColor }),
+          ...(enabled === undefined ? {} : { enabled }),
+        };
+        if (Object.keys(own).length === 0) delete next[id];
+        else next[id] = { environmentId: held.value.hostedOn.environmentId, ...own };
+      }
+      return Object.fromEntries(
+        Object.entries(next).filter(([, held]) => activeMember(state, held.environmentId)),
+      );
+    },
+    (effect, shelved) =>
+      effect.pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("Could not keep the pooled agents' settings", cause).pipe(
+            Effect.as(shelved),
+          ),
+        ),
+      ),
+  );
+
   const syncInstances = Effect.fn("PoolMembership.syncInstances")(
-    function* (wanted: Effect.Success<ReturnType<typeof sharedInstances>>) {
+    function* (wanted: Effect.Success<ReturnType<typeof sharedInstances>>, shelved: Shelved) {
       const { providerInstances } = yield* settings.getSettings;
       for (const [id, instance] of Object.entries(providerInstances)) {
         const instanceId = ProviderInstanceId.make(id);
@@ -600,10 +770,11 @@ const make = Effect.gen(function* () {
         );
         // The id already names the machine and its instance.
         if (Option.isSome(held) && held.value.driver === hostedOn.driver) continue;
+        const { environmentId: _, ...own } = shelved[instanceId] ?? {};
         yield* settings.updateProviderInstance({
           operation: "upsert",
           instanceId,
-          instance: { ...existing, driver: AGENT_POOL_DRIVER, config: { hostedOn } },
+          instance: { ...own, ...existing, driver: AGENT_POOL_DRIVER, config: { hostedOn } },
         });
       }
     },
@@ -612,11 +783,79 @@ const make = Effect.gen(function* () {
     ),
   );
 
+  // ── What goes away ───────────────────────────────────────────────
+
+  const usableAgents = Effect.fnUntraced(function* (state: PoolState | null, heard: MachineAgents) {
+    const usable = new Map<ProviderInstanceId, Usable>();
+    if (activeMember(state, self)?.off) return usable;
+    for (const member of state?.members ?? []) {
+      if (member.removed || member.off || member.environmentId === self) continue;
+      for (const agent of heard[member.environmentId] ?? []) {
+        const names = new Map(agent.models.map(({ slug, name }) => [String(slug), String(name)]));
+        const models = new Map(
+          member.sharedModels.flatMap(({ instanceId, model }) =>
+            instanceId === agent.instanceId
+              ? [[String(model), names.get(model) ?? String(model)] as const]
+              : [],
+          ),
+        );
+        if (models.size === 0) continue;
+        usable.set(yield* instanceIdOf(member.environmentId, agent.instanceId), {
+          environmentId: member.environmentId,
+          machineLabel: member.label,
+          driver: agent.driver,
+          name: agent.name,
+          models,
+        });
+      }
+    }
+    return usable;
+  });
+
+  const formerAgentsAfter = Effect.fnUntraced(function* (
+    before: View,
+    state: PoolState | null,
+    heard: MachineAgents,
+  ) {
+    const had = yield* usableAgents(before.state, before.heard);
+    const has = yield* usableAgents(state, heard);
+    const now = DateTime.formatIso(yield* DateTime.now);
+    let former = before.formerAgents.flatMap((entry) => {
+      const back = has.get(entry.instanceId);
+      if (back === undefined) return [entry];
+      const models = entry.models.filter(({ slug }) => !back.models.has(slug));
+      return models.length === 0 ? [] : [{ ...entry, models }];
+    });
+    for (const [instanceId, agent] of had) {
+      const lost = [...agent.models].filter(([slug]) => !has.get(instanceId)?.models.has(slug));
+      if (lost.length === 0) continue;
+      const earlier = former.find((entry) => entry.instanceId === instanceId)?.models ?? [];
+      const models = new Map([
+        ...earlier.map(({ slug, name }) => [String(slug), String(name)] as const),
+        ...lost,
+      ]);
+      former = [
+        {
+          instanceId,
+          driver: agent.driver,
+          name: agent.name,
+          machineLabel: agent.machineLabel,
+          models: [...models].map(([slug, name]) => ({ slug, name })),
+          reason: goneReason(state, self, agent),
+          endedAt: now,
+        },
+        ...former.filter((entry) => entry.instanceId !== instanceId),
+      ];
+    }
+    return former.slice(0, MAX_FORMER_AGENTS);
+  });
+
   // ── State ────────────────────────────────────────────────────────
 
   /** The only writer of the pool. Callers hold `lock`. */
   const save = Effect.fn("PoolMembership.save")(function* (
-    change: Pick<View, "state" | "left" | "agents"> & Partial<Pick<View, "approved">>,
+    change: Pick<View, "state" | "left" | "agents"> &
+      Partial<Pick<View, "approved" | "machineAgents" | "heard">>,
   ) {
     const before = yield* SubscriptionRef.get(view);
     const servers = new Set(
@@ -627,7 +866,17 @@ const make = Effect.gen(function* () {
     const approved = Object.fromEntries(
       Object.entries(change.approved ?? before.approved).filter(([name]) => servers.has(name)),
     );
-    const next = { ...change, approved };
+    const machineAgents = change.machineAgents ?? (change.state ? before.machineAgents : {});
+    const heard = change.heard ?? (change.state ? before.heard : {});
+    const wanted = yield* sharedInstances(change.state, heard);
+    const next = {
+      ...change,
+      approved,
+      machineAgents,
+      heard,
+      formerAgents: yield* formerAgentsAfter(before, change.state, heard),
+      shelved: yield* shelve(before.shelved, wanted.shared, change.state),
+    };
     const contents = yield* encodeStored(next).pipe(
       Effect.mapError((cause) => new PoolStorageError({ operation: "write", cause })),
     );
@@ -636,13 +885,14 @@ const make = Effect.gen(function* () {
       Effect.provideService(Path.Path, path),
       Effect.mapError((cause) => new PoolStorageError({ operation: "write", cause })),
     );
-    if (next.state?.poolId !== before.state?.poolId) invites.clear();
+    if (next.state?.poolId !== before.state?.poolId || activeMember(next.state, self)?.off) {
+      invites.clear();
+    }
     const kept = new Set(secretRefs(next.state).map(refKey));
     for (const ref of secretRefs(before.state)) {
       if (kept.has(refKey(ref))) continue;
       yield* secretName(ref).pipe(Effect.flatMap(secrets.remove), Effect.ignore({ log: true }));
     }
-    const wanted = yield* sharedInstances(next.state, next.agents);
     const missing = yield* missingSecrets(next.state);
     const unapproved = yield* unapprovedServers(next.state, approved);
     yield* SubscriptionRef.update(view, (current) => ({
@@ -654,7 +904,7 @@ const make = Effect.gen(function* () {
       unapproved,
       instances: wanted.instances,
     }));
-    yield* syncInstances(wanted);
+    yield* syncInstances(wanted, next.shelved);
   }, Effect.uninterruptible);
 
   const joined = SubscriptionRef.get(view).pipe(
@@ -675,17 +925,21 @@ const make = Effect.gen(function* () {
 
   /** Saves `state`, or leaves the pool when it says this machine was removed. */
   const adopt = Effect.fnUntraced(function* (state: PoolState, approved?: View["approved"]) {
-    const { agents, left } = yield* SubscriptionRef.get(view);
+    const { agents, left, machineAgents, heard } = yield* SubscriptionRef.get(view);
     if (activeMember(state, self) === undefined) {
       return yield* save({ state: null, left: { ...state, setup: [] }, agents: {} });
     }
     const members = new Set(
       state.members.flatMap((member) => (member.removed ? [] : [String(member.environmentId)])),
     );
+    const ofMembers = <Held>(lists: Readonly<Record<string, Held>>) =>
+      Object.fromEntries(Object.entries(lists).filter(([id]) => members.has(id)));
     yield* save({
       state,
       left,
-      agents: Object.fromEntries(Object.entries(agents).filter(([id]) => members.has(id))),
+      agents: ofMembers(agents),
+      machineAgents: ofMembers(machineAgents),
+      heard: ofMembers(heard),
       ...(approved === undefined ? {} : { approved }),
     });
   });
@@ -816,8 +1070,9 @@ const make = Effect.gen(function* () {
   }).pipe(Effect.withSpan("PoolMembership.createInvite"));
 
   const addInvite = Effect.fnUntraced(function* (urls: PoolInvite["urls"]) {
-    // Again under the lock: the pool may be gone since, and its invites with it.
-    yield* joined;
+    // Again under the lock: the pool may be gone or off since, and its invites with it.
+    const { state } = yield* joined;
+    if (activeMember(state, self)?.off) return yield* new PoolTurnedOffError();
     const now = yield* DateTime.now;
     for (const [code, expiresAt] of invites) {
       if (expiresAt <= now.epochMilliseconds) invites.delete(code);
@@ -1023,28 +1278,30 @@ const make = Effect.gen(function* () {
 
   const toStatus = (current: View): PoolStatus => ({
     poolId: current.state?.poolId ?? null,
-    enabled: true,
-    members: (current.state?.members ?? []).flatMap((member) =>
-      member.removed
-        ? []
-        : [
-            {
-              environmentId: member.environmentId,
-              label: member.label,
-              self: member.environmentId === self,
-              online: member.environmentId === self || current.online.has(member.environmentId),
-              off: member.off === true,
-              agents: [],
-              encrypted: current.online.get(member.environmentId) ?? null,
-              sharedModels: member.sharedModels,
-            },
-          ],
-    ),
+    enabled: activeMember(current.state, self)?.off !== true,
+    members: (current.state?.members ?? []).flatMap((member) => {
+      if (member.removed) return [];
+      const agents =
+        member.environmentId === self ? current.own : current.machineAgents[member.environmentId];
+      return [
+        {
+          environmentId: member.environmentId,
+          label: member.label,
+          self: member.environmentId === self,
+          online: member.environmentId === self || current.online.has(member.environmentId),
+          off: member.off === true,
+          agents: member.off ? [] : (agents ?? []),
+          encrypted: current.online.get(member.environmentId) ?? null,
+          // Its own page still shows what is ticked.
+          sharedModels: member.off && member.environmentId !== self ? [] : member.sharedModels,
+        },
+      ];
+    }),
     shareableAgents: current.shareable,
     taskLimits: activeMember(current.state, self)?.taskLimits ?? [],
     tasks: current.tasks,
     pendingChange: current.pendingChange,
-    formerAgents: [],
+    formerAgents: current.formerAgents,
     hasAddress: (activeMember(current.state, self)?.urls.length ?? 0) > 0,
     setupRevision: (current.state?.setup ?? [])
       .map(({ version }) => `${version.counter}.${version.environmentId}`)
@@ -1056,7 +1313,7 @@ const make = Effect.gen(function* () {
   const reportPeer: PoolMembership["Service"]["reportPeer"] = Effect.fn(
     "PoolMembership.reportPeer",
   )(
-    function* ({ environmentId, online, encrypted, agents }) {
+    function* ({ environmentId, online, encrypted, agents, machineAgents }) {
       const current = yield* SubscriptionRef.get(view);
       if (activeMember(current.state, environmentId) === undefined) return;
       if (current.online.get(environmentId) !== (online ? encrypted : undefined)) {
@@ -1065,10 +1322,30 @@ const make = Effect.gen(function* () {
         else next.delete(environmentId);
         yield* SubscriptionRef.update(view, (held) => ({ ...held, online: next }));
       }
+      if (agents === undefined) return;
       const known = current.agents[environmentId];
-      if (agents === undefined || (known !== undefined && sameAgents(known, agents))) return;
+      const knownMachine = current.machineAgents[environmentId];
+      const has = machineAgents ?? knownMachine ?? [];
+      if (
+        known !== undefined &&
+        sameAgents(known, agents) &&
+        sameMachineAgents(knownMachine ?? [], has)
+      )
+        return;
       const { state, left } = current;
-      yield* save({ state, left, agents: { ...current.agents, [environmentId]: agents } });
+      yield* save({
+        state,
+        left,
+        agents: { ...current.agents, [environmentId]: agents },
+        machineAgents: { ...current.machineAgents, [environmentId]: has },
+        heard: {
+          ...current.heard,
+          [environmentId]: remember(
+            remember(current.heard[environmentId] ?? [], heardFrom(agents)),
+            has,
+          ),
+        },
+      });
     },
     Effect.catch((error) => Effect.logWarning(error.message, error)),
     lock.withPermits(1),
@@ -1115,17 +1392,23 @@ const make = Effect.gen(function* () {
   yield* SubscriptionRef.set(view, { ...EMPTY, departed });
   // A policy that rules the pool out leaves the file and the user's instances for when it changes.
   if (allowed && Option.isSome(stored)) {
-    const { state, agents, approved } = stored.value;
-    const wanted = yield* sharedInstances(state, agents);
+    const { state, agents, approved, shelved } = stored.value;
+    // A file from before names were kept still has them in the lists.
+    const heard = { ...stored.value.heard };
+    for (const [environmentId, list] of Object.entries(agents)) {
+      heard[environmentId] ??= heardFrom(list);
+    }
+    const wanted = yield* sharedInstances(state, heard);
     yield* SubscriptionRef.set(view, {
       ...EMPTY,
       ...stored.value,
+      heard,
       departed,
       instances: wanted.instances,
       missingSecrets: yield* missingSecrets(state),
       unapproved: yield* unapprovedServers(state, approved),
     });
-    yield* forkParked(lock.withPermits(1)(syncInstances(wanted)).pipe(Effect.asVoid));
+    yield* forkParked(lock.withPermits(1)(syncInstances(wanted, shelved)).pipe(Effect.asVoid));
   }
   // A machine nobody can reach at its old addresses hears of no change, so it looks for itself.
   if (allowed) yield* forkParked(Effect.repeat(refreshSelf, Schedule.spaced(ADDRESS_CHECK)));
@@ -1147,6 +1430,9 @@ const make = Effect.gen(function* () {
     removeMember: Effect.fn("PoolMembership.removeMember")(function* (environmentId) {
       yield* editMember(environmentId, { removed: true, sharedModels: [] });
     }),
+    setEnabled: Effect.fn("PoolMembership.setEnabled")(function* (enabled) {
+      yield* editMember(self, { off: !enabled });
+    }),
     setSharedModels: Effect.fn("PoolMembership.setSharedModels")(
       function* (sharedModels, taskLimits) {
         yield* editMember(self, {
@@ -1155,9 +1441,6 @@ const make = Effect.gen(function* () {
         });
       },
     ),
-    setEnabled: Effect.fn("PoolMembership.setEnabled")(function* (enabled) {
-      yield* editMember(self, { off: !enabled });
-    }),
     setup: joined.pipe(Effect.map(({ state }) => state.setup)),
     editSetup,
     saveSecret,
@@ -1188,18 +1471,21 @@ const make = Effect.gen(function* () {
       return state === null ? removalOf(left, self) : removalOf(state, environmentId);
     }),
     reportPeer,
-    reportShareableAgents: Effect.fn("PoolMembership.reportShareableAgents")(function* (shareable) {
-      yield* SubscriptionRef.update(view, (current) => ({ ...current, shareable }));
+    reportShareableAgents: Effect.fn("PoolMembership.reportShareableAgents")(function* (
+      shareable,
+      own = [],
+    ) {
+      yield* SubscriptionRef.update(view, (current) => ({ ...current, shareable, own }));
     }),
     reportTasks: Effect.fn("PoolMembership.reportTasks")(function* (held) {
       yield* SubscriptionRef.update(view, (current) => ({ ...current, ...held }));
     }),
     peerAgent: Effect.fn("PoolMembership.peerAgent")(function* (hostedOn) {
-      return Option.fromNullOr(peerAgentIn(yield* SubscriptionRef.get(view), hostedOn));
+      return Option.fromNullOr(peerAgentIn(yield* SubscriptionRef.get(view), self, hostedOn));
     }),
     peerAgentChanges: (hostedOn) =>
       SubscriptionRef.changes(view).pipe(
-        Stream.map((held) => peerAgentIn(held, hostedOn)),
+        Stream.map((held) => peerAgentIn(held, self, hostedOn)),
         Stream.changesWith(
           (before, after) =>
             before?.agent === after?.agent &&

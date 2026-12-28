@@ -99,7 +99,12 @@ export const AgentPoolDriver: ProviderDriver<AgentPoolInstanceConfig, AgentPoolD
         models: provider.models,
         usageLimits: provider.usageLimits,
         subProviders: provider.subProviders,
-        hostedOn: { ...hostedOn, label, online },
+        hostedOn: {
+          ...hostedOn,
+          label,
+          online,
+          ...(agent.endingModels.length > 0 ? { endingModels: agent.endingModels } : {}),
+        },
       } satisfies ServerProvider;
     });
     const getSnapshot = membership.peerAgent(hostedOn).pipe(Effect.flatMap(snapshotOf));

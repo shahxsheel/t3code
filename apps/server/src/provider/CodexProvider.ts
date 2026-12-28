@@ -37,7 +37,11 @@ import type {
 } from "@t3tools/contracts/server";
 import { type CodexSettings, ServerSettingsError } from "@t3tools/contracts/settings";
 
-import { codexModelFamily, createModelCapabilities } from "@t3tools/shared/model";
+import {
+  codexModelDisplayName,
+  codexModelFamily,
+  createModelCapabilities,
+} from "@t3tools/shared/model";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import {
   codexAppServerArgs,
@@ -377,7 +381,7 @@ function parseCodexModelListResponse(
 ): ReadonlyArray<ServerProviderModel> {
   return response.data.map((model) => ({
     slug: model.model,
-    name: model.displayName,
+    name: codexModelDisplayName(model.displayName),
     isCustom: false,
     ...(model.isDefault ? { isDefault: true } : {}),
     ...(model.inputModalities?.includes("audio") ? { supportsAudioInput: true } : {}),

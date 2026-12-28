@@ -1,4 +1,5 @@
 import type { ServerProviderModel } from "@t3tools/contracts/server";
+import { codexModelDisplayName } from "@t3tools/shared/model";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
@@ -70,7 +71,7 @@ export const chatGptModels = Effect.fn("chatGptModels")(function* (
         supportsAudioInput: false,
         capabilities: native?.capabilities ?? catalogCapabilities,
         slug: model.slug,
-        name: model.display_name,
+        name: codexModelDisplayName(model.display_name),
         isCustom: false,
       };
     });

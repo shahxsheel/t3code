@@ -4,9 +4,7 @@ import {
   machineJoinedSince,
   parsePoolInvite,
 } from "@t3tools/client-runtime/agent-pool";
-import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
 import type { PoolInvite, PoolStatus } from "@t3tools/contracts/agentPool";
-import type { ServerProvider } from "@t3tools/contracts/server";
 import { msg, T, useGT, Var } from "gt-react";
 import { CheckIcon, CopyIcon } from "lucide-react";
 import { useState } from "react";
@@ -18,8 +16,6 @@ import { agentPoolEnvironment } from "../../../state/agentPool";
 import type { EnvironmentPresentation } from "../../../state/environments";
 import { useEnvironmentQuery } from "../../../state/query";
 import { providersIgnoringCheckedAtAtom } from "../../../state/server";
-import { textDirection } from "../../../textDirection";
-import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
 import {
   Dialog,
@@ -35,11 +31,10 @@ import { SettingsPageContainer, SettingsRow, SettingsSection } from "../settings
 import { useSettingsScope } from "../SettingsScopeContext";
 import { PoolConfirmButton } from "./PoolConfirmButton";
 import { PoolIgnoredFilesSection } from "./PoolIgnoredFiles";
+import { PoolMachines } from "./PoolMachines";
 import { PoolSetupSection } from "./PoolSetupSection";
 import { PoolShareSection } from "./PoolShareSection";
 import { usePoolCommand } from "./usePoolCommand";
-
-type Member = PoolStatus["members"][number];
 
 export function PoolSettingsPanel() {
   const gt = useGT();
@@ -70,7 +65,7 @@ function PoolSections({ environment }: { readonly environment: EnvironmentPresen
     return (
       <>
         <PoolMachineSection environment={environment} pool={pool} />
-        <PoolMembersSection environment={environment} pool={pool} providers={providers} />
+        <PoolMachines environment={environment} pool={pool} />
         <PoolShareSection environment={environment} pool={pool} providers={providers} />
         <PoolSetupSection environment={environment} pool={pool} />
         <PoolIgnoredFilesSection environment={environment} pool={pool} />
@@ -397,114 +392,4 @@ function InviteDetails({
       </div>
     </div>
   );
-}
-
-function PoolMembersSection({
-  environment,
-  pool,
-  providers,
-}: {
-  readonly environment: EnvironmentPresentation;
-  readonly pool: PoolStatus;
-  readonly providers: ReadonlyArray<ServerProvider>;
-}) {
-  const gt = useGT();
-  const { environmentId } = environment;
-  const canRemove = useAtomValue(agentPoolEnvironment.removeMember.permissionAtom(environmentId));
-  const remove = usePoolCommand(agentPoolEnvironment.removeMember);
-  return (
-    <SettingsSection id="agent-pool-machines" title={gt`Machines`}>
-      {pool.members.map((member) => (
-        <SettingsRow
-          key={member.environmentId}
-          title={
-            <span className="flex min-w-0 flex-wrap items-center gap-2">
-              <span dir={textDirection(member.label)} className="min-w-0 wrap-anywhere">
-                {member.label}
-              </span>
-              {member.self ? (
-                <Badge variant="secondary">
-                  <T>This machine</T>
-                </Badge>
-              ) : member.online ? (
-                <Badge variant="success">
-                  <T context="a machine that can be reached now">Online</T>
-                </Badge>
-              ) : (
-                <Badge variant="secondary">
-                  <T context="a machine that can't be reached now">Offline</T>
-                </Badge>
-              )}
-              {member.encrypted === false ? (
-                <Badge variant="warning">
-                  <T>Not encrypted</T>
-                </Badge>
-              ) : null}
-            </span>
-          }
-          description={<MemberShares member={member} providers={providers} />}
-          control={
-            canRemove && !member.self ? (
-              <PoolConfirmButton
-                label={<T>Remove</T>}
-                title={
-                  <T>
-                    Remove <Var>{member.label}</Var> from the pool?
-                  </T>
-                }
-                description={
-                  <T>
-                    It loses the pool, and no machine uses its agents. This is final until it joins
-                    again with a new invite.
-                  </T>
-                }
-                confirmLabel={<T>Remove machine</T>}
-                onConfirm={() =>
-                  void remove(
-                    { environmentId, input: { environmentId: member.environmentId } },
-                    gt`Could not remove the machine`,
-                  )
-                }
-              />
-            ) : null
-          }
-        />
-      ))}
-    </SettingsSection>
-  );
-}
-
-/** "Claude: Opus 4.6, Sonnet 4.6", as far as this environment knows their names. */
-function MemberShares({
-  member,
-  providers,
-}: {
-  readonly member: Member;
-  readonly providers: ReadonlyArray<ServerProvider>;
-}) {
-  if (member.sharedModels.length === 0) return <T>Shares nothing yet.</T>;
-  const byAgent = Map.groupBy(member.sharedModels, (shared) => shared.instanceId);
-  return [...byAgent].map(([instanceId, models]) => {
-    const provider = providers.find((candidate) =>
-      member.self
-        ? candidate.hostedOn === undefined && candidate.instanceId === instanceId
-        : candidate.hostedOn?.environmentId === member.environmentId &&
-          candidate.hostedOn.instanceId === instanceId,
-    );
-    const agent = provider
-      ? resolveProviderInstanceDisplayName({
-          instanceId,
-          driver: provider.hostedOn?.driver ?? provider.driver,
-          displayName: provider.displayName,
-        })
-      : instanceId;
-    const names = models
-      .map(({ model }) => provider?.models.find(({ slug }) => slug === model)?.name ?? model)
-      .join(", ");
-    return (
-      <span key={instanceId} className="block wrap-anywhere">
-        {agent}: {names}
-      </span>
-    );
-  });
 }

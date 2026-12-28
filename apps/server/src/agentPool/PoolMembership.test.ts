@@ -1,7 +1,7 @@
 import { expect, it } from "@effect/vitest";
 import type { PoolMcpServer, PoolSetupEdit } from "@t3tools/contracts/agentPool";
 import { POOL_CONNECT_JWT_TYP } from "@t3tools/contracts/agentPoolWire";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -12,6 +12,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import { ServerConfig } from "../config.ts";
+import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import { joinPool, type Machine, startMachine } from "./pool.testkit.ts";
 
 /** Whether the machine deletes what it keeps for a pool. */
@@ -206,6 +207,47 @@ it.effect("accepts a member's proof once, and nobody else's", () =>
     yield* a.membership.removeMember(b.id);
     const late = yield* b.membership.signProof({ ...proof, jti: "5" });
     expect(yield* verify(late)).toBe("farewell");
+  }),
+);
+
+it.effect("a pool saved by an earlier version still opens with what it had heard", () =>
+  Effect.gen(function* () {
+    const a = yield* startMachine("a");
+    const b = yield* startMachine("b");
+    yield* joinPool(a, b);
+    const { stateDir } = Context.get(a.services, ServerConfig);
+    const fileSystem = Context.get(a.services, FileSystem.FileSystem);
+    const file = `${stateDir}/agent-pool.json`;
+    const stored = JSON.parse(yield* fileSystem.readFileString(file)) as Record<string, unknown>;
+    yield* fileSystem.writeFileString(
+      file,
+      JSON.stringify({
+        state: stored.state,
+        left: null,
+        approved: {},
+        agents: {
+          [b.id]: [
+            {
+              instanceId: "codex",
+              driver: "codex",
+              capabilities: CodexProviderCapabilities,
+              provider: { status: "ready", version: "1.0.0", models: [] },
+            },
+          ],
+        },
+      }),
+    );
+    const restarted = yield* startMachine("a", { stateFolder: a.stateFolder });
+    expect((yield* restarted.membership.status).members).toMatchObject([
+      { label: "a" },
+      { label: "b" },
+    ]);
+    const held = yield* restarted.membership.peerAgent({
+      environmentId: b.id,
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: ProviderDriverKind.make("codex"),
+    });
+    expect(Option.isSome(held)).toBe(true);
   }),
 );
 

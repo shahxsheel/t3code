@@ -45,6 +45,7 @@
     "./mcp-server-form": "./src/mcpServerForm.ts",
     "./agent-pool": "./src/agentPool.ts",
     "./agent-pool-mcp-form": "./src/agentPoolMcpForm.ts",
+    "./agent-pool-sharing": "./src/agentPoolSharing.ts",
     "./typed-text": "./src/typedText.ts",
     "./argument-rows": "./src/argumentRows.ts",
     "./custom-model-editor": "./src/customModelEditor.ts",

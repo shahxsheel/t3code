@@ -125,7 +125,7 @@ export function AgentPoolIgnoredFilesSettingsScreen() {
           <ValueRow
             label={m(msg("Project"))}
             value={project.title}
-            chevron="down"
+            chevron="menu"
             onPress={() => {
               void chooseOption(
                 m(msg("Project")),
@@ -142,7 +142,7 @@ export function AgentPoolIgnoredFilesSettingsScreen() {
           <ValueRow
             label={m(msg("Machine"))}
             value={machine.label}
-            chevron="down"
+            chevron="menu"
             onPress={() => {
               void chooseOption(
                 m(msg("Machine")),

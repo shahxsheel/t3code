@@ -171,9 +171,12 @@ const NO_PROJECT = Atom.make(null);
 const NO_SETTINGS = Atom.make<ComposerSettings>({});
 
 /** What the composer chip shows: the model's short name and its reasoning effort. */
-export function useModelSummary(ref: ThreadRef) {
+export function useModelSummary(
+  current: ModelOption | null,
+  selection: ModelSelection | null,
+  needsModelPick: boolean,
+) {
   const m = useMessages();
-  const { current, selection, needsModelPick } = useThreadPicks(ref);
   const effort = optionDescriptors(current, selection).find(isReasoningSelect);
   return {
     driver: current?.driver ?? null,
@@ -185,7 +188,6 @@ export function useModelSummary(ref: ThreadRef) {
           selection?.model ??
           (needsModelPick ? m(msg("Pick a model")) : m(msg("Model"))))
         : `${current.shortName} · ${current.machineLabel}`,
-    needsModelPick,
     effortLabel: getProviderOptionCurrentLabel(effort, selection),
   };
 }

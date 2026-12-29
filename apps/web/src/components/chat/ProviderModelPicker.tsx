@@ -127,6 +127,8 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   triggerAriaLabel?: string;
   /** The picked model of another machine went away or is about to; the trigger keeps naming it. */
   pickProblem?: PoolPickProblem;
+  /** The setting this model is for; screen readers hear it before the model. */
+  settingLabel?: string;
   onOpenChange?: (open: boolean) => void;
   onOpenProviderSetup?: (instanceId: ProviderInstanceId) => void;
   /** Shows a + under the provider rail; the picker closes before this runs. */
@@ -334,12 +336,8 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
           acpRegistryIconUrl: undefined,
         }
       : null);
-  const triggerTooltipContent = [
-    props.triggerLabel ?? allModelNames ?? triggerLabel,
-    machine,
-    props.triggerDetail,
-    shortcutLabel,
-  ]
+  const chosenLabel = props.triggerLabel ?? allModelNames ?? triggerLabel;
+  const triggerTooltipContent = [chosenLabel, machine, props.triggerDetail, shortcutLabel]
     .filter(Boolean)
     .join(" · ");
 
@@ -424,7 +422,9 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
           <ComposerControl
             ref={triggerRef}
             aria-label={[
-              props.triggerAriaLabel ?? props.triggerLabel ?? allModelNames ?? triggerLabel,
+              props.settingLabel
+                ? gt`${{ label: props.settingLabel }}: ${{ value: chosenLabel }}`
+                : chosenLabel,
               machine,
               props.triggerDetail,
             ]

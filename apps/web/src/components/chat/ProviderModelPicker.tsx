@@ -3,7 +3,12 @@ import type { ResolvedKeybindingsConfig } from "@t3tools/contracts/keybindings";
 import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
 import type { ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { RegistryContext } from "@effect/atom-react";
-import { T, useGT, plural, part } from "gt-react";
+import { T, useGT, useMessages, plural, part } from "gt-react";
+import {
+  poolPickProblemCopy,
+  withMachineLabel,
+  type PoolPickProblem,
+} from "@t3tools/client-runtime/agent-pool";
 import {
   createContext,
   memo,
@@ -103,6 +108,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   selectedModels?: ReadonlyArray<{ instanceId: ProviderInstanceId; model: string }>;
   onToggleModel?: (instanceId: ProviderInstanceId, model: string) => void;
   lockedProvider: ProviderDriverKind | null;
+  followsAgentSpace?: boolean;
   lockedContinuationGroupKey?: string | null;
   instanceEntries: ReadonlyArray<ProviderInstanceEntry>;
   keybindings?: ResolvedKeybindingsConfig;
@@ -118,6 +124,9 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   popupAlign?: "start" | "end";
   triggerClassName?: string;
   triggerLabel?: string;
+  triggerAriaLabel?: string;
+  /** The picked model of another machine went away or is about to; the trigger keeps naming it. */
+  pickProblem?: PoolPickProblem;
   /** The setting this model is for; screen readers hear it before the model. */
   settingLabel?: string;
   onOpenChange?: (open: boolean) => void;
@@ -182,16 +191,23 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     (activeEntry?.driverKind === "opencode" || activeEntry?.driverKind === "antigravity"
       ? undefined
       : selectedInstanceOptions[0]);
-  const triggerTitle = selectedModel
-    ? getTriggerDisplayModelName(selectedModel, activeEntry?.driverKind)
-    : props.model === ANTIGRAVITY_DEFAULT_MODEL
-      ? gt`Choose model`
-      : props.model || gt`Choose model`;
+  const problem = props.pickProblem;
+  const resolveMessage = useMessages();
+  const triggerTitle = problem
+    ? problem.modelName
+    : selectedModel
+      ? getTriggerDisplayModelName(selectedModel, activeEntry?.driverKind)
+      : props.model === ANTIGRAVITY_DEFAULT_MODEL
+        ? gt`Choose model`
+        : props.model || gt`Choose model`;
   const withUnavailable = (model: string, isUnavailable: boolean | undefined) =>
     isUnavailable ? gt`${{ model }} (Unavailable)` : model;
-  const triggerLabel = selectedModel
-    ? withUnavailable(getDisplayModelName(selectedModel), selectedModel.isUnavailable)
-    : triggerTitle;
+  const problemCopy = problem ? poolPickProblemCopy(problem, resolveMessage) : null;
+  const triggerLabel = problemCopy
+    ? `${triggerTitle}, ${problemCopy.title}`
+    : selectedModel
+      ? withUnavailable(getDisplayModelName(selectedModel), selectedModel.isUnavailable)
+      : triggerTitle;
   const showInstanceBadge =
     activeEntry !== null && shouldShowInstanceBadge(activeEntry, props.instanceEntries);
   const instanceBadgeText =
@@ -262,12 +278,19 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     return {
       ...selection,
       entry,
-      label: model
-        ? withUnavailable(getTriggerDisplayModelName(model, entry?.driverKind), model.isUnavailable)
-        : selection.model,
-      fullLabel: model
-        ? withUnavailable(getDisplayModelName(model), model.isUnavailable)
-        : selection.model,
+      label: withMachineLabel(
+        model
+          ? withUnavailable(
+              getTriggerDisplayModelName(model, entry?.driverKind),
+              model.isUnavailable,
+            )
+          : selection.model,
+        entry?.snapshot,
+      ),
+      fullLabel: withMachineLabel(
+        model ? withUnavailable(getDisplayModelName(model), model.isUnavailable) : selection.model,
+        entry?.snapshot,
+      ),
     };
   });
   const multipleLabel = selectedEntries
@@ -296,8 +319,25 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   const allModelNames = selectedEntries
     ? selectedEntries.map((selection) => selection.fullLabel).join(", ") || gt`Choose models`
     : undefined;
+  // Which machine runs an agent signed in elsewhere, so it is never used unawares.
+  const machine =
+    !selectedEntries && props.triggerLabel === undefined
+      ? (problem?.machineLabel ?? activeEntry?.snapshot.hostedOn?.label)
+      : undefined;
+  const iconEntry =
+    activeEntry ??
+    (problem?.driver
+      ? {
+          driverKind: problem.driver,
+          brandDriverKind: problem.driver,
+          displayName: problem.agentName ?? problem.driver,
+          accentColor: undefined,
+          acpRegistryAgentId: undefined,
+          acpRegistryIconUrl: undefined,
+        }
+      : null);
   const chosenLabel = props.triggerLabel ?? allModelNames ?? triggerLabel;
-  const triggerTooltipContent = [chosenLabel, props.triggerDetail, shortcutLabel]
+  const triggerTooltipContent = [chosenLabel, machine, props.triggerDetail, shortcutLabel]
     .filter(Boolean)
     .join(" · ");
 
@@ -315,6 +355,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     <ModelPickerContent
       searchInputRef={searchInputRef}
       environmentId={props.environmentId}
+      {...(props.followsAgentSpace ? { followsAgentSpace: true } : {})}
       workspaceCwd={props.workspaceCwd ?? null}
       activeInstanceId={activeInstanceId}
       model={props.model}
@@ -384,6 +425,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
               props.settingLabel
                 ? gt`${{ label: props.settingLabel }}: ${{ value: chosenLabel }}`
                 : chosenLabel,
+              machine,
               props.triggerDetail,
             ]
               .filter(Boolean)
@@ -427,7 +469,7 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
                   selection.entry ? (
                     <ProviderInstanceIcon
                       key={`${selection.instanceId}:${selection.model}`}
-                      driverKind={selection.entry.driverKind}
+                      driverKind={selection.entry.brandDriverKind ?? selection.entry.driverKind}
                       displayName={selection.entry.displayName}
                       accentColor={selection.entry.accentColor}
                       acpRegistryAgentId={selection.entry.acpRegistryAgentId}
@@ -443,15 +485,15 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
                 </span>
               ) : null}
             </span>
-          ) : activeEntry && props.triggerLabel === undefined ? (
+          ) : iconEntry && props.triggerLabel === undefined ? (
             // Narrow compacted composers hide the provider icon before truncating the name.
             <span data-chat-provider-model-picker-icon className="contents">
               <ProviderInstanceIcon
-                driverKind={activeEntry.driverKind}
-                displayName={activeEntry.displayName}
-                accentColor={activeEntry.accentColor}
-                acpRegistryAgentId={activeEntry.acpRegistryAgentId}
-                acpRegistryIconUrl={activeEntry.acpRegistryIconUrl}
+                driverKind={iconEntry.brandDriverKind ?? iconEntry.driverKind}
+                displayName={iconEntry.displayName}
+                accentColor={iconEntry.accentColor}
+                acpRegistryAgentId={iconEntry.acpRegistryAgentId}
+                acpRegistryIconUrl={iconEntry.acpRegistryIconUrl}
                 showBadge={showInstanceBadge}
                 badgeText={instanceBadgeText}
                 className="h-4"
@@ -472,8 +514,21 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
               {triggerText}
             </SharedTooltipTrigger>
           )}
+          {machine ? (
+            // The model gives way first, so a narrow composer still says which machine.
+            <span className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
+              <span aria-hidden="true">·</span>
+              <bdi className="block max-w-28 truncate">{machine}</bdi>
+            </span>
+          ) : null}
           {props.triggerSuffix}
-          {selectedModel?.isUnavailable && !selectedEntries && props.triggerLabel === undefined ? (
+          {problemCopy && !selectedEntries ? (
+            <Badge variant="outline" size="sm">
+              {problemCopy.badge}
+            </Badge>
+          ) : selectedModel?.isUnavailable &&
+            !selectedEntries &&
+            props.triggerLabel === undefined ? (
             <Badge variant="outline" size="sm">
               <T context="badge on a model that cannot be selected">Unavailable</T>
             </Badge>

@@ -4,6 +4,7 @@ import {
   type AcpRegistryListProvidersInput,
   type AcpRegistrySetProviderInput,
 } from "@t3tools/contracts/acpRegistry";
+import { type PoolIgnoredFilesInput, PoolRequestError } from "@t3tools/contracts/agentPool";
 import { AgentToolsListError } from "@t3tools/contracts/agentTools";
 import type { ApplicationStoredEvent } from "@t3tools/contracts/applicationEvent";
 import {
@@ -147,6 +148,10 @@ import { CanRememberProjectApproval } from "./orchestration-v2/CommandPolicy.ts"
 import * as PeerClientPairing from "./peer/PeerClientPairing.ts";
 import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
+import * as PoolLogins from "./agentPool/PoolLogins.ts";
+import * as PoolMembership from "./agentPool/PoolMembership.ts";
+import * as PoolTasks from "./agentPool/PoolTasks.ts";
+import * as ProjectSync from "./agentPool/ProjectSync.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
 
@@ -161,6 +166,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
+import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
@@ -3554,6 +3560,10 @@ const layerWsRpc = (
         const storageCleanup = yield* StorageCleanup.StorageCleanup;
         const databaseStorage = yield* DatabaseStorage.DatabaseStorage;
         const serverSettings = yield* ServerSettings.ServerSettingsService;
+        const poolMembership = yield* PoolMembership.PoolMembership;
+        const poolProjectSync = yield* ProjectSync.ProjectSync;
+        const poolLogins = yield* PoolLogins.PoolLogins;
+        const poolTasks = yield* PoolTasks.PoolTasks;
         const peerLinks = yield* PeerLinks.PeerLinks;
         const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
         const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
@@ -4411,6 +4421,88 @@ const layerWsRpc = (
             peerClientPairing.request(input, currentSession),
           [WS_METHODS.peerLinksPairLink]: (input) =>
             peerClientPairing.requestForLink(input, currentSession),
+          [WS_METHODS.subscribeAgentPool]: () => poolMembership.statusChanges,
+          [WS_METHODS.agentPoolGetSetup]: () =>
+            poolMembership.setup.pipe(
+              Effect.map((setup) => ({ setup })),
+              Effect.mapError(PoolMembership.toRequestError),
+            ),
+          [WS_METHODS.agentPoolJoin]: ({ invite }) =>
+            poolMembership.join(invite).pipe(Effect.mapError(PoolMembership.toRequestError)),
+          [WS_METHODS.agentPoolCreateInvite]: () =>
+            poolMembership.createInvite.pipe(Effect.mapError(PoolMembership.toRequestError)),
+          [WS_METHODS.agentPoolCancelInvite]: ({ code }) => poolMembership.cancelInvite(code),
+          [WS_METHODS.agentPoolLeave]: ({ whenBusy }) =>
+            poolTasks
+              .change({ kind: "leave" }, whenBusy)
+              .pipe(Effect.mapError(PoolMembership.toRequestError)),
+          [WS_METHODS.agentPoolRemoveMember]: ({ environmentId, whenBusy }) =>
+            poolTasks
+              .change({ kind: "remove_member", environmentId }, whenBusy)
+              .pipe(Effect.mapError(PoolMembership.toRequestError)),
+          [WS_METHODS.agentPoolSetSharedModels]: ({ models, taskLimits, whenBusy }) =>
+            poolTasks
+              .change(
+                { kind: "sharing", models, ...(taskLimits === undefined ? {} : { taskLimits }) },
+                whenBusy,
+              )
+              .pipe(Effect.mapError(PoolMembership.toRequestError)),
+          [WS_METHODS.agentPoolSetEnabled]: ({ enabled, whenBusy }) =>
+            (enabled
+              ? poolTasks.enable.pipe(Effect.as({ outcome: "done" as const, tasks: [] }))
+              : poolTasks.change({ kind: "off" }, whenBusy)
+            ).pipe(Effect.mapError(PoolMembership.toRequestError)),
+          [WS_METHODS.agentPoolStopTask]: ({ taskId }) => poolTasks.stopTask(taskId),
+          [WS_METHODS.agentPoolCancelPendingChange]: () =>
+            poolTasks.cancelPendingChange.pipe(Effect.mapError(PoolMembership.toRequestError)),
+          [WS_METHODS.agentPoolSignOut]: ({ instanceId, whenBusy }) =>
+            poolTasks
+              .change({ kind: "sign_out", instanceId }, whenBusy)
+              .pipe(Effect.mapError(PoolMembership.toRequestError)),
+          [WS_METHODS.agentPoolEditSetup]: ({ edit }) =>
+            poolMembership.editSetup(edit).pipe(Effect.mapError(PoolMembership.toRequestError)),
+          [WS_METHODS.agentPoolSaveSecret]: ({ ref, value }) =>
+            poolMembership
+              .saveSecret(ref, Redacted.make(value))
+              .pipe(Effect.mapError(PoolMembership.toRequestError)),
+          [WS_METHODS.agentPoolApproveServer]: (input) =>
+            poolMembership
+              .approveServer(input)
+              .pipe(Effect.mapError(PoolMembership.toRequestError)),
+          [WS_METHODS.agentPoolGetIgnoredFiles]: Effect.fn("ws.agentPool.getIgnoredFiles")(
+            function* ({ projectId, environmentId, threadId, checkOnly }: PoolIgnoredFilesInput) {
+              const worktreePath =
+                threadId === undefined
+                  ? null
+                  : (yield* threadManagement.getThreadRecords(threadId, [])).thread.worktreePath;
+              const project = yield* projectService.getById(projectId);
+              const projectRoot =
+                worktreePath ?? Option.getOrUndefined(project)?.workspaceRoot ?? null;
+              if (projectRoot === null) {
+                return yield* new PoolRequestError({ message: "That project is gone." });
+              }
+              const { entries, choice, leftOut } = yield* poolProjectSync.ignoredFiles({
+                projectId,
+                projectRoot,
+                host: environmentId,
+                checkOnly,
+              });
+              return { entries, choice: Option.getOrNull(choice), leftOut };
+            },
+            Effect.mapError(PoolMembership.toRequestError),
+          ),
+          [WS_METHODS.agentPoolSaveIgnoredFiles]: (input) =>
+            poolProjectSync
+              .saveIgnoredFilesChoice(input)
+              .pipe(Effect.mapError(PoolMembership.toRequestError)),
+          [WS_METHODS.agentPoolAuthStart]: (input) => poolLogins.start(input, currentSessionId),
+          [WS_METHODS.agentPoolAuthRespond]: (input) => poolLogins.respond(input, currentSessionId),
+          [WS_METHODS.agentPoolAuthComplete]: (input) =>
+            poolLogins.complete(input, currentSessionId),
+          [WS_METHODS.agentPoolAuthCancel]: (input) => poolLogins.cancel(input, currentSessionId),
+          [WS_METHODS.agentPoolAuthLogout]: ({ instanceId }) => poolLogins.logout(instanceId),
+          [WS_METHODS.agentPoolAuthSubscribe]: ({ instanceId }) =>
+            poolLogins.subscribe(instanceId, currentSessionId),
           [WS_METHODS.peerLinksAnswerRequest]: (input) =>
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
               Effect.andThen(peerLinkRequests.answer(input)),
@@ -5323,6 +5415,9 @@ export const layer = Layer.unwrap(
     const threadIssues = yield* ThreadIssueService.ThreadIssueService;
     const issueTrackers = yield* IssueTrackerConnections.IssueTrackerConnections;
     const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
+    const poolMembership = yield* PoolMembership.PoolMembership;
+    const poolLogins = yield* PoolLogins.PoolLogins;
+    const poolTasks = yield* PoolTasks.PoolTasks;
     const peerLinks = yield* PeerLinks.PeerLinks;
     const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
@@ -5374,7 +5469,14 @@ export const layer = Layer.unwrap(
                   reviewGuides,
                 ),
               ),
-              Layer.provide(Layer.succeed(PeerLinks.PeerLinks, peerLinks)),
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(PeerLinks.PeerLinks, peerLinks),
+                  Layer.succeed(PoolMembership.PoolMembership, poolMembership),
+                  Layer.succeed(PoolLogins.PoolLogins, poolLogins),
+                  Layer.succeed(PoolTasks.PoolTasks, poolTasks),
+                ),
+              ),
               Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),
               Layer.provide(Layer.succeed(PeerThreadRelay.PeerThreadRelay, peerThreadRelay)),
               Layer.provide(Layer.succeed(PeerClientPairing.PeerClientPairing, peerClientPairing)),

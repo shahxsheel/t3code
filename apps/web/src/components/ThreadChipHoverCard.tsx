@@ -1,6 +1,10 @@
+import { withMachineLabel } from "@t3tools/client-runtime/agent-pool";
 import { useAtomValue } from "@effect/atom-react";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import { resolveProviderInstanceDisplayName } from "@t3tools/client-runtime/state/provider-instance-display";
+import {
+  providerBrandDriver,
+  resolveProviderInstanceDisplayName,
+} from "@t3tools/client-runtime/state/provider-instance-display";
 import * as Atom from "effect/reactivity/Atom";
 import { CircleAlertIcon, GitBranchIcon } from "lucide-react";
 import { useGT } from "gt-react";
@@ -91,12 +95,14 @@ export function ThreadChipHoverCard(props: {
       {provider && modelLabel ? (
         <div className="flex min-w-0 items-center gap-2">
           <ProviderInstanceIcon
-            driverKind={provider.driver}
+            driverKind={providerBrandDriver(provider)}
             displayName={resolveProviderInstanceDisplayName(provider)}
             acpRegistryIconUrl={provider.iconUrl}
             iconClassName="size-3 shrink-0 opacity-60"
           />
-          <div className="min-w-0 truncate text-foreground/75">{modelLabel}</div>
+          <div className="min-w-0 truncate text-foreground/75">
+            {withMachineLabel(modelLabel, provider)}
+          </div>
         </div>
       ) : null}
       {props.unreadable ? (

@@ -37,7 +37,11 @@ import type {
 } from "@t3tools/contracts/server";
 import { type CodexSettings, ServerSettingsError } from "@t3tools/contracts/settings";
 
-import { codexModelFamily, createModelCapabilities } from "@t3tools/shared/model";
+import {
+  codexModelDisplayName,
+  codexModelFamily,
+  createModelCapabilities,
+} from "@t3tools/shared/model";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import {
   codexAppServerArgs,
@@ -377,7 +381,7 @@ function parseCodexModelListResponse(
 ): ReadonlyArray<ServerProviderModel> {
   return response.data.map((model) => ({
     slug: model.model,
-    name: model.displayName,
+    name: codexModelDisplayName(model.displayName),
     isCustom: false,
     ...(model.isDefault ? { isDefault: true } : {}),
     ...(model.inputModalities?.includes("audio") ? { supportsAudioInput: true } : {}),
@@ -645,7 +649,7 @@ const withCodexDiscoveryDeadline = Effect.fnUntraced(function* <A, E, R>(
  * Ultrafast. App-server refreshes the catalog online at startup, so wait until
  * a write newer than this process's spawn lands, then list again.
  */
-const requestCodexChatGptModels = Effect.fn("requestCodexChatGptModels")(function* (input: {
+export const requestCodexChatGptModels = Effect.fn("requestCodexChatGptModels")(function* (input: {
   readonly client: CodexClient.CodexAppServerClient["Service"];
   readonly codexHome: string;
   readonly spawnedAtMs: number;
@@ -793,7 +797,7 @@ const stopCodexAfterStartupWork = (pid: number, processScope: Scope.Closeable) =
 
 // Usage is an enrichment: a failure or a slow answer degrades to "no usage this
 // probe" rather than costing the account and models.
-const readCodexRateLimits = (
+export const readCodexRateLimits = (
   client: CodexClient.CodexAppServerClient["Service"],
   deadlineMs: number,
 ) =>

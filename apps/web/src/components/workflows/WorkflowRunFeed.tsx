@@ -1,3 +1,4 @@
+import { withMachineLabel } from "@t3tools/client-runtime/agent-pool";
 import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
@@ -95,6 +96,7 @@ import {
 import type { WorkflowPaneTab } from "./workflowPane.logic";
 import { WorkflowReferenceChip } from "./WorkflowReferences";
 import { useWorkflowThreadOpen } from "./useWorkflowThreadOpen";
+import { providerBrandDriver } from "@t3tools/client-runtime/state/provider-instance-display";
 
 /** An agent's thread, as a step names it: the linked environment it is in, or null for this one. */
 export interface WorkflowThreadTarget {
@@ -1333,7 +1335,8 @@ function WorkflowBeatRow({
   // A question waits on a person until its step ends, answered or not; the list of open
   // questions drops it a moment before the step reports done.
   const needsYou = (under && (asks || beat.kind === "ask")) || agentAsks !== null;
-  const model = modelSlug === null ? null : formatModelSlugName(modelSlug);
+  const model =
+    modelSlug === null ? null : withMachineLabel(formatModelSlugName(modelSlug), provider);
   const verb = (() => {
     if (!under) return null;
     if (agentAsks !== null) return agentAsks;
@@ -1409,7 +1412,7 @@ function WorkflowBeatRow({
       lead={
         beat.kind === "agent" && provider !== undefined ? (
           <ProviderInstanceIcon
-            driverKind={provider.driver}
+            driverKind={providerBrandDriver(provider)}
             displayName={provider.displayName ?? provider.instanceId}
             accentColor={provider.accentColor}
             size="compact"
@@ -1817,7 +1820,7 @@ function WorkflowAgentCard({
           ? gt`starting`
           : gt`working`;
   const sub = [
-    modelSlug === null ? null : formatModelSlugName(modelSlug),
+    modelSlug === null ? null : withMachineLabel(formatModelSlugName(modelSlug), provider),
     liveWord,
     length,
     beat.attempts > 1 ? nthTry(beat.attempts, m) : null,
@@ -1836,7 +1839,7 @@ function WorkflowAgentCard({
             />
           ) : (
             <ProviderInstanceIcon
-              driverKind={provider.driver}
+              driverKind={providerBrandDriver(provider)}
               displayName={provider.displayName ?? provider.instanceId}
               accentColor={provider.accentColor}
               size="compact"

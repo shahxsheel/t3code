@@ -158,7 +158,20 @@ import {
   useQueuedRunEditSaving,
 } from "../../state/threadRun.ts";
 import { pendingReviewCommentsAtom, takeReviewComments } from "../../state/reviewComments.ts";
-import { environmentThreadDetails, sendMessage } from "../../state/threads.ts";
+import {
+  environmentThreadDetails,
+  environmentThreadShells,
+  sendMessage,
+} from "../../state/threads.ts";
+import {
+  extensionStatusLine,
+  POOL_CONTINUE_MESSAGE,
+  type PoolContinueOffer,
+  poolContinueOffer,
+} from "@t3tools/client-runtime/agent-pool";
+import type { RunId } from "@t3tools/contracts/baseSchemas";
+import { deriveProviderExtensionStatuses } from "@t3tools/client-runtime/state/thread-execution";
+import { usePoolIgnoredFilesGate } from "../settings/AgentPoolIgnoredFilesScreen.tsx";
 import {
   ComposerEditor,
   type ComposerEditorHandle,
@@ -217,6 +230,7 @@ import { PendingUserInputCard, StopOverlay } from "./RequestCards.tsx";
 import { useBarLineBeside } from "../../ui/bottomInsets.ts";
 
 // apps/mobile's composer: a 44 pt row in a pill (48 pt on phone, 62 pt / r31 on iPad split).
+const NO_POOL_SHELL = Atom.make(null);
 const BUTTON = 44;
 // About six lines before the draft scrolls inside the composer.
 const MAX_INPUT_HEIGHT = 140;
@@ -524,6 +538,47 @@ function ComposerNotice(props: {
   );
 }
 
+/** A pooled turn that stopped because its machine was gone. */
+function PoolContinueNotice(props: {
+  readonly offer: PoolContinueOffer;
+  /** Why a send can't start now, apart from the machine being away. */
+  readonly disabled: boolean;
+  readonly onContinue: () => void;
+}) {
+  const theme = useTheme();
+  const m = useMessages();
+  const { offline, machineLabel: machine } = props.offer;
+  const disabled = offline || props.disabled;
+  return (
+    <View layout={{ flexDirection: "row", alignItems: "center", paddingRight: 4 }}>
+      <View layout={{ flex: 1 }}>
+        <ComposerNotice
+          icon="arrow.clockwise"
+          text={m(msg`The connection to ${{ machine }} dropped this turn`)}
+          {...(offline
+            ? { detail: m(msg`${{ machine }} is offline. You can continue when it's back.`) }
+            : {})}
+        />
+      </View>
+      <Pressable
+        onPress={props.onContinue}
+        disabled={disabled}
+        accessibilityTitle={m(msg("Continue"))}
+        layout={{ paddingLeft: 12, paddingRight: 12, paddingTop: 8, paddingBottom: 8 }}
+      >
+        <Text
+          fontSize={13}
+          fontWeight="medium"
+          color={disabled ? theme.tertiary : theme.primaryText}
+        >
+          {m(msg("Continue"))}
+        </Text>
+      </Pressable>
+    </View>
+  );
+}
+
+/** The model the next message runs on; opens the picker. Spelled out only on a multi-line draft. */
 function ModelChip(props: {
   readonly threadRef: ScopedThreadRef;
   readonly compact: boolean;
@@ -759,6 +814,44 @@ export const Composer = memo(function Composer(props: {
   // Resolved once and shared, so the command menu and its hooks don't each subscribe again.
   const picks = useThreadPicks(props.threadRef);
   const local = useComposerLocalCommands(props.threadRef, props.run !== undefined, picks);
+  const poolProviders =
+    useAtomValue(serverEnvironment.providersValueAtom(props.threadRef.environmentId)) ?? [];
+  const poolShell = useAtomValue(
+    props.run === undefined
+      ? NO_POOL_SHELL
+      : environmentThreadShells.threadShellAtom(props.threadRef),
+  );
+  const poolProjection = useAtomValue(
+    props.run === undefined
+      ? NO_POOL_SHELL
+      : environmentThreadDetails.quietThreadAtom(props.threadRef),
+    (thread) => thread?.projection ?? null,
+  );
+  const poolFiles = usePoolIgnoredFilesGate({
+    environmentId: props.threadRef.environmentId,
+    projectId: picks.projectId ?? undefined,
+    providers: poolProviders,
+    instanceIds: picks.selection === null ? [] : [picks.selection.instanceId],
+    thread:
+      poolShell === null
+        ? undefined
+        : {
+            id: poolShell.id,
+            worktreePath: poolShell.worktreePath,
+            ranOn: poolShell.runtime?.providerInstanceId,
+          },
+  });
+  const poolStatuses = deriveProviderExtensionStatuses(poolProjection);
+  const poolStatusLine = poolStatuses.length === 0 ? null : extensionStatusLine(poolStatuses);
+  // Remembered past the send, until the thread's copy shows the newer run.
+  const [continuedRunId, setContinuedRunId] = useState<RunId | null>(null);
+  const poolTurn = poolContinueOffer(poolShell, poolProjection?.runs, poolProviders);
+  const poolContinue = poolTurn === null || poolTurn.runId === continuedRunId ? null : poolTurn;
+  const poolProvider = local.provider;
+  const poolOffline =
+    poolProvider?.hostedOn?.online === false
+      ? (poolProvider.message ?? `${poolProvider.hostedOn.label} is offline.`)
+      : null;
   const { project, cwd } = useComposerWorkspace(props.threadRef, props.run !== undefined, picks);
   // What the draft's `$skill` and `model:` mentions chip as.
   const skillLabels = useMemo(
@@ -1056,7 +1149,7 @@ export const Composer = memo(function Composer(props: {
           buildModelOptions(picks.config, chipSelection, picks.projectId),
           chipSelection,
         );
-  const summary = useModelSummary(chipModel, chipSelection);
+  const summary = useModelSummary(chipModel, chipSelection, picks.needsModelPick);
   const audioModel = queuedEdit?.followsThreadSelection ? picks.current : chipModel;
   const acceptsAudio =
     dictationEnabled && maxAudioBytes !== undefined && audioModel?.supportsAudioInput === true;
@@ -1232,13 +1325,40 @@ export const Composer = memo(function Composer(props: {
     (queuedEdit === null && reviewCommentCount > 0);
   const workspaceBlocked = props.workspaceMissing === true && queuedEdit === null;
   const sendBlocked =
-    workspaceBlocked || attachmentBlock !== null || operateDenied || modelUnavailable;
+    workspaceBlocked ||
+    attachmentBlock !== null ||
+    operateDenied ||
+    modelUnavailable ||
+    picks.needsModelPick ||
+    poolFiles.sendBlockReason !== null;
   const sendOpen = !sendBlocked && !importsPending && canEdit && !sendInFlight && !savingPaste;
   const canSend = hasContent && sendOpen && !dictating;
   // Send stops the microphone. Check the draft again once the recording or transcript lands.
   const canSendDictation =
     sendOpen && (recording || (transcribing && !dictation.rawAudio)) && !dictation.sendQueued;
   const controls = props.run?.controls;
+  const continuePooledTurn = async (runId: RunId) => {
+    if (sendInFlightRef.current) return;
+    sendInFlightRef.current = true;
+    setSendInFlight(true);
+    setContinuedRunId(runId);
+    setError(null);
+    const result = await sendMessage({
+      ...props.threadRef,
+      text: POOL_CONTINUE_MESSAGE,
+      ...(controls ? { canSteer: controls.canSteer } : {}),
+      modelSelection: picks.selection,
+    });
+    sendInFlightRef.current = false;
+    setSendInFlight(false);
+    if (result?._tag === "Success") return;
+    setContinuedRunId(null);
+    setError(
+      result === null
+        ? m(msg("This thread is still loading."))
+        : atomCommandFailureMessage(result, m),
+    );
+  };
   const redirectsApproval = (props.run?.approvals.length ?? 0) > 0;
   // Local commands never queue or steer.
   const draftRunsLocally = composerRunsDraftLocally({
@@ -1628,7 +1748,9 @@ export const Composer = memo(function Composer(props: {
     ? props.run?.approvals[0]?.supportsFeedback
       ? m(msg("Send feedback to decline this request"))
       : m(msg("Send a message to decline and redirect the agent"))
-    : (props.placeholder ?? m(msg("Ask anything")));
+    : picks.needsModelPick
+      ? m(msg("Pick a model to send a message"))
+      : (props.placeholder ?? m(msg("Ask anything")));
   const message = error ?? attachmentBlock;
   const compatibility = local.provider?.compatibilityAdvisory;
   const advisory =
@@ -2044,6 +2166,34 @@ export const Composer = memo(function Composer(props: {
           </Text>
         </Pressable>
       ) : null}
+      {poolOffline === null ? null : (
+        <ComposerNotice icon="exclamationmark.circle" text={poolOffline} tone="danger" />
+      )}
+      {poolStatusLine === null ? null : <ComposerNotice icon="clock" text={poolStatusLine} />}
+      {poolContinue === null ? null : (
+        <PoolContinueNotice
+          offer={poolContinue}
+          disabled={sendBlocked || !canEdit || sendInFlight}
+          onContinue={() => void continuePooledTurn(poolContinue.runId)}
+        />
+      )}
+      {poolFiles.banner === null ? null : (
+        <Pressable
+          onPress={() => {
+            if (poolFiles.ask === null) return;
+            navigation.push("AgentPoolIgnoredFiles", poolFiles.ask);
+          }}
+        >
+          <ComposerNotice
+            icon="folder"
+            text={poolFiles.banner.title}
+            detail={poolFiles.banner.detail}
+          />
+        </Pressable>
+      )}
+      {poolFiles.sendBlockReason === null || poolFiles.banner !== null ? null : (
+        <ComposerNotice icon="folder" text={poolFiles.sendBlockReason} />
+      )}
       {freshSession && local.offersFreshSession && queuedEdit === null && !redirectsApproval ? (
         <ComposerNotice
           icon="arrow.clockwise"

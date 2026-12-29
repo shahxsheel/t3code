@@ -1,3 +1,4 @@
+import { withMachineLabel } from "@t3tools/client-runtime/agent-pool";
 import { T, Var, msg, useGT, useMessages, type Msg } from "gt-react";
 import { textDirection } from "~/textDirection";
 import { runStopReasonLabel } from "@t3tools/client-runtime/contract-labels";
@@ -70,6 +71,7 @@ import {
   brandProviderInstanceEntries,
   deriveProviderInstanceEntries,
   hasInstanceBadge,
+  resolveProviderInstanceInitials,
   shouldShowInstanceBadge,
   type ProviderInstanceEntry,
 } from "../../providerInstances";
@@ -83,6 +85,7 @@ import { subagentResumedSince } from "./V2LifecycleRow.logic";
 import { Button, InlineButton } from "../ui/button";
 import { PullRequestGlyph } from "../pullRequest/pullRequestIcons";
 import { T3Wordmark } from "../T3Wordmark";
+import { providerBrandDriver } from "@t3tools/client-runtime/state/provider-instance-display";
 
 export type { HandoffTimelineRun } from "@t3tools/client-runtime/handoff";
 
@@ -347,10 +350,10 @@ export function EnvironmentSubagentAvatar({
     const derived = deriveProviderInstanceEntries(providers);
     return settings ? brandProviderInstanceEntries(derived, settings) : derived;
   };
-  const providerDriver = useAtomValue(
-    providersAtom,
-    (providers) => providers.find((provider) => provider.instanceId === providerInstanceId)?.driver,
-  );
+  const providerDriver = useAtomValue(providersAtom, (providers) => {
+    const provider = providers.find((candidate) => candidate.instanceId === providerInstanceId);
+    return provider && providerBrandDriver(provider);
+  });
   const displayName = useAtomValue(
     providersAtom,
     (providers) =>
@@ -917,8 +920,10 @@ function HandoffEndpoint(props: {
       : model !== undefined && model.length > 0
         ? model
         : (entry?.displayName ?? props.instanceId);
+  // Without a model the label is the agent's name, which already says where it is.
+  const namedLabel = model ? withMachineLabel(label, entry?.snapshot) : label;
   const labelColor = providerTextColor(
-    entry?.driverKind ?? ProviderDriverKind.make(props.instanceId),
+    entry?.brandDriverKind ?? entry?.driverKind ?? ProviderDriverKind.make(props.instanceId),
   );
   return (
     <SharedTooltipTrigger
@@ -928,12 +933,19 @@ function HandoffEndpoint(props: {
           className="inline-flex min-w-0 items-center gap-1.5 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
           <ProviderInstanceIcon
-            driverKind={entry?.driverKind ?? ProviderDriverKind.make(props.instanceId)}
+            driverKind={
+              entry?.brandDriverKind ??
+              entry?.driverKind ??
+              ProviderDriverKind.make(props.instanceId)
+            }
             displayName={entry?.displayName ?? props.instanceId}
             accentColor={entry?.accentColor}
             acpRegistryAgentId={entry?.acpRegistryAgentId}
             acpRegistryIconUrl={entry?.acpRegistryIconUrl}
             showBadge={showBadge}
+            badgeText={
+              entry && showBadge ? resolveProviderInstanceInitials(entry, props.entries) : undefined
+            }
             size="compact"
             indicatorBackground="var(--background)"
           />
@@ -941,7 +953,7 @@ function HandoffEndpoint(props: {
             className={cn("min-w-0 wrap-anywhere font-medium", labelColor.className)}
             style={labelColor.style}
           >
-            {label}
+            {namedLabel}
           </span>
         </span>
       }

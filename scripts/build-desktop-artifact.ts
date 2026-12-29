@@ -1029,6 +1029,8 @@ export const DESKTOP_FILE_EXCLUSIONS = [
   "!apps/desktop/resources/browser-secret/**/*",
   "!apps/desktop/prod-resources/browser-secret",
   "!apps/desktop/prod-resources/browser-secret/**/*",
+  "!apps/desktop/prod-resources/agent-pool",
+  "!apps/desktop/prod-resources/agent-pool/**/*",
   "!apps/desktop/prod-resources/apple-speech",
   "!apps/desktop/prod-resources/apple-speech/**/*",
   "!apps/desktop/prod-resources/windows-server",
@@ -1159,11 +1161,15 @@ export const LINUX_CAPTURE_EXTRA_RESOURCES = [
 export const LINUX_BROWSER_SECRET_EXTRA_RESOURCES = [
   { from: "apps/desktop/prod-resources/browser-secret", to: "browser-secret" },
 ] as const;
+const LINUX_AGENT_POOL_EXTRA_RESOURCES = [
+  { from: "apps/desktop/prod-resources/agent-pool", to: "agent-pool" },
+] as const;
 export const LINUX_REQUIRED_RESOURCE_EXECUTABLES = [
   `resource-monitor/${resourceMonitorExecutableName("linux")}`,
   "kde-capture/t3-kde-snap-shot",
   "hyprland-capture/t3-hyprland-snap-shot",
   "browser-secret/t3-browser-secret",
+  "agent-pool/t3-pool-landlock",
 ] as const;
 export const MAC_APPLE_SPEECH_EXTRA_RESOURCES = [
   { from: "apps/desktop/prod-resources/apple-speech", to: "apple-speech" },
@@ -3042,6 +3048,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       ...DESKTOP_EXTRA_RESOURCES,
       ...(platform === "linux" ? LINUX_CAPTURE_EXTRA_RESOURCES : []),
       ...(platform === "linux" ? LINUX_BROWSER_SECRET_EXTRA_RESOURCES : []),
+      ...(platform === "linux" ? LINUX_AGENT_POOL_EXTRA_RESOURCES : []),
       ...(platform === "mac" ? MAC_APPLE_SPEECH_EXTRA_RESOURCES : []),
       ...(platform === "win" ? WINDOWS_SERVER_EXTRA_RESOURCES : []),
       ...(platform === "win" && wslRuntimeBundled ? WSL_RUNTIME_EXTRA_RESOURCES : []),
@@ -4314,6 +4321,16 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     verbose: options.verbose,
   });
   if (options.platform === "linux") {
+    yield* runCommand(
+      ChildProcess.make("node", [
+        path.join(repoRoot, "apps/server/src/agentPool/build-agent-pool-sandbox.mjs"),
+        "--arch",
+        options.arch,
+        "--output",
+        path.join(stageResourcesDir, "agent-pool", "t3-pool-landlock"),
+      ]),
+      { label: "build Linux agent pool sandbox", verbose: options.verbose },
+    );
     for (const backend of ["kde", "hyprland"] as const)
       yield* stageLinuxCaptureHelper({
         backend,

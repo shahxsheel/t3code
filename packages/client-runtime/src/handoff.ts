@@ -11,6 +11,7 @@ import {
   getModelSelectionStringOptionValue,
   getProviderOptionCurrentValue,
 } from "@t3tools/shared/model";
+import { withMachineLabel } from "./agentPool.ts";
 
 import { isReasoningSelect } from "./modelTraits.ts";
 import { resolveModelShortName } from "./providerClients.ts";
@@ -163,7 +164,7 @@ export function resolveModelSwitchLabel(
   const nameOf = (selection: ModelSelection) => {
     const provider = providers.find((candidate) => candidate.instanceId === selection.instanceId);
     const model = provider?.models.find((candidate) => candidate.slug === selection.model);
-    return model ? displayModelName(model, provider) : selection.model;
+    return withMachineLabel(model ? displayModelName(model, provider) : selection.model, provider);
   };
   const describe = (selection: ModelSelection, effort: string | undefined) =>
     [change.modelChanged ? nameOf(selection) : null, effort].filter(Boolean).join(" ");

@@ -61,6 +61,27 @@ import {
   TrimmedNonEmptyString,
   TurnItemId,
 } from "./baseSchemas.ts";
+import {
+  PoolChangeResult,
+  PoolEditSetupInput,
+  PoolInvite,
+  PoolJoinInput,
+  PoolLeaveInput,
+  PoolRemoveMemberInput,
+  PoolRequestError,
+  PoolApproveServerInput,
+  PoolCancelInviteInput,
+  PoolSaveSecretInput,
+  PoolSetEnabledInput,
+  PoolSetSharedModelsInput,
+  PoolSignOutInput,
+  PoolStopTaskInput,
+  PoolSetupResult,
+  PoolStatus,
+  PoolIgnoredFilesChoice,
+  PoolIgnoredFilesInput,
+  PoolIgnoredFilesResult,
+} from "./agentPool.ts";
 import { SecretSourceCheckResult } from "./settingsSecretValue.ts";
 import { SecretReference } from "./secretReference.ts";
 import {
@@ -680,6 +701,29 @@ export const WS_METHODS = {
   peerLinksThreadItem: "peerLinks.threadItem",
   peerLinksPairClient: "peerLinks.pairClient",
   peerLinksPairLink: "peerLinks.pairLink",
+  subscribeAgentPool: "agentPool.subscribe",
+  agentPoolGetSetup: "agentPool.getSetup",
+  agentPoolJoin: "agentPool.join",
+  agentPoolCreateInvite: "agentPool.createInvite",
+  agentPoolCancelInvite: "agentPool.cancelInvite",
+  agentPoolLeave: "agentPool.leave",
+  agentPoolRemoveMember: "agentPool.removeMember",
+  agentPoolSetSharedModels: "agentPool.setSharedModels",
+  agentPoolSetEnabled: "agentPool.setEnabled",
+  agentPoolStopTask: "agentPool.stopTask",
+  agentPoolCancelPendingChange: "agentPool.cancelPendingChange",
+  agentPoolSignOut: "agentPool.signOut",
+  agentPoolEditSetup: "agentPool.editSetup",
+  agentPoolSaveSecret: "agentPool.saveSecret",
+  agentPoolApproveServer: "agentPool.approveServer",
+  agentPoolGetIgnoredFiles: "agentPool.getIgnoredFiles",
+  agentPoolSaveIgnoredFiles: "agentPool.saveIgnoredFiles",
+  agentPoolAuthStart: "agentPool.auth.start",
+  agentPoolAuthRespond: "agentPool.auth.respond",
+  agentPoolAuthComplete: "agentPool.auth.complete",
+  agentPoolAuthCancel: "agentPool.auth.cancel",
+  agentPoolAuthLogout: "agentPool.auth.logout",
+  agentPoolAuthSubscribe: "agentPool.auth.subscribe",
   serverGetSettings: "server.getSettings",
   serverUpdateSettings: "server.updateSettings",
   serverDiscoverSourceControl: "server.discoverSourceControl",
@@ -1185,6 +1229,142 @@ const WsPeerLinksPairLinkRpc = Rpc.make(WS_METHODS.peerLinksPairLink, {
   payload: PeerLinkLinkPairingInput,
   success: PeerLinkClientPairingResult,
   error: Schema.Union([PeerLinkError, EnvironmentAuthorizationError]),
+});
+
+const WsSubscribeAgentPoolRpc = Rpc.make(WS_METHODS.subscribeAgentPool, {
+  payload: Schema.Struct({}),
+  success: PoolStatus,
+  error: EnvironmentAuthorizationError,
+  stream: true,
+});
+
+const agentPoolError = Schema.Union([PoolRequestError, EnvironmentAuthorizationError]);
+
+const WsAgentPoolGetSetupRpc = Rpc.make(WS_METHODS.agentPoolGetSetup, {
+  payload: Schema.Struct({}),
+  success: PoolSetupResult,
+  error: agentPoolError,
+});
+
+const WsAgentPoolJoinRpc = Rpc.make(WS_METHODS.agentPoolJoin, {
+  payload: PoolJoinInput,
+  error: agentPoolError,
+});
+
+const WsAgentPoolCreateInviteRpc = Rpc.make(WS_METHODS.agentPoolCreateInvite, {
+  payload: Schema.Struct({}),
+  success: PoolInvite,
+  error: agentPoolError,
+});
+
+const WsAgentPoolCancelInviteRpc = Rpc.make(WS_METHODS.agentPoolCancelInvite, {
+  payload: PoolCancelInviteInput,
+  error: agentPoolError,
+});
+
+const WsAgentPoolLeaveRpc = Rpc.make(WS_METHODS.agentPoolLeave, {
+  payload: PoolLeaveInput,
+  success: PoolChangeResult,
+  error: agentPoolError,
+});
+
+const WsAgentPoolRemoveMemberRpc = Rpc.make(WS_METHODS.agentPoolRemoveMember, {
+  payload: PoolRemoveMemberInput,
+  success: PoolChangeResult,
+  error: agentPoolError,
+});
+
+const WsAgentPoolSetSharedModelsRpc = Rpc.make(WS_METHODS.agentPoolSetSharedModels, {
+  payload: PoolSetSharedModelsInput,
+  success: PoolChangeResult,
+  error: agentPoolError,
+});
+
+const WsAgentPoolSetEnabledRpc = Rpc.make(WS_METHODS.agentPoolSetEnabled, {
+  payload: PoolSetEnabledInput,
+  success: PoolChangeResult,
+  error: agentPoolError,
+});
+
+const WsAgentPoolStopTaskRpc = Rpc.make(WS_METHODS.agentPoolStopTask, {
+  payload: PoolStopTaskInput,
+  error: agentPoolError,
+});
+
+const WsAgentPoolCancelPendingChangeRpc = Rpc.make(WS_METHODS.agentPoolCancelPendingChange, {
+  payload: Schema.Struct({}),
+  error: agentPoolError,
+});
+
+/** `agentPoolAuthLogout`, but it can wait for running tasks. */
+const WsAgentPoolSignOutRpc = Rpc.make(WS_METHODS.agentPoolSignOut, {
+  payload: PoolSignOutInput,
+  success: PoolChangeResult,
+  error: agentPoolError,
+});
+
+const WsAgentPoolEditSetupRpc = Rpc.make(WS_METHODS.agentPoolEditSetup, {
+  payload: PoolEditSetupInput,
+  error: agentPoolError,
+});
+
+const WsAgentPoolSaveSecretRpc = Rpc.make(WS_METHODS.agentPoolSaveSecret, {
+  payload: PoolSaveSecretInput,
+  error: agentPoolError,
+});
+
+const WsAgentPoolApproveServerRpc = Rpc.make(WS_METHODS.agentPoolApproveServer, {
+  payload: PoolApproveServerInput,
+  error: agentPoolError,
+});
+
+// Apart from `provider.auth.*`, so no server mistakes the pool's sign-in for the user's own.
+const WsAgentPoolGetIgnoredFilesRpc = Rpc.make(WS_METHODS.agentPoolGetIgnoredFiles, {
+  payload: PoolIgnoredFilesInput,
+  success: PoolIgnoredFilesResult,
+  error: agentPoolError,
+});
+
+const WsAgentPoolSaveIgnoredFilesRpc = Rpc.make(WS_METHODS.agentPoolSaveIgnoredFiles, {
+  payload: PoolIgnoredFilesChoice,
+  error: agentPoolError,
+});
+
+const WsAgentPoolAuthStartRpc = Rpc.make(WS_METHODS.agentPoolAuthStart, {
+  payload: ProviderAuthStartInput,
+  success: ProviderAuthState,
+  error: ProviderSetupRpcError,
+});
+
+const WsAgentPoolAuthRespondRpc = Rpc.make(WS_METHODS.agentPoolAuthRespond, {
+  payload: ProviderAuthRespondInput,
+  success: ProviderAuthState,
+  error: ProviderSetupRpcError,
+});
+
+const WsAgentPoolAuthCompleteRpc = Rpc.make(WS_METHODS.agentPoolAuthComplete, {
+  payload: ProviderAuthCompleteInput,
+  success: ProviderAuthState,
+  error: ProviderSetupRpcError,
+});
+
+const WsAgentPoolAuthCancelRpc = Rpc.make(WS_METHODS.agentPoolAuthCancel, {
+  payload: ProviderAuthCancelInput,
+  success: ProviderAuthState,
+  error: ProviderSetupRpcError,
+});
+
+const WsAgentPoolAuthLogoutRpc = Rpc.make(WS_METHODS.agentPoolAuthLogout, {
+  payload: ProviderSetupInput,
+  success: ProviderAuthState,
+  error: ProviderSetupRpcError,
+});
+
+const WsAgentPoolAuthSubscribeRpc = Rpc.make(WS_METHODS.agentPoolAuthSubscribe, {
+  payload: ProviderSetupInput,
+  success: ProviderAuthState,
+  error: ProviderSetupRpcError,
+  stream: true,
 });
 
 const WsPeerLinksAnswerRequestRpc = Rpc.make(WS_METHODS.peerLinksAnswerRequest, {
@@ -2876,6 +3056,29 @@ export const WsRpcGroup = RpcGroup.make(
   WsPeerLinksThreadItemRpc,
   WsPeerLinksPairClientRpc,
   WsPeerLinksPairLinkRpc,
+  WsSubscribeAgentPoolRpc,
+  WsAgentPoolGetSetupRpc,
+  WsAgentPoolJoinRpc,
+  WsAgentPoolCreateInviteRpc,
+  WsAgentPoolCancelInviteRpc,
+  WsAgentPoolLeaveRpc,
+  WsAgentPoolRemoveMemberRpc,
+  WsAgentPoolSetSharedModelsRpc,
+  WsAgentPoolSetEnabledRpc,
+  WsAgentPoolStopTaskRpc,
+  WsAgentPoolCancelPendingChangeRpc,
+  WsAgentPoolSignOutRpc,
+  WsAgentPoolEditSetupRpc,
+  WsAgentPoolSaveSecretRpc,
+  WsAgentPoolApproveServerRpc,
+  WsAgentPoolGetIgnoredFilesRpc,
+  WsAgentPoolSaveIgnoredFilesRpc,
+  WsAgentPoolAuthStartRpc,
+  WsAgentPoolAuthRespondRpc,
+  WsAgentPoolAuthCompleteRpc,
+  WsAgentPoolAuthCancelRpc,
+  WsAgentPoolAuthLogoutRpc,
+  WsAgentPoolAuthSubscribeRpc,
   WsServerDiscoverSourceControlRpc,
   WsServerCheckSecretSourceRpc,
   WsServerSearchAcpRegistryRpc,

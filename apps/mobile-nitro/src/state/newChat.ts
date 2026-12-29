@@ -395,10 +395,11 @@ export function defaultNewThreadModel(
     (!lastOption.isLegacy || lastOption.driver === "antigravity")
       ? normalizeSelectionOptions(lastUsed, lastOption.driver, lastOption.capabilities)
       : null;
+  const local = options.filter((option) => option.onThisMachine);
   const defaultSelection =
     usableDefault ??
-    options.find((option) => option.isDefault)?.selection ??
-    options[0]?.selection ??
+    local.find((option) => option.isDefault)?.selection ??
+    local[0]?.selection ??
     null;
   return resolveNewThreadModelSelection({
     defaultSelection,

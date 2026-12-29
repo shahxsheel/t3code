@@ -1,4 +1,5 @@
 import { copySnapshot } from "./copySnapshot";
+import { hasSharedAgent } from "@t3tools/client-runtime/agent-pool";
 import { composerRequiresModifier } from "@t3tools/client-runtime/composer-shortcut-context";
 import { voiceMessageDuration } from "@t3tools/shared/speech";
 import { recordingFile } from "../files/voiceWaveform";
@@ -399,6 +400,14 @@ import {
   useProviderRuntimeModeLimits,
 } from "../../state/runtimeModeLimits";
 import { useComposerProviderModel } from "./useComposerProviderModel";
+import { poolPickProblemCopy } from "@t3tools/client-runtime/agent-pool";
+import type { ProviderInstanceEntry } from "../../providerInstances";
+import {
+  activeRunSelection,
+  usePoolPickBannerItem,
+  usePoolPickProblem,
+  useRunningPickBannerItem,
+} from "./composerPoolPick";
 import { useComposerImageGroups } from "./useComposerImageGroups";
 import { type QueuedMessageStashMove, useComposerStash } from "./useComposerStash";
 import { useComposerContextImport } from "./useComposerContextImport";
@@ -511,6 +520,8 @@ export interface ChatComposerHandle {
     selectedModelSelection: ModelSelection;
     multipleModelSelections: ReadonlyArray<ModelSelection> | null;
     providerAvailable: boolean;
+    steerOnlyReason: string | null;
+    poolPickBlocked: boolean;
     selectedProvider: ProviderDriverKind;
     selectedModel: string;
     selectedProviderModels: ReadonlyArray<ServerProvider["models"][number]>;
@@ -687,6 +698,7 @@ const LazyComposerAddProviderDialog = lazy(() =>
   })),
 );
 
+const NO_PROVIDER_ENTRIES: ReadonlyArray<ProviderInstanceEntry> = [];
 const NO_PROVIDER_SKILLS: ServerProvider["skills"] = [];
 const NO_PROVIDER_SLASH_COMMANDS: ServerProvider["slashCommands"] = [];
 
@@ -1300,13 +1312,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     selectedProviderEntry,
     lockedContinuationGroupKey,
     unavailableProviderInstanceId,
+    requestedInstanceId,
+    requestedModel,
     selectedInstanceId,
     selectedProvider,
     selectedProviderModels,
     composerModelOptions,
     selectedModel,
     composerProviderState,
+    spaceNeedsPick,
   } = useComposerProviderModel({
+    environmentId,
     providerStatuses,
     settings,
     activeProjectId,
@@ -1324,16 +1340,55 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     lockedInstanceId:
       activeThreadModelSelection?.instanceId ?? activeThread?.runtime?.providerInstanceId,
   });
+  const turnRunning = phase === "running" || phase === "connecting";
+  const runSelection = turnRunning
+    ? activeRunSelection(activeThreadRuns, activeThread?.runtime?.activeRunId)
+    : null;
+  // The picks a send would use, then the one at work.
+  const nextPicks = multipleModelSelections ?? [
+    requestedInstanceId == null
+      ? null
+      : { instanceId: requestedInstanceId, model: requestedModel || selectedModel },
+  ];
+  const pickProblems = usePoolPickProblem({
+    environmentId,
+    entries: providerCatalogKnown ? providerInstanceEntries : NO_PROVIDER_ENTRIES,
+    picks: [...nextPicks, runSelection],
+  });
+  const runProblem = pickProblems.at(-1) ?? null;
+  const pickProblem = pickProblems.slice(0, -1).find((problem) => problem !== null) ?? null;
+  // A model about to go still takes guidance for the task it is running. Steering any other
+  // task with it would start new work on it.
+  const pickSteersOnly =
+    pickProblem?.kind === "ending" &&
+    canSteer &&
+    runProblem?.instanceId === pickProblem.instanceId &&
+    runProblem.modelName === pickProblem.modelName;
+  const blockingPickProblem = pickSteersOnly ? null : pickProblem;
   const noProviderAvailable =
     selectedProviderEntry === undefined && multipleModelSelections === null;
   const providerCatalogPending = noProviderAvailable && !providerCatalogKnown;
-  const showProviderUnavailable = noProviderAvailable && !providerCatalogPending;
-  const providerSetupInstanceId = noProviderAvailable
-    ? (unavailableProviderInstanceId ??
-      (lockedProvider === null
-        ? providerInstanceEntries.find((entry) => hasProviderSetup(entry.snapshot))?.instanceId
-        : undefined))
-    : undefined;
+  // Nothing is usable here but another machine's agent is listed, which only the user picks.
+  const needsModelPick =
+    noProviderAvailable &&
+    !providerCatalogPending &&
+    pickProblem === null &&
+    (spaceNeedsPick ||
+      hasSharedAgent(
+        providerInstanceEntries
+          .filter((entry) => lockedProvider === null || entry.driverKind === lockedProvider)
+          .map((entry) => ({ hostedOn: entry.snapshot.hostedOn, enabled: entry.enabled })),
+      ));
+  const showProviderUnavailable =
+    noProviderAvailable && !providerCatalogPending && !needsModelPick && pickProblem === null;
+  // An agent passed over for being in the other space needs no setup.
+  const providerSetupInstanceId =
+    noProviderAvailable && !spaceNeedsPick
+      ? (unavailableProviderInstanceId ??
+        (lockedProvider === null
+          ? providerInstanceEntries.find((entry) => hasProviderSetup(entry.snapshot))?.instanceId
+          : undefined))
+      : undefined;
   const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
   // One object per open, so a late close from an earlier wizard cannot clear a newer one.
   const [addProviderRequest, setAddProviderRequest] = useState<{
@@ -1381,8 +1436,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     selectedModel,
     m,
   );
+  const pickProblemCopy =
+    blockingPickProblem === null ? null : poolPickProblemCopy(blockingPickProblem, m);
   const sendDisabledReason =
     externalSendDisabledReason ??
+    (pickProblemCopy === null || activePendingProgress
+      ? null
+      : `${pickProblemCopy.title}. ${pickProblemCopy.hint}`) ??
     (multipleModelSelections?.length === 0 ? gt`Select at least one model.` : null) ??
     (activePendingProgress
       ? attachmentBlockReason
@@ -2562,7 +2622,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     (speechInput.preparing ? gt`Preparing voice input` : null);
   const primaryActionEnvironmentUnavailable =
     environmentUnavailable !== null ||
-    (!activePendingProgress && (noProviderAvailable || projectSelectionRequired));
+    // A gone pick has its own reason, which "disconnected" would hide.
+    (!activePendingProgress &&
+      ((noProviderAvailable && pickProblem === null) || projectSelectionRequired));
   const composerSuggestionsVisible =
     composerMenuOpen && !hiddenThread && !speechInput.freezesEditor;
   const composerSuggestionListVisible = composerSuggestionsVisible && composerMenuItems.length > 0;
@@ -3546,6 +3608,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         restingHiddenBlockCount={restingHiddenBlockCount}
         iconOnlyBlockCount={iconOnlyBlockCount}
         showProviderUnavailable={showProviderUnavailable}
+        pickProblem={multipleModelSelections === null ? pickProblem : null}
+        needsModelPick={needsModelPick}
         providerSetupInstanceId={providerSetupInstanceId}
         onOpenProviderSetup={onOpenProviderSetup}
         onAddProvider={canAddProvider ? openAddProvider : undefined}
@@ -3635,11 +3699,26 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         },
       ]
     : [];
+  const pickBannerItem = usePoolPickBannerItem({
+    problem: pickProblem ?? (runProblem?.kind === "ending" ? runProblem : null),
+    blocks: blockingPickProblem !== null,
+    resolve: m,
+    onChoose: () => setIsComposerModelPickerOpen(true),
+  });
+  const runningPickItem = useRunningPickBannerItem({
+    run: multipleModelSelections === null ? runSelection : null,
+    next: nextPicks[0] ?? null,
+    nextProblem: pickProblem,
+    entries: providerInstanceEntries,
+    resolve: m,
+  });
+  const pickBannerItems = [runningPickItem, pickBannerItem].filter((item) => item !== null);
   const bannerItems: readonly ComposerBannerStackItem[] =
     runtimeModeCeilingDenial === undefined || activePendingProgress
-      ? [...props.bannerItems, ...replyBannerItems]
+      ? [...props.bannerItems, ...pickBannerItems, ...replyBannerItems]
       : [
           ...props.bannerItems,
+          ...pickBannerItems,
           ...replyBannerItems,
           {
             id: "managed-runtime-mode",
@@ -4764,7 +4843,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       },
       openModelPicker: openModelPickerStable,
       stepReasoningEffort: (direction) => {
-        if (noProviderAvailable || pendingUserInputs.length > 0 || isEditingQueuedMessage) {
+        if (
+          noProviderAvailable ||
+          (pickProblem !== null && pickProblem.kind !== "ending") ||
+          pendingUserInputs.length > 0 ||
+          isEditingQueuedMessage
+        ) {
           return;
         }
         const change = getComposerReasoningStep(
@@ -4935,8 +5019,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               )
             : null,
         providerAvailable:
-          multipleModelSelections !== null ||
-          (!noProviderAvailable && providerSendBlockReason === null),
+          blockingPickProblem === null &&
+          (multipleModelSelections !== null ||
+            (!noProviderAvailable && providerSendBlockReason === null)),
+        // Set while only guidance for the running task may still go to the picked model.
+        steerOnlyReason:
+          pickSteersOnly && pickProblem !== null ? poolPickProblemCopy(pickProblem, m).title : null,
+        poolPickBlocked: blockingPickProblem !== null,
         selectedProvider,
         selectedModel,
         selectedProviderModels,
@@ -5025,6 +5114,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       routeKind,
       noProviderAvailable,
       providerSendBlockReason,
+      blockingPickProblem,
+      pickProblem,
+      pickSteersOnly,
       selectedPromptEffort,
       selectedProvider,
       selectedProviderModels,
@@ -5261,8 +5353,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       contextRecords={composerContextRecords}
                       theme={resolvedTheme}
                     />
+                  ) : blockingPickProblem !== null ? (
+                    gt`Pick another model to send a message`
                   ) : showProviderUnavailable ? (
                     gt`Enable a provider in Settings`
+                  ) : needsModelPick ? (
+                    gt`Pick a model to send a message`
                   ) : prompt.length === 0 && offeredPromptSuggestion !== null ? (
                     <span dir="auto" className="block truncate text-start">
                       {offeredPromptSuggestion}
@@ -5470,9 +5566,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                               : gt`Type your own answer, or leave this blank to use the selected option`
                           : projectSelectionRequired
                             ? gt`Choose a project above to start a thread`
-                            : showProviderUnavailable
-                              ? gt`Enable a provider in Settings to send a message`
-                              : (offeredPromptSuggestion ?? m(DEFAULT_COMPOSER_PLACEHOLDER))
+                            : blockingPickProblem !== null
+                              ? gt`Pick another model to send a message`
+                              : showProviderUnavailable
+                                ? gt`Enable a provider in Settings to send a message`
+                                : needsModelPick
+                                  ? gt`Pick a model to send a message`
+                                  : (offeredPromptSuggestion ?? m(DEFAULT_COMPOSER_PLACEHOLDER))
                     }
                     placeholderSuffix={
                       offeredPromptSuggestion !== null ? (

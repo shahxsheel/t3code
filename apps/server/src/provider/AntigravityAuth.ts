@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
@@ -90,6 +91,55 @@ export interface AntigravityCodeLogin {
   /** Succeeds once the runtime has stored the sign-in. */
   readonly completed: Effect.Effect<void, ProviderSetupError>;
 }
+
+/** Reads the link from a started `agy acp --login`, and hands it the code. */
+export const superviseAntigravityCodeLogin = Effect.fn("superviseAntigravityCodeLogin")(function* (
+  child: ChildProcessSpawner.ChildProcessHandle,
+  input: {
+    readonly instanceId: ProviderInstanceId;
+    readonly onAuthorizationUrl: (url: string) => Effect.Effect<void, AcpErrors.AcpError>;
+  },
+) {
+  const failed = (detail: string, cause?: unknown) =>
+    new ProviderSetupError({ instanceId: input.instanceId, operation: "start", detail, cause });
+  const code = yield* Deferred.make<string>();
+  yield* Stream.fromEffect(Deferred.await(code)).pipe(
+    Stream.map((response) => `${response}\n`),
+    Stream.encodeText,
+    Stream.run(child.stdin),
+    Effect.ignore,
+    Effect.forkScoped,
+  );
+  const output = yield* child.stdout.pipe(
+    Stream.decodeText(),
+    Stream.splitLines,
+    Stream.map((line) => line.trim()),
+    Stream.runForEach((line) =>
+      line.startsWith("https://accounts.google.com/")
+        ? input.onAuthorizationUrl(line)
+        : Effect.void,
+    ),
+    Effect.forkScoped,
+  );
+  yield* Stream.runDrain(child.stderr).pipe(Effect.ignore, Effect.forkScoped);
+  return {
+    submit: (response: string) => Deferred.succeed(code, response).pipe(Effect.asVoid),
+    completed: Effect.gen(function* () {
+      // Stdout closes when the process exits, or this fails first on an unusable link.
+      yield* Fiber.join(output).pipe(
+        Effect.mapError((cause) =>
+          failed("Antigravity returned an invalid Google sign-in link.", cause),
+        ),
+      );
+      const exitCode = yield* child.exitCode.pipe(
+        Effect.mapError((cause) => failed("Antigravity sign-in stopped unexpectedly.", cause)),
+      );
+      if (Number(exitCode) !== 0) {
+        return yield* failed("Antigravity could not finish Google sign-in. Start sign-in again.");
+      }
+    }),
+  } satisfies AntigravityCodeLogin;
+});
 
 export type AntigravityAuthRuntime = Pick<
   AcpSessionRuntime.AcpSessionRuntime["Service"],

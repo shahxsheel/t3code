@@ -1,3 +1,4 @@
+import { withMachineLabel } from "@t3tools/client-runtime/agent-pool";
 import { useGT } from "gt-react";
 import { useAtomValue } from "@effect/atom-react";
 import { modelMentionSlugCandidates } from "@t3tools/client-runtime/composer-model-mentions";
@@ -55,9 +56,9 @@ const modelMentionPresentationAtom = Atom.family((key: string) =>
     if (!entry) return null;
     const next: ModelMentionPresentation = {
       slug: option.slug,
-      label: getDisplayModelName(option),
+      label: withMachineLabel(getDisplayModelName(option), provider),
       providerLabel: option.subProvider ?? entry.displayName,
-      driverKind: entry.driverKind,
+      driverKind: entry.brandDriverKind ?? entry.driverKind,
       providerDisplayName: entry.displayName,
       acpRegistryAgentId: entry.acpRegistryAgentId,
       acpRegistryIconUrl: entry.acpRegistryIconUrl,

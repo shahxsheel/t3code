@@ -1,5 +1,6 @@
 import * as Function from "effect/Function";
 import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { isOnThisMachine, thisMachineFirst } from "@t3tools/client-runtime/agent-pool";
 import { DEFAULT_MODEL_BY_PROVIDER } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
@@ -33,6 +34,10 @@ export const NO_PROVIDER_MODEL_SELECTION: ModelSelection = {
 export interface ProviderInstanceEntry {
   readonly instanceId: ProviderInstanceId;
   readonly driverKind: ProviderDriverKind;
+  /** Whose logo to show, where it isn't the driver's own. */
+  readonly brandDriverKind?: ProviderDriverKind | undefined;
+  /** The machine of an agent that runs on another one. */
+  readonly machineLabel?: string | undefined;
   readonly displayName: string;
   readonly accentColor?: string | undefined;
   readonly acpRegistryAgentId?: string | undefined;
@@ -85,6 +90,9 @@ export function deriveProviderInstanceEntries(
     return {
       instanceId,
       driverKind,
+      ...(snapshot.hostedOn
+        ? { brandDriverKind: snapshot.hostedOn.driver, machineLabel: snapshot.hostedOn.label }
+        : {}),
       displayName: resolveProviderInstanceDisplayName(snapshot),
       accentColor: normalizeProviderAccentColor(snapshot.accentColor),
       ...(driverKind === "acpRegistry" && snapshot.iconUrl
@@ -206,7 +214,7 @@ export function sortProviderInstanceEntries(
     const customs = bucket.filter((entry) => !entry.isDefault);
     sorted.push(...defaults, ...customs);
   }
-  return sorted;
+  return thisMachineFirst(sorted, (entry) => entry.snapshot);
 }
 
 function getProviderInstanceEntry(
@@ -243,9 +251,11 @@ export function resolveSelectableProviderInstanceEntry(
       return requested;
     }
   }
+  // Another machine's agent is only used when the user picks it.
+  const local = entries.filter((entry) => isOnThisMachine(entry.snapshot));
   return (
-    entries.find(isProviderInstanceHealthy) ??
-    entries.find((entry) => isSelectableProviderInstanceEntry(entry) && entry.status !== "error")
+    local.find(isProviderInstanceHealthy) ??
+    local.find((entry) => isSelectableProviderInstanceEntry(entry) && entry.status !== "error")
   );
 }
 

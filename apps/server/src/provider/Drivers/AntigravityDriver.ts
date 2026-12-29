@@ -31,7 +31,6 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
-import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -58,7 +57,11 @@ import {
   legacyAntigravityFamily,
   OPEN_MODEL_ACCESS_RELEASE,
 } from "../acp/AntigravityConfig.ts";
-import { makeAntigravityAuth, type AntigravityAuth } from "../AntigravityAuth.ts";
+import {
+  makeAntigravityAuth,
+  superviseAntigravityCodeLogin,
+  type AntigravityAuth,
+} from "../AntigravityAuth.ts";
 import * as AntigravityInstallation from "../AntigravityInstallation.ts";
 import { isLauncherExecutable } from "../localBinaryProbe.ts";
 import { brokenRuntimeError } from "../providerCompatibility.ts";
@@ -907,45 +910,10 @@ export const AntigravityDriver: ProviderDriver<
           }),
         )
         .pipe(Effect.mapError((cause) => failed("Could not start Antigravity sign-in.", cause)));
-      const code = yield* Deferred.make<string>();
-      yield* Stream.fromEffect(Deferred.await(code)).pipe(
-        Stream.map((response) => `${response}\n`),
-        Stream.encodeText,
-        Stream.run(child.stdin),
-        Effect.ignore,
-        Effect.forkScoped,
-      );
-      const output = yield* child.stdout.pipe(
-        Stream.decodeText(),
-        Stream.splitLines,
-        Stream.map((line) => line.trim()),
-        Stream.runForEach((line) =>
-          line.startsWith("https://accounts.google.com/")
-            ? input.onAuthorizationUrl(line)
-            : Effect.void,
-        ),
-        Effect.forkScoped,
-      );
-      yield* Stream.runDrain(child.stderr).pipe(Effect.ignore, Effect.forkScoped);
-      return {
-        submit: (response: string) => Deferred.succeed(code, response).pipe(Effect.asVoid),
-        completed: Effect.gen(function* () {
-          // Stdout closes when the process exits, or this fails first on an unusable link.
-          yield* Fiber.join(output).pipe(
-            Effect.mapError((cause) =>
-              failed("Antigravity returned an invalid Google sign-in link.", cause),
-            ),
-          );
-          const exitCode = yield* child.exitCode.pipe(
-            Effect.mapError((cause) => failed("Antigravity sign-in stopped unexpectedly.", cause)),
-          );
-          if (Number(exitCode) !== 0) {
-            return yield* failed(
-              "Antigravity could not finish Google sign-in. Start sign-in again.",
-            );
-          }
-        }),
-      };
+      return yield* superviseAntigravityCodeLogin(child, {
+        instanceId,
+        onAuthorizationUrl: input.onAuthorizationUrl,
+      });
     });
 
     const publishCatalog = Effect.fn("AntigravityDriver.publishCatalog")(function* (

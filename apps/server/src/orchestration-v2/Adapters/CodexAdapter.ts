@@ -2610,6 +2610,8 @@ export interface CodexAdapterOptions {
   readonly settings: CodexSettings;
   readonly environment: NodeJS.ProcessEnv;
   readonly clientFactory: CodexAppServerClientFactoryShape;
+  /** For a client factory that makes Codex ask about every patch, Full access too. */
+  readonly answersFullAccessPatches?: boolean;
   readonly onUsageLimits?: ManagedServerProvider["applyUsageLimits"];
   readonly usageLogin?: () => { readonly account: string };
   /** The provider's published models, read per turn for catalog defaults. */
@@ -7623,6 +7625,17 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 `No active Codex turn context for file change approval turn ${payload.turnId}.`,
                 payload,
               );
+            }
+            // As for commands above, for a session that makes Codex ask in Full access too.
+            if (
+              adapterOptions.answersFullAccessPatches === true &&
+              context.input.runtimePolicy.runtimeMode === "full-access" &&
+              context.input.runtimePolicy.approvalPolicy === undefined &&
+              context.input.runtimePolicy.sandboxPolicy === undefined
+            ) {
+              return {
+                decision: "accept",
+              } satisfies CodexSchema.FileChangeRequestApprovalResponse;
             }
             const allowance = sessionAllowance(payload.threadId, context);
             if (allowance.has("file-change")) {

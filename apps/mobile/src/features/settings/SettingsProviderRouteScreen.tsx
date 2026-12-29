@@ -67,6 +67,7 @@ import {
 } from "./ProviderFields";
 import { ProviderModelsRow } from "./ProviderModelsRow";
 import { ProviderSecretSheet, ProviderVariableSheet } from "./ProviderSecretSheets";
+import { ProviderPoolSignIn } from "./pool/PoolProviderSections";
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-environment-filter";
 import { leaveSettingsPage, pushSettingsPage } from "./settings-navigation";
 import { ProviderAccount } from "./ProviderAccount";
@@ -425,6 +426,9 @@ function ProviderDetail(props: {
             {signInKey.row}
           </SettingsSection>
         )}
+        {!locked && provider ? (
+          <ProviderPoolSignIn environment={environment} instanceId={instanceId} />
+        ) : null}
         <ProviderUsageAccess
           instance={instance}
           disabled={disabled}

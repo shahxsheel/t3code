@@ -66,6 +66,8 @@
         "scripts/fetch-expo-schema.ts",
         "scripts/update-test-shard-weights.ts",
         "scripts/verify-background-live.ts",
+        // The CLI archive and desktop builds run it by path.
+        "src/agentPool/build-agent-pool-sandbox.mjs",
         "src/provider/testFixtures/*.mjs",
         // graphqlgen reads its config.
         "graphql.config.ts",

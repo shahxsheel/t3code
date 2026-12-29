@@ -105,6 +105,22 @@ describe("new thread model fallback", () => {
       }).selection,
     ).toEqual(selection);
   });
+  const onAnotherMachine = {
+    driver: ProviderDriverKind.make("agentPool"),
+    hostedOn: {
+      environmentId: EnvironmentId.make("env-b"),
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: ProviderDriverKind.make("codex"),
+      label: "Desktop",
+      online: true,
+    },
+  };
+  it.each([
+    ["away from", [{ ...limited, ...onAnotherMachine }, available]],
+    ["to", [limited, { ...available, ...onAnotherMachine, instanceId: fallback.instanceId }]],
+  ])("never switches %s another machine's model over a limit", (_name, providers) => {
+    expect(resolveNewThreadModelSelection({ ...defaults, providers }).selection).toEqual(selection);
+  });
   const monthlySpend = {
     id: "monthly_spend",
     kind: "monthly",
@@ -259,6 +275,32 @@ describe("pools", () => {
     checkedAt,
   };
   const laptop = { entry: { target: { label: "Laptop" } } };
+
+  it("keeps a pooled agent's account under its agent, apart from a login made here", () => {
+    const usageLimits = { checkedAt, windows: [window] };
+    const own = provider({ usageLimits, auth: { status: "authenticated", email: "a@b.com" } });
+    const pooled = provider({
+      instanceId: ProviderInstanceId.make("pool-1"),
+      driver: ProviderDriverKind.make("agentPool"),
+      hostedOn: {
+        environmentId: EnvironmentId.make("env-b"),
+        instanceId: ProviderInstanceId.make("codex"),
+        driver: ProviderDriverKind.make("codex"),
+        label: "Desktop",
+        online: true,
+      },
+      usageLimits,
+    });
+    const rows = collectLimitAccounts(
+      new Map([
+        [EnvironmentId.make("env-a"), { ...laptop, serverConfig: { providers: [own, pooled] } }],
+      ]),
+    );
+    expect(rows.map((row) => [row.driver, row.displayName])).toEqual([
+      ["codex", null],
+      ["codex", "Codex · Desktop"],
+    ]);
+  });
 
   it("merges one account reported natively on two environments and by a hub into one entry", () => {
     const native = provider({

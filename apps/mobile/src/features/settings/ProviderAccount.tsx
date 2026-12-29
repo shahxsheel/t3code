@@ -57,12 +57,35 @@ import { SettingsSection } from "./components/SettingsSection";
 import type { ProviderSignInKeyRow } from "./ProviderFields";
 import { type SettingsTarget } from "./settings-environment-filter";
 
+/** Where an account signs in: the agent's own login, or the one the agent pool keeps. */
+export type ProviderSignInCommands = Readonly<{
+  state: typeof serverEnvironment.providerAuthState;
+  start: typeof serverEnvironment.startProviderAuth;
+  respond: typeof serverEnvironment.respondProviderAuth;
+  complete: typeof serverEnvironment.completeProviderAuth;
+  cancel: typeof serverEnvironment.cancelProviderAuth;
+  signOut: typeof serverEnvironment.logoutProviderAuth;
+}>;
+
+const OWN_SIGN_IN: ProviderSignInCommands = {
+  state: serverEnvironment.providerAuthState,
+  start: serverEnvironment.startProviderAuth,
+  respond: serverEnvironment.respondProviderAuth,
+  complete: serverEnvironment.completeProviderAuth,
+  cancel: serverEnvironment.cancelProviderAuth,
+  signOut: serverEnvironment.logoutProviderAuth,
+};
+
 export function ProviderAccount({
   environment,
   provider,
   title,
   always = false,
   signInKey = null,
+  commands: signIn = OWN_SIGN_IN,
+  signOutQuestion,
+  signOutWhenUnknown = false,
+  signedOutText,
 }: {
   readonly environment: Pick<SettingsTarget, "environmentId" | "label">;
   /** Replaces "Account", such as where several environments each have one. */
@@ -71,13 +94,20 @@ export function ProviderAccount({
   readonly always?: boolean;
   readonly signInKey?: ProviderSignInKeyRow | null;
   readonly provider: ServerProvider;
+  readonly commands?: ProviderSignInCommands;
+  /** What a sign-out asks first. */
+  readonly signOutQuestion?: string;
+  /** Where the environment can't tell whether there is a sign-in, so signing out stays offered. */
+  readonly signOutWhenUnknown?: boolean;
+  /** What the row says while signed out, when signing in does something other than use it here. */
+  readonly signedOutText?: string;
 }) {
   const m = useMessages();
   const gt = useGT();
   const environmentId = environment.environmentId;
   const instanceId = provider.instanceId;
   const target = { environmentId, input: { instanceId } };
-  const auth = useEnvironmentQuery(serverEnvironment.providerAuthState(target));
+  const auth = useEnvironmentQuery(signIn.state(target));
   const installation = useEnvironmentQuery(
     providerNeedsInstall(provider) ? serverEnvironment.providerInstallState(target) : null,
   );
@@ -99,13 +129,13 @@ export function ProviderAccount({
     setCheckedDuringInstall(provider.checkedAt);
   }
   const options = { reportFailure: false, reportDefect: false };
-  const start = useAtomCommand(serverEnvironment.startProviderAuth, options);
-  const respond = useAtomCommand(serverEnvironment.respondProviderAuth, options);
-  const complete = useAtomCommand(serverEnvironment.completeProviderAuth, options);
-  const cancel = useAtomCommand(serverEnvironment.cancelProviderAuth, options);
+  const start = useAtomCommand(signIn.start, options);
+  const respond = useAtomCommand(signIn.respond, options);
+  const complete = useAtomCommand(signIn.complete, options);
+  const cancel = useAtomCommand(signIn.cancel, options);
   const startInstall = useAtomCommand(serverEnvironment.startProviderInstall, options);
   const cancelInstall = useAtomCommand(serverEnvironment.cancelProviderInstall, options);
-  const logout = useAtomCommand(serverEnvironment.logoutProviderAuth, options);
+  const logout = useAtomCommand(signIn.signOut, options);
   const logoutAgent = useAtomCommand(serverEnvironment.logoutAcpRegistry, options);
   const acceptAgentUrl = useAtomCommand(serverEnvironment.acceptAcpRegistryUrlAuth, options);
   const removeMethod = useAtomCommand(serverEnvironment.removeProviderAuthMethod, options);
@@ -187,10 +217,12 @@ export function ProviderAccount({
     provider.enabled &&
     provider.installed;
   const signInDisabled = disabled || state === null;
-  const signOutOfAgent = canSignOutOfAcpAgent(provider);
+  const signOutOfAgent = signIn === OWN_SIGN_IN && canSignOutOfAcpAgent(provider);
+  const maySignOut = signOutWhenUnknown && provider.auth.status === "unknown";
   const canSignOut =
     !active &&
-    (signOutOfAgent || (signedIn && (provider.auth.canLogout ?? provider.setup?.canAuthenticate)));
+    (signOutOfAgent ||
+      ((signedIn || maySignOut) && (provider.auth.canLogout ?? provider.setup?.canAuthenticate)));
   const signOutBlocked = active ? null : providerSignOutBlocked(provider);
   const agentAction = active ? undefined : provider.auth.action;
   const documentationUrl = needsExternalSetup ? provider.setup?.documentationUrl : undefined;
@@ -212,15 +244,22 @@ export function ProviderAccount({
         : m(signInHint)
       : signedOutOfAgent && !signedIn && provider.enabled
         ? gt`Signed out.`
-        : install !== null && install.kind !== "offer" && !signedIn
-          ? install.status
-          : providerAccountStatus(provider, state, { discovering: isDiscovering }, m);
+        : signedOutText !== undefined &&
+            !signedIn &&
+            !active &&
+            provider.auth.status === "unauthenticated"
+          ? signedOutText
+          : install !== null && install.kind !== "offer" && !signedIn
+            ? install.status
+            : providerAccountStatus(provider, state, { discovering: isDiscovering }, m);
   // A provider with several sign-in methods picks one from a menu on the same control.
   const methodActions: MenuAction[] = methods.map((method) => ({
     id: `method:${method.id}`,
     title: method.name,
   }));
-  const removableMethods = methods.filter((method) => method.canRemove);
+  // Removing a connection is the provider's own; the pool's sign-in has no such call.
+  const removableMethods =
+    signIn === OWN_SIGN_IN ? methods.filter((method) => method.canRemove) : [];
   const removeActions: MenuAction[] = removableMethods.length
     ? [
         {
@@ -244,7 +283,9 @@ export function ProviderAccount({
       Dialog.alert(gt`Can't sign out`, m(signOutBlocked));
       return;
     }
-    const warning = gt`Running threads sharing this sign-in on ${{ environment: environment.label }} will stop. Thread history is kept.`;
+    const warning =
+      signOutQuestion ??
+      gt`Running threads sharing this sign-in on ${{ environment: environment.label }} will stop. Thread history is kept.`;
     const note = providerSignOutNote(provider, environment.label);
     Dialog.alert(gt`Sign out?`, note === null ? warning : `${warning}\n\n${m(note)}`, [
       { text: gt`Cancel`, style: "cancel" },
@@ -316,7 +357,7 @@ export function ProviderAccount({
       ? [
           {
             id: "change",
-            title: gt`Switch account`,
+            title: signedIn || signOutOfAgent ? gt`Switch account` : gt`Sign in`,
             image: "person.crop.circle",
             attributes: { disabled: signInDisabled },
             ...(methodActions.length > 1
@@ -382,7 +423,7 @@ export function ProviderAccount({
         void run(() => cancel({ environmentId, input: { instanceId, flowId: state.flowId! } }));
       }}
     />
-  ) : (signedIn || signOutOfAgent) && !active && accountActions.length > 0 ? (
+  ) : (signedIn || signOutOfAgent || maySignOut) && !active && accountActions.length > 0 ? (
     <Menu
       accessible
       accessibilityRole="button"

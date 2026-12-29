@@ -5,7 +5,9 @@ import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { EnvironmentThreadShell } from "./models.ts";
 import {
   normalizeProviderAccentColor,
+  providerBrandDriver,
   resolveProviderInstanceDisplayName,
+  resolveProviderInstanceInitials,
   shouldShowInstanceBadge,
 } from "./providerInstanceDisplay.ts";
 import type { ThreadListProvider } from "./threadListEnvironments.ts";
@@ -16,6 +18,9 @@ export interface ThreadRowProviderInstance {
   readonly displayName: string;
   readonly accentColor?: string | undefined;
   readonly showBadge: boolean;
+  readonly initials: string;
+  /** Set for another machine's agent. */
+  readonly machineLabel?: string | undefined;
 }
 
 /** Scope by environment; default instance ids name different accounts on different servers. */
@@ -27,21 +32,23 @@ export function resolveThreadProviderInstance(
   const instanceId = thread.runtime?.providerInstanceId ?? thread.modelSelection.instanceId;
   const snapshot = providers.find((provider) => provider.instanceId === instanceId);
   if (!snapshot) return null;
-  const entry = {
-    driverKind: snapshot.driver,
-    displayName: resolveProviderInstanceDisplayName(snapshot),
-    accentColor: normalizeProviderAccentColor(snapshot.accentColor),
-  };
+  const toEntry = (provider: ThreadListProvider) => ({
+    instanceId: provider.instanceId,
+    driverKind: providerBrandDriver(provider),
+    displayName: resolveProviderInstanceDisplayName(provider),
+    accentColor: normalizeProviderAccentColor(provider.accentColor),
+    enabled: provider.enabled,
+    acpRegistryAgentId: provider.acpRegistryAgentId,
+  });
+  const entry = toEntry(snapshot);
+  const entries = providers.map(toEntry);
   return {
-    ...entry,
-    showBadge: shouldShowInstanceBadge(
-      { ...entry, enabled: snapshot.enabled, acpRegistryAgentId: snapshot.acpRegistryAgentId },
-      providers.map((provider) => ({
-        driverKind: provider.driver,
-        enabled: provider.enabled,
-        acpRegistryAgentId: provider.acpRegistryAgentId,
-      })),
-    ),
+    driverKind: entry.driverKind,
+    displayName: entry.displayName,
+    accentColor: entry.accentColor,
+    showBadge: shouldShowInstanceBadge(entry, entries),
+    initials: resolveProviderInstanceInitials(entry, entries),
+    ...(snapshot.hostedOn ? { machineLabel: snapshot.hostedOn.label } : {}),
   };
 }
 

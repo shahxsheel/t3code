@@ -154,6 +154,8 @@ export function useThreadPicks(ref: ThreadRef | null) {
     projectId,
     options,
     selection,
+    /** Nothing is selected until the user picks another machine's agent. */
+    needsModelPick: selection === null && options.some((option) => !option.onThisMachine),
     /** The model saved on the thread, whatever the composer has picked since. */
     stored: shell?.modelSelection ?? null,
     current,
@@ -169,14 +171,23 @@ const NO_PROJECT = Atom.make(null);
 const NO_SETTINGS = Atom.make<ComposerSettings>({});
 
 /** What the composer chip shows: the model's short name and its reasoning effort. */
-export function useModelSummary(current: ModelOption | null, selection: ModelSelection | null) {
+export function useModelSummary(
+  current: ModelOption | null,
+  selection: ModelSelection | null,
+  needsModelPick: boolean,
+) {
   const m = useMessages();
   const effort = optionDescriptors(current, selection).find(isReasoningSelect);
   return {
     driver: current?.driver ?? null,
     iconUrl: current?.providerIconUrl ?? null,
     badge: current?.providerBadge,
-    label: current?.shortName ?? selection?.model ?? m(msg("Model")),
+    label:
+      current?.machineLabel == null
+        ? (current?.shortName ??
+          selection?.model ??
+          (needsModelPick ? m(msg("Pick a model")) : m(msg("Model"))))
+        : `${current.shortName} · ${current.machineLabel}`,
     effortLabel: getProviderOptionCurrentLabel(effort, selection),
   };
 }

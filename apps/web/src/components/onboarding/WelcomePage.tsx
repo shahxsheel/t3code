@@ -27,6 +27,7 @@ import {
 } from "@t3tools/contracts/providerInstance";
 import type { ServerConfig, ServerProvider } from "@t3tools/contracts/server";
 import { vendorCliInstallCommand } from "@t3tools/shared/vendorCliInstall";
+import { hasSharedAgent } from "@t3tools/client-runtime/agent-pool";
 import { codexCliSwitch } from "@t3tools/client-runtime/codex-cli-switch";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { resolveProviderInstanceDisplayName as agentName } from "@t3tools/client-runtime/state/provider-instance-display";
@@ -160,8 +161,9 @@ export function WelcomePage({
   const label =
     environments.find((environment) => environment.environmentId === environmentId)?.label ??
     gt`this computer`;
-  const { readyCount } = useWelcomeAgents(environmentId);
-  const agentReady = readyCount > 0;
+  const { readyCount, hasShared } = useWelcomeAgents(environmentId);
+  // A shared agent that is offline still counts: the pool gives this computer one to pick.
+  const agentReady = readyCount > 0 || hasShared;
   // Projects and the phone wait for an agent, unless Settings opened the page to import projects.
   const projectsOpen = agentReady || reviewProjects;
   // The phone and `t3` on PATH belong to the primary computer, so only it offers them.
@@ -403,10 +405,12 @@ export function WelcomePage({
 /** A bright first sentence and a muted second one, as on the phone's Welcome. */
 function WelcomeHeadline({
   readyCount,
+  hasShared,
   label,
   action,
 }: {
   readonly readyCount: number;
+  readonly hasShared: boolean;
   // Another computer's name; the primary computer needs none.
   readonly label: string | null;
   // Sits at the end of the headline, such as Set up all.
@@ -425,12 +429,14 @@ function WelcomeHeadline({
             },
           )}`,
         ]
-      : [
-          label === null
-            ? gt`Set up your agents.`
-            : gt`Set up your agents on ${{ computer: label }}.`,
-          gt`Install, sign in, paste a code.`,
-        ];
+      : hasShared
+        ? [gt`You're set.`, gt`Pick a model from your agent pool.`]
+        : [
+            label === null
+              ? gt`Set up your agents.`
+              : gt`Set up your agents on ${{ computer: label }}.`,
+            gt`Install, sign in, paste a code.`,
+          ];
   return (
     <div className="flex flex-wrap items-center justify-between gap-3">
       <h1 className="text-2xl font-semibold tracking-tight text-foreground">
@@ -556,6 +562,7 @@ function useWelcomeAgents(environmentId: EnvironmentId) {
   return {
     providers,
     serverConfig,
+    hasShared: hasSharedAgent(providers ?? []),
     ...groupWelcomeAgents(providers, serverConfig?.settings, agentName, (provider) =>
       isManagedDriverAllowed(managedPolicy, provider.driver),
     ),
@@ -581,7 +588,7 @@ function AgentsSection({
   // The project scan only reads agents that are on, so turning one on can find more history.
   readonly onImportSourceEnabled: () => void;
 }) {
-  const { serverConfig, checking, readyCount, firstClass, found, available } =
+  const { serverConfig, checking, readyCount, hasShared, firstClass, found, available } =
     useWelcomeAgents(environmentId);
   const guided = [...firstClass, ...found.filter(welcomeGuidesSignIn)];
   const unguided = found.filter((provider) => !welcomeGuidesSignIn(provider));
@@ -806,6 +813,7 @@ function AgentsSection({
     <>
       <WelcomeHeadline
         readyCount={readyCount}
+        hasShared={hasShared}
         label={isPrimary ? null : label}
         action={
           toSetUp.length > 1 ? (

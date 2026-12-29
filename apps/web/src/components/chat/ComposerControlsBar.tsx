@@ -1,3 +1,4 @@
+import type { PoolPickProblem } from "@t3tools/client-runtime/agent-pool";
 import type { ChatComposerProps } from "./ChatComposer";
 import type { PromptUltrathink } from "./TraitsPicker";
 import type { ProviderInstanceEntry } from "../../providerInstances";
@@ -63,6 +64,10 @@ export function ComposerControlsBar(props: {
   restingHiddenBlockCount: number;
   iconOnlyBlockCount: number;
   showProviderUnavailable: boolean;
+  /** Nothing is selected until the user picks another machine's agent. */
+  needsModelPick: boolean;
+  /** The picked model of another machine that can't be used, if any. */
+  pickProblem: PoolPickProblem | null;
   providerSetupInstanceId: ProviderInstanceId | undefined;
   onOpenProviderSetup: ChatComposerProps["onOpenProviderSetup"];
   onAddProvider: (() => void) | undefined;
@@ -108,6 +113,8 @@ export function ComposerControlsBar(props: {
     restingHiddenBlockCount: measuredHiddenBlockCount,
     iconOnlyBlockCount,
     showProviderUnavailable,
+    needsModelPick,
+    pickProblem,
     providerSetupInstanceId,
     onOpenProviderSetup,
     onAddProvider,
@@ -149,20 +156,24 @@ export function ComposerControlsBar(props: {
   const m = useMessages();
   const applyThreadModelPick = useApplyThreadModelPick();
   const applyRouteThreadModelPick = useStableCallback(() => applyThreadModelPick(routeThreadRef));
-  const traitsInput = resolveComposerTraitsInput({
-    provider: selectedProvider,
-    instanceId: selectedInstanceId,
-    ...(routeKind === "server"
-      ? { threadRef: routeThreadRef, onDraftModelOptionsChange: applyRouteThreadModelPick }
-      : {}),
-    ...(routeKind === "draft" && draftId ? { draftId } : {}),
-    model: selectedModel,
-    models: selectedProviderModels,
-    modelOptions: composerModelOptions?.[selectedInstanceId],
-    reportedModelSelection,
-    promptUltrathink,
-    onPromptEdit,
-  });
+  // Another model stands in for a gone pick. Offering its effort would pick it on change.
+  const pickGone = pickProblem !== null && pickProblem.kind !== "ending";
+  const traitsInput = pickGone
+    ? null
+    : resolveComposerTraitsInput({
+        provider: selectedProvider,
+        instanceId: selectedInstanceId,
+        ...(routeKind === "server"
+          ? { threadRef: routeThreadRef, onDraftModelOptionsChange: applyRouteThreadModelPick }
+          : {}),
+        ...(routeKind === "draft" && draftId ? { draftId } : {}),
+        model: selectedModel,
+        models: selectedProviderModels,
+        modelOptions: composerModelOptions?.[selectedInstanceId],
+        reportedModelSelection,
+        promptUltrathink,
+        onPromptEdit,
+      });
   const effort = describeComposerEffort(traitsInput, props.effortDisplay, controlSize, m);
   const restingBlockDefs = showModeBlock
     ? [
@@ -192,20 +203,25 @@ export function ComposerControlsBar(props: {
       // The trigger grows away from this edge when its model or effort label changes.
       popupAlign={composerControlsCollapsed ? "start" : "end"}
       disabled={providerCatalogPending || isSendBusy}
-      multipleModelsEnabled={multipleModelsEnabled}
+      // With nothing usable selected there is no first model to add another to.
+      multipleModelsEnabled={multipleModelsEnabled && !needsModelPick && pickProblem === null}
       multipleModelSelections={multipleModelSelections}
+      {...(needsModelPick ? { triggerLabel: gt`Pick a model` } : {})}
+      {...(pickProblem === null ? {} : { pickProblem })}
       onMultipleModelSelectionsChange={onMultipleModelSelectionsChange}
       selectedModelSelection={selectedModelSelection}
       onProviderModelSelect={onProviderModelSelect}
       activeInstanceId={
         providerCatalogPending
           ? (activeThreadModelSelection?.instanceId ?? selectedInstanceId)
-          : selectedInstanceId
+          : (pickProblem?.instanceId ?? selectedInstanceId)
       }
       model={
         providerCatalogPending
           ? (activeThreadModelSelection?.model ?? selectedModelForPickerWithCustomFallback)
-          : selectedModelForPickerWithCustomFallback
+          : needsModelPick
+            ? ""
+            : (pickProblem?.model ?? selectedModelForPickerWithCustomFallback)
       }
       lockedProvider={lockedProvider}
       lockedContinuationGroupKey={lockedContinuationGroupKey}

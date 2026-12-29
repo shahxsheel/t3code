@@ -48,7 +48,11 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import { ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
 import { ComposerContextId } from "@t3tools/contracts/composerContext";
-import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
+  ProviderDriverKind,
+  ProviderInstanceId,
+  pooledInstanceId,
+} from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import * as DateTime from "effect/DateTime";
 import { resolveThreadErrorBanner } from "./ChatView.logic";
@@ -317,6 +321,21 @@ describe("resolveComposerProviderSelection", () => {
     });
   }
 
+  it("passes over a pooled default in the local space instead of waiting for it", () => {
+    const local = entry("claudeAgent");
+    const pooled = entry("claudeAgent", pooledInstanceId("b".repeat(20)));
+
+    expect(
+      resolveComposerProviderSelection({
+        entries: [local, pooled],
+        space: "local",
+        candidateInstanceIds: [pooled.instanceId],
+        lockedProvider: null,
+        lockedInstanceId: null,
+      }).selectedProviderEntry?.instanceId,
+    ).toBe(local.instanceId);
+  });
+
   it.each([["claudeAgent", "claude_work"]])(
     "keeps imported %s history selectable through its custom instance",
     (driver, instanceId) => {
@@ -395,6 +414,19 @@ describe("resolveComposerProviderSelection", () => {
 
     expect(selection.selectedProviderEntry).toBeUndefined();
     expect(selection.unavailableProviderInstanceId).toBe(missingInstanceId);
+  });
+
+  it("keeps another machine's agent that went away instead of moving to this machine's", () => {
+    const gone = pooledInstanceId("a".repeat(20));
+    const selection = resolveComposerProviderSelection({
+      entries: [entry("codex")],
+      candidateInstanceIds: [gone, ProviderInstanceId.make("codex")],
+      lockedProvider: null,
+      lockedInstanceId: null,
+    });
+
+    expect(selection.selectedProviderEntry).toBeUndefined();
+    expect(selection.unavailableProviderInstanceId).toBe(gone);
   });
 });
 

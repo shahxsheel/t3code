@@ -66,7 +66,7 @@ it.layer(layerPolicy)("ManagedPolicy.load", (it) => {
         organization: "Example Corp",
         supportUrl: "https://it.example/t3",
         lockedSettings: ["storageCleanup.logsAfterDays", "simlockDeviceHosts"],
-        limits: { linkedEnvironments: false, mcpGateway: false },
+        limits: { linkedEnvironments: false, mcpGateway: false, agentPool: false },
       });
     }),
   );

@@ -7,6 +7,7 @@ import {
 } from "@t3tools/contracts/keybindings";
 import { ANTIGRAVITY_DEFAULT_MODEL } from "@t3tools/contracts/model";
 import type { ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { isInstanceInAgentSpace } from "@t3tools/client-runtime/state/agent-space";
 import { resolveSelectableModel } from "@t3tools/shared/model";
 import { useAtomValue } from "@effect/atom-react";
 import {
@@ -27,6 +28,7 @@ import {
   type RefObject,
 } from "react";
 import { ChevronRightIcon } from "lucide-react";
+import { useAgentSpace } from "../../state/agentSpace";
 import { ModelListRow } from "./ModelListRow";
 import { ModelPickerSidebar } from "./ModelPickerSidebar";
 import { useProviderWorkspaceSnapshotRefresh } from "./useProviderWorkspaceSnapshotRefresh";
@@ -85,6 +87,7 @@ type ModelPickerItem = {
   badge?: "new";
   instanceId: ProviderInstanceId;
   driverKind: ProviderDriverKind;
+  brandDriverKind?: ProviderDriverKind | undefined;
   instanceDisplayName: string;
   instanceAccentColor?: string | undefined;
   acpRegistryAgentId?: string | undefined;
@@ -351,6 +354,8 @@ function WindowKeyDownListener({ onKeyDown }: { onKeyDown: (event: KeyboardEvent
 
 export const ModelPickerContent = memo(function ModelPickerContent(props: {
   environmentId: EnvironmentId | null;
+  /** Offers only the agents of the space the sidebar shows, plus the selected ones. */
+  followsAgentSpace?: boolean;
   /** Keeps the open provider tab's catalog fresh for this directory. */
   workspaceCwd?: string | null;
   activeInstanceId: ProviderInstanceId;
@@ -384,13 +389,23 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     searchInputRef,
     keybindings: providedKeybindings,
     modelOptionsByInstance,
-    instanceEntries,
     getModelDisabledReason,
     onInstanceModelChange,
     onToggleModel,
     onRequestClose,
     onOpenProviderSetup,
   } = props;
+  const agentSpace = useAgentSpace().space;
+  const offeredSpace = props.followsAgentSpace ? agentSpace : "both";
+  const instanceEntries =
+    offeredSpace === "both"
+      ? props.instanceEntries
+      : props.instanceEntries.filter(
+          (entry) =>
+            isInstanceInAgentSpace(entry.instanceId, offeredSpace) ||
+            entry.instanceId === props.activeInstanceId ||
+            props.selectedModels?.some((selection) => selection.instanceId === entry.instanceId),
+        );
   const [searchQuery, setSearchQuery] = useState("");
   const modelListRef = useRef<LegendListRef | null>(null);
   const pickerContentRef = useRef<HTMLDivElement>(null);
@@ -399,9 +414,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   useLayoutEffect(() => registerModelPickerContent(view.document), [view]);
   const highlightedModelKeyRef = useRef<string | null>(null);
   const { favorites } = useEnvironmentModelPreferences(props.environmentId);
-  const activeEntry = props.instanceEntries.find(
-    (entry) => entry.instanceId === props.activeInstanceId,
-  );
+  const activeEntry = instanceEntries.find((entry) => entry.instanceId === props.activeInstanceId);
   const activeModel = resolveModelPickerSelectedModel({
     driverKind: activeEntry?.driverKind,
     model: props.model,
@@ -467,7 +480,13 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
           )
         );
       });
-      return hasPickableFavorite ? "favorites" : props.activeInstanceId;
+      if (hasPickableFavorite) return "favorites";
+      // With nothing selected, open on the first provider that has models to pick.
+      const first =
+        activeEntry ??
+        instanceEntries.find(isProviderInstancePickerReady) ??
+        instanceEntries.find((entry) => entry.snapshot.hostedOn !== undefined);
+      return first?.instanceId ?? props.activeInstanceId;
     },
   );
   const { scanning: workspaceModelsScanning } = useProviderWorkspaceSnapshotRefresh({
@@ -532,12 +551,30 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     });
   };
 
+  /** A model its machine is about to stop sharing takes no new work. */
+  const endingOn = (instanceId: ProviderInstanceId, model: string) => {
+    const hostedOn = instanceEntries.find((entry) => entry.instanceId === instanceId)?.snapshot
+      .hostedOn;
+    return hostedOn?.endingModels?.includes(model) ? hostedOn.label : null;
+  };
+  const disabledReasonFor = (instanceId: ProviderInstanceId, model: string) => {
+    const machine = endingOn(instanceId, model);
+    // A picked one of several models can still be unticked.
+    if (
+      machine !== null &&
+      !props.selectedModels?.some((held) => held.instanceId === instanceId && held.model === model)
+    ) {
+      return gt`${{ machine }} is about to stop sharing this model.`;
+    }
+    return getModelDisabledReason?.(instanceId, model) ?? null;
+  };
+
   const handleModelSelect = (
     modelSlug: string,
     instanceId: ProviderInstanceId,
     additive = false,
   ): string | null => {
-    if (getModelDisabledReason?.(instanceId, modelSlug)) {
+    if (disabledReasonFor(instanceId, modelSlug)) {
       return null;
     }
     const options = modelOptionsByInstance.get(instanceId);
@@ -627,6 +664,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
           ...(model.isUnavailable ? { isUnavailable: true } : {}),
           instanceId,
           driverKind: entry.driverKind,
+          ...(entry.brandDriverKind ? { brandDriverKind: entry.brandDriverKind } : {}),
           instanceDisplayName: entry.displayName,
           ...(entry.accentColor ? { instanceAccentColor: entry.accentColor } : {}),
           ...(entry.acpRegistryAgentId ? { acpRegistryAgentId: entry.acpRegistryAgentId } : {}),
@@ -855,7 +893,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   });
 
   const modelJumpModelKeys = visibleModels
-    .filter((model) => !getModelDisabledReason?.(model.instanceId, model.slug))
+    .filter((model) => !disabledReasonFor(model.instanceId, model.slug))
     .slice(0, MODEL_PICKER_JUMP_KEYBINDING_COMMANDS.length)
     .map((model) => modelPickerModelKey(model.instanceId, model.slug));
   const allItemKeys = ((): string[] => [
@@ -898,17 +936,21 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
     keybindings,
     props.terminalOpen,
   );
+  // Told apart among all agents, so a badge reads the same here and on the button.
   const badgedInstanceIds = new Set(
-    instanceEntries
-      .filter((entry) => shouldShowInstanceBadge(entry, instanceEntries))
+    props.instanceEntries
+      .filter((entry) => shouldShowInstanceBadge(entry, props.instanceEntries))
       .map((entry) => entry.instanceId),
   );
   const badgeTextByInstanceId = new Map(
-    instanceEntries
+    props.instanceEntries
       .filter((entry) => badgedInstanceIds.has(entry.instanceId))
       .map(
         (entry) =>
-          [entry.instanceId, resolveProviderInstanceInitials(entry, instanceEntries)] as const,
+          [
+            entry.instanceId,
+            resolveProviderInstanceInitials(entry, props.instanceEntries),
+          ] as const,
       ),
   );
   const modelListExtraData = {
@@ -984,6 +1026,8 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
         ref={pickerContentRef}
         className={cn(
           "relative flex w-screen max-w-90 flex-row overflow-hidden",
+          // Rows of another machine's models also name it.
+          instanceEntries.some((entry) => entry.machineLabel) && "sm:max-w-108",
           props.docked ? "max-sm:h-56 max-sm:w-full max-sm:max-w-none" : "max-h-86.5",
         )}
         // Docked, the popup sets the height; a minimum here would overflow short windows.
@@ -1234,8 +1278,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                 if (!model) {
                   return null;
                 }
-                const disabledReason =
-                  getModelDisabledReason?.(model.instanceId, model.slug) ?? null;
+                const disabledReason = disabledReasonFor(model.instanceId, model.slug);
                 return (
                   <ModelListRow
                     key={modelKey}
@@ -1250,8 +1293,10 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                       )
                     }
                     instanceId={model.instanceId}
-                    driverKind={model.driverKind}
+                    driverKind={model.brandDriverKind ?? model.driverKind}
                     providerDisplayName={model.instanceDisplayName}
+                    machineLabel={entryByInstanceId.get(model.instanceId)?.snapshot.hostedOn?.label}
+                    ending={endingOn(model.instanceId, model.slug) !== null}
                     providerAccentColor={model.instanceAccentColor}
                     acpRegistryAgentId={model.acpRegistryAgentId}
                     acpRegistryIconUrl={model.acpRegistryIconUrl}
@@ -1282,7 +1327,11 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                   ? gt`No favorites yet`
                   : workspaceModelsScanning
                     ? gt`Searching project models...`
-                    : gt`No models found`
+                    : offeredSpace !== "both" && instanceEntries.length === 0
+                      ? offeredSpace === "pool"
+                        ? gt`No pool agents here`
+                        : gt`No local agents here`
+                      : gt`No models found`
               }
               onRequestClose={onRequestClose}
               onOpenProviderSetup={onOpenProviderSetup}

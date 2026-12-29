@@ -81,7 +81,11 @@ import {
   WORKSPACE_MISSING_ERROR_CODE,
 } from "@t3tools/contracts/orchestrationV2";
 import { orchestratorMcpQuestionBlocksSend } from "@t3tools/contracts/orchestratorMcp";
-import { ProviderInstanceId, type ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import {
+  isPooledInstanceId,
+  ProviderInstanceId,
+  type ProviderDriverKind,
+} from "@t3tools/contracts/providerInstance";
 import {
   ProviderInteractionMode,
   isRuntimeModeAbove,
@@ -3385,7 +3389,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         failureClass !== undefined &&
         failureClass !== "validation_error" &&
         failedRun?.providerInstanceId === queuedRun.providerInstanceId;
-      if (worktreeMissing || instanceDisabled || providerFailed) {
+      // Another machine took this agent away, so nothing queued for it can start by itself. Resume
+      // tells the user why.
+      const agentGone =
+        options?.userStarted !== true &&
+        (yield* providerAdapters.get(queuedRun.providerInstanceId).pipe(
+          Effect.as(false),
+          Effect.catchTags({
+            ProviderAdapterRegistryLookupError: (error) =>
+              Effect.succeed(error.detail !== undefined),
+          }),
+          Effect.orElseSucceed(() => false),
+        ));
+      if (worktreeMissing || instanceDisabled || agentGone || providerFailed) {
         // Holding the next fresh occurrence blocks every later tick of the same task.
         const failedTaskId =
           failedRun !== null &&
@@ -3393,7 +3409,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? scheduledRunTaskId(failedRun, projection.turnItems)
             : undefined;
         const unheld =
-          worktreeMissing || instanceDisabled
+          worktreeMissing || instanceDisabled || agentGone
             ? []
             : queuedRunsInDeliveryOrder(projection).filter((run) => {
                 const message = projection.messages.find(
@@ -7812,6 +7828,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     // Read under the source's lock; validate the modes copied here, not an earlier read.
     yield* refuseAboveDispatchModeLimit(command, command.sourceThreadId, sourceProjection.thread);
+    // A missing native fork would otherwise fall back to a transcript handoff.
+    if (isPooledInstanceId(sourceProjection.thread.providerInstanceId)) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Forks and side chats aren't available with agents on other machines yet.",
+      });
+    }
     const sourceRun = runForSourcePoint(sourceProjection, command.sourcePoint);
     const sourceDeleted = sourceProjection.thread.deletedAt !== null;
     // A live fork still shows its deleted source's responses, so they can be forked from there.

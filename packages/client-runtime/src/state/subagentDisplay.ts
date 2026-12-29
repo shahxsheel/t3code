@@ -6,6 +6,7 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
+import { withMachineLabel } from "../agentPool.ts";
 import { fileDisplayName } from "@t3tools/shared/path";
 import { graphemeCutIndex, trimCutPrefix } from "@t3tools/shared/String";
 import { resolveModelShortName } from "../providerClients.ts";
@@ -84,7 +85,7 @@ export function resolveSubagentMetadata(
   input: {
     readonly model: string | null;
     readonly modelSelection?: Pick<ModelSelection, "model"> | undefined;
-    readonly provider?: Pick<ServerProvider, "driver" | "models"> | null | undefined;
+    readonly provider?: Pick<ServerProvider, "driver" | "models" | "hostedOn"> | null | undefined;
     readonly parentThread?:
       | Pick<OrchestrationV2ThreadShell, "projectId" | "worktreePath">
       | null
@@ -155,7 +156,11 @@ export function resolveSubagentMetadata(
         ]
       : []),
   ];
-  return { modelLabel, modelSlug: slug ?? model ?? null, workspace };
+  return {
+    modelLabel: withMachineLabel(modelLabel, input.provider),
+    modelSlug: slug ?? model ?? null,
+    workspace,
+  };
 }
 
 export function subagentDetailPreview(input: {

@@ -148,24 +148,45 @@ function makeWindow(
   };
 }
 
+/**
+ * The CLI lists every plan window on an event, though the SDK doesn't type it. The top-level fields
+ * name only one, and give no utilization once it is rejected.
+ */
+function readUnifiedWindows(info: SDKRateLimitInfo): ReadonlyArray<ServerProviderUsageWindow> {
+  const unified = (
+    info as {
+      readonly unifiedWindows?: Readonly<
+        Record<string, { readonly utilization?: unknown; readonly resetsAt?: number } | undefined>
+      >;
+    }
+  ).unifiedWindows;
+  return Object.keys(WINDOWS).flatMap((id) => {
+    const window = unified?.[id];
+    return typeof window?.utilization === "number"
+      ? [makeWindow(id, window.utilization * 100, isoFromEpochSeconds(window.resetsAt))]
+      : [];
+  });
+}
+
 /** Stream utilization is 0-1. Drop unnamed overage buckets until probed to avoid unreconcilable rows. */
 export function claudeRateLimitEventToUpdate(
   info: SDKRateLimitInfo,
   names: ClaudeScopedLimitNames,
 ): ProviderUsageLimitsUpdate | undefined {
   const type: string | undefined = info.rateLimitType;
-  if (!type || typeof info.utilization !== "number") {
-    return undefined;
+  const windows = [...readUnifiedWindows(info)];
+  if (type && typeof info.utilization === "number") {
+    const usedPercent = info.utilization * 100;
+    const resetsAt = isoFromEpochSeconds(info.resetsAt);
+    if (type in WINDOWS) {
+      if (!windows.some(({ id }) => id === type)) {
+        windows.push(makeWindow(type, usedPercent, resetsAt));
+      }
+    } else if (type === OVERAGE_INCLUDED_EVENT_TYPE && names.overageIncluded) {
+      windows.push(scopedWindow(names.overageIncluded, usedPercent, resetsAt));
+    }
   }
-  const usedPercent = info.utilization * 100;
-  const resetsAt = isoFromEpochSeconds(info.resetsAt);
-  if (type in WINDOWS) {
-    return { windows: [makeWindow(type, usedPercent, resetsAt)] };
-  }
-  if (type === OVERAGE_INCLUDED_EVENT_TYPE && names.overageIncluded) {
-    return { windows: [scopedWindow(names.overageIncluded, usedPercent, resetsAt)] };
-  }
-  return undefined;
+  return windows.length > 0 ? { windows } : undefined;
 }
 
 /** get_usage percentages are already 0-100. */

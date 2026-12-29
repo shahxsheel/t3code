@@ -18,7 +18,6 @@ import {
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
-import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -41,7 +40,6 @@ import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 import * as NodeNet from "node:net";
 import { isLocalLoopbackHost, isTailnetHost } from "@t3tools/shared/hostClassification";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -179,7 +177,7 @@ const failStorage = (cause: unknown) =>
   );
 
 /** Whether credentials sent to `url` cross the network unencrypted. */
-const sendsInClear = (url: string | URL) => {
+export const sendsInClear = (url: string | URL) => {
   const { protocol, hostname } = url instanceof URL ? url : new URL(url);
   return protocol === "http:" && !isLocalLoopbackHost(hostname) && !isTailnetHost(hostname);
 };
@@ -198,7 +196,7 @@ const isLanAddress = (host: string) =>
  * and the tailnet is accepted only to a LAN address. A name is refused: DNS
  * could resolve it to a public address.
  */
-const peerOrigin = (url: string) => {
+export const peerOrigin = (url: string) => {
   const parsed = URL.parse(url);
   if (parsed === null || (parsed.protocol !== "https:" && parsed.protocol !== "http:")) {
     return Effect.fail(
@@ -319,21 +317,9 @@ const make = Effect.gen(function* () {
   // a redirect could forward them anywhere, including plain http.
   // Their connections look names up through the peer gate, so names the resolver does not
   // answer cannot hold up other outbound requests.
-  const clock = yield* Clock.clockWith(Effect.succeed);
-  const peerNameResolver =
-    (yield* PeerNameLookup.Resolver) ??
-    (yield* Effect.acquireRelease(
-      Effect.all({
-        executable: HostProcess.ExecutablePath,
-        isExecutable: HostProcess.IsExecutable,
-        environment: HostProcess.Environment,
-        platform: HostProcess.Platform,
-      }).pipe(Effect.map(PeerNameLookup.makeWorkerResolver)),
-      (resolver) => Effect.sync(resolver.close),
-    ));
-  const peerNames = PeerNameLookup.make(peerNameResolver, () => clock.currentTimeMillisUnsafe());
+  const lookup = yield* PeerNameLookup.scopedLookup;
   const peerFetch = yield* Effect.acquireRelease(
-    Effect.sync(() => PeerNameLookup.makeFetch(peerNames.lookup)),
+    Effect.sync(() => PeerNameLookup.makeFetch(lookup)),
     (made) => Effect.promise(() => made.close()),
   );
   const peerHttpClient = HttpClient.transform(httpClient, (response) =>

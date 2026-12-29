@@ -68,6 +68,30 @@ model.
   picks its own modes, so only a caller at the broadest mode a thread may run in here (full access,
   or an administrator's ceiling below it) can start or change runs, change what workflows store, or
   read webhook paths. Narrower callers can still read runs.
+- **Agent pool members are not sessions.** A machine's own signing key, listed in the pool's roster, is
+  its whole authority, and only the pool's connect route accepts it: no RPC, `/mcp` or file route
+  does. Each connection carries a single-use signed proof, and the answering machine signs one back.
+  A machine that is out of the pool still gets an answer to its proof, holding nothing but its own
+  removal, because that is the only way a machine that was offline learns of it. MCP values in the
+  shared setup are secret unless the user marked that exact value safe, so
+  [`mcpSecrets`](../../apps/server/src/agentPool/mcpSecrets.ts) errs towards asking again. Every member
+  may edit the setup, so a server that starts a program runs on a machine only after its user approved
+  that exact definition there. Versions order edits but can't be trusted to keep a removed machine out,
+  because it can claim any version: only accepting an invite raises a member's generation.
+- **A pooled agent never shares anything with the user's own agent.** It runs for another machine's
+  thread, so the user signs it in once more for the pool, and its login and saved sessions live under
+  T3's state directory. In the user's own agent folder it could plant a file their normal sessions
+  later run. Two things it touches stay hostile. The project's agent settings, and the agent's own
+  once it has rewritten them, could send the login to another address or turn its shell back on, so
+  each adapter pins what matters above both
+  ([Claude](../../apps/server/src/agentPool/agents/ClaudePoolAdapter.ts),
+  [Codex](../../apps/server/src/agentPool/agents/CodexPoolAdapter.ts),
+  [Antigravity](../../apps/server/src/agentPool/agents/AntigravityPoolAdapter.ts), whose tools can
+  read its login, so it runs with only the file tools that ask first, and each file they ask for is
+  checked). The saved sessions it writes are read by T3 only through
+  [`savedSessions`](../../apps/server/src/agentPool/agents/savedSessions.ts). A new agent needs both.
+  The sandbox also has to let an agent reach its own login, so it doesn't keep that from the agent's
+  own file tools. A new agent's tools have to be checked against it, as Codex's patches are.
 - **Local MCP commands belong to one provider session.** Only its current credential can use its
   gateway routes. Worktrees of the same project share discovery replies on disk. Keep credentials,
   command arguments and environment settings out of those files.

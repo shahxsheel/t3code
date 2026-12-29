@@ -4,6 +4,8 @@ import type {
   ManagedPolicySummary,
 } from "@t3tools/contracts/managedPolicy";
 import {
+  AGENT_POOL_DRIVER,
+  AgentPoolInstanceConfig,
   defaultInstanceIdForDriver,
   ProviderDriverKind,
   type ProviderInstanceConfig,
@@ -76,6 +78,7 @@ const KNOWN_DRIVERS: ReadonlyMap<ProviderDriverKind, KnownDriver> = new Map([
   known("codex", "Codex", CodexSettings),
   known("claudeAgent", "Claude", ClaudeSettings),
   known("antigravity", "Antigravity", AntigravitySettings),
+  known(AGENT_POOL_DRIVER, "Agent pool", AgentPoolInstanceConfig, false),
   ...PACKAGED_CLIENTS.map((client) =>
     known(client.driverKind, client.label, client.settingsSchema, client.hasDefaultInstance),
   ),

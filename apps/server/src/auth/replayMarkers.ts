@@ -7,12 +7,17 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 
+import { POOL_REPLAY_MARKER_PREFIX } from "../agentPool/PoolMembership.ts";
 import { CLOUD_REPLAY_MARKER_PREFIXES } from "../cloud/CloudLink.ts";
 import * as ServerConfig from "../config.ts";
 import { forkParked } from "../serverActivation.ts";
 import { DPOP_REPLAY_MARKER_PREFIX } from "./dpop.ts";
 
-const REPLAY_MARKER_PREFIXES = [DPOP_REPLAY_MARKER_PREFIX, ...CLOUD_REPLAY_MARKER_PREFIXES];
+const REPLAY_MARKER_PREFIXES = [
+  DPOP_REPLAY_MARKER_PREFIX,
+  POOL_REPLAY_MARKER_PREFIX,
+  ...CLOUD_REPLAY_MARKER_PREFIXES,
+];
 
 /**
  * A marker only matters while its proof can pass the time check (about 10 minutes

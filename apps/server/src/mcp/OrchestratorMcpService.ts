@@ -2274,9 +2274,17 @@ const make = Effect.gen(function* () {
 
     const provider = input.providers.find((candidate) => candidate.instanceId === instanceId);
     if (provider === undefined) {
+      // An agent of another machine that went away says why.
+      const why = yield* providerAdapters.get(instanceId).pipe(
+        Effect.as(undefined),
+        Effect.catchTags({
+          ProviderAdapterRegistryLookupError: (error) => Effect.succeed(error.detail),
+        }),
+        Effect.orElseSucceed(() => undefined),
+      );
       return yield* failure(
         "provider_unavailable",
-        `Provider instance ${instanceId} is not registered.`,
+        why ?? `Provider instance ${instanceId} is not registered.`,
       );
     }
     if (requestedDriver !== undefined && provider.driver !== requestedDriver) {

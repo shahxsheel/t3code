@@ -37,6 +37,7 @@ import {
   isProviderDriverKind,
   ProviderDriverKind,
   type ProviderInstanceId,
+  isPooledInstanceId,
 } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ThreadLinkedPullRequest } from "@t3tools/contracts/threadPullRequest";
@@ -44,6 +45,7 @@ import type { WorktreeSetupSnapshot } from "@t3tools/contracts/worktreeSetup";
 import { findRevertCheckpoint } from "@t3tools/client-runtime/state/thread-checkpoints";
 import { turnChanges } from "@t3tools/client-runtime/state/thread-repositories";
 import { COMPACT_COMMAND_PATTERN } from "@t3tools/client-runtime/state/context-window";
+import { type AgentSpace, isInstanceInAgentSpace } from "@t3tools/client-runtime/state/agent-space";
 import * as Option from "effect/Option";
 import type { SetStateAction } from "react";
 import {
@@ -571,43 +573,59 @@ export function resolveComposerProviderSelection(input: {
   candidateInstanceIds: ReadonlyArray<ProviderInstanceId | null | undefined>;
   lockedProvider: ProviderDriverKind | null;
   lockedInstanceId: ProviderInstanceId | null | undefined;
+  /** Narrows a new, unpicked thread to one space. */
+  space?: AgentSpace | undefined;
 }) {
-  const requestedInstanceId = input.candidateInstanceIds.find(
-    (candidate) => candidate != null && candidate !== NO_PROVIDER_MODEL_SELECTION.instanceId,
+  const space = input.space ?? "both";
+  const entries = input.entries.filter((entry) => isInstanceInAgentSpace(entry.instanceId, space));
+  // An agent of the other space was never asked for, so it is not one to wait for.
+  const candidateInstanceIds = input.candidateInstanceIds.filter(
+    (candidate) => candidate != null && isInstanceInAgentSpace(candidate, space),
+  );
+  const requestedInstanceId = candidateInstanceIds.find(
+    (candidate) => candidate !== NO_PROVIDER_MODEL_SELECTION.instanceId,
   );
   const requestedDriverKind =
     input.lockedProvider ??
-    input.entries.find((entry) => entry.instanceId === requestedInstanceId)?.driverKind ??
-    input.entries[0]?.driverKind ??
+    entries.find((entry) => entry.instanceId === requestedInstanceId)?.driverKind ??
+    entries[0]?.driverKind ??
     ProviderDriverKind.make("unconfigured");
   const lockedContinuationGroupKey = input.lockedProvider
-    ? (input.entries.find((entry) => entry.instanceId === input.lockedInstanceId)
-        ?.continuationGroupKey ?? null)
+    ? (entries.find((entry) => entry.instanceId === input.lockedInstanceId)?.continuationGroupKey ??
+      null)
     : null;
   // Missing metadata must not move Antigravity history into another Google profile.
   const requiresExactInstance =
     input.lockedProvider === "antigravity" &&
     input.lockedInstanceId != null &&
     lockedContinuationGroupKey === null;
-  const compatibleEntries = input.entries.filter(
+  const compatibleEntries = entries.filter(
     (entry) =>
       (!input.lockedProvider || entry.driverKind === input.lockedProvider) &&
       (!lockedContinuationGroupKey || entry.continuationGroupKey === lockedContinuationGroupKey) &&
       (!requiresExactInstance || entry.instanceId === input.lockedInstanceId),
   );
-  const selectedProviderEntry =
-    input.candidateInstanceIds
-      .map((candidate) =>
-        compatibleEntries.find(
-          (entry) => entry.instanceId === candidate && entry.enabled && entry.isAvailable,
-        ),
-      )
-      .find((entry) => entry !== undefined) ??
-    resolveSelectableProviderInstanceEntry(
-      compatibleEntries.filter((entry) => entry.driverKind === requestedDriverKind),
-      undefined,
-    ) ??
-    resolveSelectableProviderInstanceEntry(compatibleEntries, undefined);
+  // Another machine's agent that went away stays picked. Only the user picks a different one.
+  const holdsPick =
+    requestedInstanceId != null &&
+    isPooledInstanceId(requestedInstanceId) &&
+    !entries.some(
+      (entry) => entry.instanceId === requestedInstanceId && entry.enabled && entry.isAvailable,
+    );
+  const selectedProviderEntry = holdsPick
+    ? undefined
+    : (candidateInstanceIds
+        .map((candidate) =>
+          compatibleEntries.find(
+            (entry) => entry.instanceId === candidate && entry.enabled && entry.isAvailable,
+          ),
+        )
+        .find((entry) => entry !== undefined) ??
+      resolveSelectableProviderInstanceEntry(
+        compatibleEntries.filter((entry) => entry.driverKind === requestedDriverKind),
+        undefined,
+      ) ??
+      resolveSelectableProviderInstanceEntry(compatibleEntries, undefined));
   const unavailableProviderInstanceId = selectedProviderEntry
     ? undefined
     : input.lockedProvider

@@ -122,12 +122,6 @@ function McpServerForm({
 
   const update = (patch: Partial<McpServerDraft>) =>
     setDraft((current) => ({ ...current, ...patch }));
-  const updateVariable = (id: number, patch: Partial<McpVariableDraft>) =>
-    update({
-      variables: draft.variables.map((variable) =>
-        variable.id === id ? { ...variable, ...patch } : variable,
-      ),
-    });
 
   const submit = async () => {
     setAttempted(true);
@@ -164,7 +158,6 @@ function McpServerForm({
     });
   };
 
-  const http = draft.kind === "http";
   return (
     <>
       <DialogHeader>
@@ -193,231 +186,33 @@ function McpServerForm({
             void submit();
           }}
         >
-          <Field label={<T>Name</T>} problem={problem?.field === "name" ? problem : undefined}>
-            <Input
-              value={draft.name}
-              disabled={mode.kind === "edit"}
-              autoComplete="off"
-              spellCheck={false}
-              aria-invalid={problem?.field === "name"}
-              onChange={(event) => update({ name: event.target.value })}
-            />
-          </Field>
-          {mode.kind === "add" ? (
-            <ToggleGroup
-              aria-label={gt`How T3 Code reaches it`}
-              value={[draft.kind]}
-              onValueChange={(values) => {
-                const kind = values[0];
-                if (kind === "stdio" || kind === "http") update({ kind });
-              }}
-            >
-              <ToggleGroupItem value="stdio">
-                <T>Command</T>
-              </ToggleGroupItem>
-              <ToggleGroupItem value="http">
-                <T>URL</T>
-              </ToggleGroupItem>
-            </ToggleGroup>
-          ) : null}
-          {http ? (
-            <Field label={<T>URL</T>} problem={problem?.field === "url" ? problem : undefined}>
-              <Input
-                value={draft.url}
-                inputMode="url"
-                autoComplete="off"
-                spellCheck={false}
-                placeholder="https://"
-                aria-invalid={problem?.field === "url"}
-                onChange={(event) => update({ url: event.target.value })}
-              />
-            </Field>
-          ) : (
-            <>
-              <Field
-                label={<T>Command</T>}
-                problem={problem?.field === "command" ? problem : undefined}
-              >
-                <Input
-                  dir="ltr"
-                  value={draft.command}
-                  autoComplete="off"
-                  spellCheck={false}
-                  placeholder="npx"
-                  aria-invalid={problem?.field === "command"}
-                  onChange={(event) => update({ command: event.target.value })}
-                />
-              </Field>
-              <ArgumentRows rows={draft.args} onChange={(args) => update({ args })}>
-                {({ title, description, addButton, list }) => (
-                  <div className="grid gap-2">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <Label render={<span />} className="grow basis-0">
-                        {title}
-                      </Label>
-                      {addButton}
-                    </div>
-                    {list}
-                    <p className="text-xs text-muted-foreground">{description}</p>
-                  </div>
-                )}
-              </ArgumentRows>
-            </>
-          )}
-          <div className="grid gap-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <Label render={<span />} className="grow basis-0">
-                {http ? <T>Headers</T> : <T>Environment variables</T>}
-              </Label>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => update({ variables: [...draft.variables, newVariableDraft()] })}
-              >
-                <PlusIcon aria-hidden />
-                {http ? <T>Add header</T> : <T>Add variable</T>}
-              </Button>
-            </div>
-            {draft.variables.map((variable) => (
-              <VariableRow
-                key={variable.id}
-                variable={variable}
-                http={http}
-                problem={
-                  problem?.field === "variable" && problem.id === variable.id ? problem : undefined
-                }
-                onChange={(patch) => updateVariable(variable.id, patch)}
-                onRemove={() =>
-                  update({ variables: draft.variables.filter(({ id }) => id !== variable.id) })
-                }
-              />
-            ))}
-            <p className="text-xs text-muted-foreground">
+          <McpServerFields
+            draft={draft}
+            onChange={update}
+            problem={problem}
+            nameLocked={mode.kind === "edit"}
+            canChooseKind={mode.kind === "add"}
+            variableHint={
               <T>
                 Write <code>{"${NAME}"}</code> to read a value from the environment's variables
                 instead of saving it here.
               </T>
-            </p>
-          </div>
-          {http ? null : (
-            <label className="flex items-start justify-between gap-6 text-sm">
-              <span className="grid gap-0.5">
-                <span className="font-medium">{m(STARTUP_LABEL)}</span>
-                <span className="text-xs text-muted-foreground">{m(STARTUP_HINT)}</span>
-              </span>
-              <Switch
-                checked={draft.eager}
-                disabled={saving || !canSetStartup}
-                onCheckedChange={(eager) => update({ eager })}
-              />
-            </label>
-          )}
-          {http ? (
-            <div className="grid gap-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <Label render={<span />}>
-                  <T>Client registration</T>
-                </Label>
-                <ToggleGroup
-                  aria-label={gt`Client registration`}
-                  value={[draft.oauth.manual ? "manual" : "automatic"]}
-                  onValueChange={(values) => {
-                    const choice = values[0];
-                    if (choice === "automatic" || choice === "manual") {
-                      update({ oauth: { ...draft.oauth, manual: choice === "manual" } });
-                    }
-                  }}
-                >
-                  <ToggleGroupItem value="automatic">
-                    <T>Automatic</T>
-                  </ToggleGroupItem>
-                  <ToggleGroupItem value="manual">
-                    <T>Manual</T>
-                  </ToggleGroupItem>
-                </ToggleGroup>
-              </div>
-              <p className="text-xs text-muted-foreground">
-                {draft.oauth.manual ? (
-                  <T>
-                    Use a client you registered with the server, for servers such as Google's that
-                    don't let T3 Code register one.
-                  </T>
-                ) : (
-                  <T>
-                    T3 Code registers a client itself when the server signs in with OAuth and allows
-                    it.
-                  </T>
-                )}
-              </p>
-              {draft.oauth.manual ? (
-                <>
-                  <Field
-                    label={<T>Client ID</T>}
-                    problem={problem?.field === "clientId" ? problem : undefined}
-                  >
-                    <Input
-                      value={draft.oauth.clientId}
-                      autoComplete="off"
-                      spellCheck={false}
-                      aria-invalid={problem?.field === "clientId"}
-                      onChange={(event) =>
-                        update({ oauth: { ...draft.oauth, clientId: event.target.value } })
-                      }
-                    />
-                  </Field>
-                  <Field label={<T>Client secret</T>}>
-                    <Input
-                      type="password"
-                      value={draft.oauth.clientSecret}
-                      autoComplete="off"
-                      spellCheck={false}
-                      placeholder={
-                        draft.oauth.secretSaved
-                          ? gt`Saved. Type to replace it.`
-                          : gt`Only if the client has one`
-                      }
-                      onChange={(event) =>
-                        update({ oauth: { ...draft.oauth, clientSecret: event.target.value } })
-                      }
-                    />
-                  </Field>
-                  <Field
-                    label={<T>Issuer, if not the server's own</T>}
-                    problem={problem?.field === "issuer" ? problem : undefined}
-                  >
-                    <Input
-                      value={draft.oauth.issuer}
-                      inputMode="url"
-                      autoComplete="off"
-                      spellCheck={false}
-                      placeholder="https://"
-                      aria-invalid={problem?.field === "issuer"}
-                      onChange={(event) =>
-                        update({ oauth: { ...draft.oauth, issuer: event.target.value } })
-                      }
-                    />
-                  </Field>
-                  <Field
-                    label={<T>Token endpoint, if not on the issuer's address</T>}
-                    problem={problem?.field === "tokenEndpoint" ? problem : undefined}
-                  >
-                    <Input
-                      value={draft.oauth.tokenEndpoint}
-                      inputMode="url"
-                      autoComplete="off"
-                      spellCheck={false}
-                      placeholder="https://"
-                      aria-invalid={problem?.field === "tokenEndpoint"}
-                      onChange={(event) =>
-                        update({ oauth: { ...draft.oauth, tokenEndpoint: event.target.value } })
-                      }
-                    />
-                  </Field>
-                </>
-              ) : null}
-            </div>
-          ) : null}
+            }
+          >
+            {draft.kind === "http" ? null : (
+              <label className="flex items-start justify-between gap-6 text-sm">
+                <span className="grid gap-0.5">
+                  <span className="font-medium">{m(STARTUP_LABEL)}</span>
+                  <span className="text-xs text-muted-foreground">{m(STARTUP_HINT)}</span>
+                </span>
+                <Switch
+                  checked={draft.eager}
+                  disabled={saving || !canSetStartup}
+                  onCheckedChange={(eager) => update({ eager })}
+                />
+              </label>
+            )}
+          </McpServerFields>
           {mode.kind === "import" && mode.server.dropped.length > 0 ? (
             <p className="text-xs text-muted-foreground">
               {gt`T3 Code doesn't keep these settings: ${{ settings: mode.server.dropped.join(", ") }}.`}
@@ -443,6 +238,248 @@ function McpServerForm({
           {mode.kind === "edit" ? <T>Save</T> : <T>Add server</T>}
         </Button>
       </DialogFooter>
+    </>
+  );
+}
+
+/** The fields of one server, which a machine's own and the agent pool's shared ones both have. */
+export function McpServerFields({
+  draft,
+  onChange,
+  problem,
+  nameLocked,
+  canChooseKind,
+  variableHint,
+  children,
+}: {
+  readonly draft: McpServerDraft;
+  readonly onChange: (patch: Partial<McpServerDraft>) => void;
+  readonly problem: McpServerDraftProblem | undefined;
+  readonly nameLocked: boolean;
+  readonly canChooseKind: boolean;
+  readonly variableHint?: React.ReactNode;
+  /** Settings between the variables and the client registration. */
+  readonly children?: React.ReactNode;
+}) {
+  const gt = useGT();
+  const http = draft.kind === "http";
+  const updateVariable = (id: number, patch: Partial<McpVariableDraft>) =>
+    onChange({
+      variables: draft.variables.map((variable) =>
+        variable.id === id ? { ...variable, ...patch } : variable,
+      ),
+    });
+  return (
+    <>
+      <Field label={<T>Name</T>} problem={problem?.field === "name" ? problem : undefined}>
+        <Input
+          value={draft.name}
+          disabled={nameLocked}
+          autoComplete="off"
+          spellCheck={false}
+          aria-invalid={problem?.field === "name"}
+          onChange={(event) => onChange({ name: event.target.value })}
+        />
+      </Field>
+      {canChooseKind ? (
+        <ToggleGroup
+          aria-label={gt`How T3 Code reaches it`}
+          value={[draft.kind]}
+          onValueChange={(values) => {
+            const kind = values[0];
+            if (kind === "stdio" || kind === "http") onChange({ kind });
+          }}
+        >
+          <ToggleGroupItem value="stdio">
+            <T>Command</T>
+          </ToggleGroupItem>
+          <ToggleGroupItem value="http">
+            <T>URL</T>
+          </ToggleGroupItem>
+        </ToggleGroup>
+      ) : null}
+      {http ? (
+        <Field label={<T>URL</T>} problem={problem?.field === "url" ? problem : undefined}>
+          <Input
+            value={draft.url}
+            inputMode="url"
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="https://"
+            aria-invalid={problem?.field === "url"}
+            onChange={(event) => onChange({ url: event.target.value })}
+          />
+        </Field>
+      ) : (
+        <>
+          <Field
+            label={<T>Command</T>}
+            problem={problem?.field === "command" ? problem : undefined}
+          >
+            <Input
+              dir="ltr"
+              value={draft.command}
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="npx"
+              aria-invalid={problem?.field === "command"}
+              onChange={(event) => onChange({ command: event.target.value })}
+            />
+          </Field>
+          <ArgumentRows rows={draft.args} onChange={(args) => onChange({ args })}>
+            {({ title, description, addButton, list }) => (
+              <div className="grid gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Label render={<span />} className="grow basis-0">
+                    {title}
+                  </Label>
+                  {addButton}
+                </div>
+                {list}
+                <p className="text-xs text-muted-foreground">{description}</p>
+              </div>
+            )}
+          </ArgumentRows>
+        </>
+      )}
+      <div className="grid gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Label render={<span />} className="grow basis-0">
+            {http ? <T>Headers</T> : <T>Environment variables</T>}
+          </Label>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => onChange({ variables: [...draft.variables, newVariableDraft()] })}
+          >
+            <PlusIcon aria-hidden />
+            {http ? <T>Add header</T> : <T>Add variable</T>}
+          </Button>
+        </div>
+        {draft.variables.map((variable) => (
+          <VariableRow
+            key={variable.id}
+            variable={variable}
+            http={http}
+            problem={
+              problem?.field === "variable" && problem.id === variable.id ? problem : undefined
+            }
+            onChange={(patch) => updateVariable(variable.id, patch)}
+            onRemove={() =>
+              onChange({ variables: draft.variables.filter(({ id }) => id !== variable.id) })
+            }
+          />
+        ))}
+        {variableHint === undefined ? null : (
+          <p className="text-xs text-muted-foreground">{variableHint}</p>
+        )}
+      </div>
+      {children}
+      {http ? (
+        <div className="grid gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Label render={<span />}>
+              <T>Client registration</T>
+            </Label>
+            <ToggleGroup
+              aria-label={gt`Client registration`}
+              value={[draft.oauth.manual ? "manual" : "automatic"]}
+              onValueChange={(values) => {
+                const choice = values[0];
+                if (choice === "automatic" || choice === "manual") {
+                  onChange({ oauth: { ...draft.oauth, manual: choice === "manual" } });
+                }
+              }}
+            >
+              <ToggleGroupItem value="automatic">
+                <T>Automatic</T>
+              </ToggleGroupItem>
+              <ToggleGroupItem value="manual">
+                <T>Manual</T>
+              </ToggleGroupItem>
+            </ToggleGroup>
+          </div>
+          <p className="text-xs text-muted-foreground">
+            {draft.oauth.manual ? (
+              <T>
+                Use a client you registered with the server, for servers such as Google's that don't
+                let T3 Code register one.
+              </T>
+            ) : (
+              <T>
+                T3 Code registers a client itself when the server signs in with OAuth and allows it.
+              </T>
+            )}
+          </p>
+          {draft.oauth.manual ? (
+            <>
+              <Field
+                label={<T>Client ID</T>}
+                problem={problem?.field === "clientId" ? problem : undefined}
+              >
+                <Input
+                  value={draft.oauth.clientId}
+                  autoComplete="off"
+                  spellCheck={false}
+                  aria-invalid={problem?.field === "clientId"}
+                  onChange={(event) =>
+                    onChange({ oauth: { ...draft.oauth, clientId: event.target.value } })
+                  }
+                />
+              </Field>
+              <Field label={<T>Client secret</T>}>
+                <Input
+                  type="password"
+                  value={draft.oauth.clientSecret}
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder={
+                    draft.oauth.secretSaved
+                      ? gt`Saved. Type to replace it.`
+                      : gt`Only if the client has one`
+                  }
+                  onChange={(event) =>
+                    onChange({ oauth: { ...draft.oauth, clientSecret: event.target.value } })
+                  }
+                />
+              </Field>
+              <Field
+                label={<T>Issuer, if not the server's own</T>}
+                problem={problem?.field === "issuer" ? problem : undefined}
+              >
+                <Input
+                  value={draft.oauth.issuer}
+                  inputMode="url"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="https://"
+                  aria-invalid={problem?.field === "issuer"}
+                  onChange={(event) =>
+                    onChange({ oauth: { ...draft.oauth, issuer: event.target.value } })
+                  }
+                />
+              </Field>
+              <Field
+                label={<T>Token endpoint, if not on the issuer's address</T>}
+                problem={problem?.field === "tokenEndpoint" ? problem : undefined}
+              >
+                <Input
+                  value={draft.oauth.tokenEndpoint}
+                  inputMode="url"
+                  autoComplete="off"
+                  spellCheck={false}
+                  placeholder="https://"
+                  aria-invalid={problem?.field === "tokenEndpoint"}
+                  onChange={(event) =>
+                    onChange({ oauth: { ...draft.oauth, tokenEndpoint: event.target.value } })
+                  }
+                />
+              </Field>
+            </>
+          ) : null}
+        </div>
+      ) : null}
     </>
   );
 }

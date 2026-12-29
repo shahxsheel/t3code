@@ -27,6 +27,10 @@ import { isMachineLocalUrlHost } from "./hostClassification.ts";
 
 const MINUTE = 60_000;
 
+/** An agent on another machine reports the driver `agentPool`; its limits are its own agent's. */
+const limitsDriver = (provider: Pick<ServerProvider, "driver" | "hostedOn">) =>
+  provider.hostedOn?.driver ?? provider.driver;
+
 // Seat-based Codex plans spend credits only after their plan windows. An empty
 // credit balance is a hard limit only on plans without those windows.
 export function planUsageWindows(
@@ -59,10 +63,11 @@ export function exhaustedUsageWindow(
   now: number,
   model?: string | null,
 ) {
-  const windows = planUsageWindows(provider?.driver, provider?.usageLimits?.windows ?? []);
+  const driver = provider && limitsDriver(provider);
+  const windows = planUsageWindows(driver, provider?.usageLimits?.windows ?? []);
   // Claude's monthly spend cap covers extra usage when the account has plan windows.
   const hasClaudePlanWindows =
-    provider?.driver === "claudeAgent" &&
+    driver === "claudeAgent" &&
     windows.some((window) => window.id === "five_hour" || window.id === "seven_day");
   const exhausted = windows.filter(
     (window) =>
@@ -84,7 +89,7 @@ export function exhaustedUsageWindow(
     const limits = exhausted
       .filter((window) => !window.modelIds && !window.providerIds)
       .sort((a, b) => (Date.parse(b.resetsAt ?? "") || 0) - (Date.parse(a.resetsAt ?? "") || 0));
-    switch (provider?.driver) {
+    switch (driver) {
       case "claudeAgent": {
         // Extra spend is a fallback when the subscription includes rolling allowances.
         const rolling = windows.some(({ id }) => id === "five_hour" || id === "seven_day");
@@ -117,7 +122,7 @@ export function exhaustedUsageWindow(
         return limits[0];
     }
   }
-  switch (provider?.driver) {
+  switch (driver) {
     case "claudeAgent":
       return exhausted.find((window) => windowLimitsModel(window, model));
     case "cursor": {
@@ -133,7 +138,7 @@ export function exhaustedUsageWindow(
     case "antigravity": {
       // `agy usage` meters Gemini and Claude/GPT ("3p-") models in separate buckets.
       // A saved default is an alias of the model the instance advertises as its default.
-      const slug = provider.models.find((entry) => entry.aliases?.includes(model))?.slug ?? model;
+      const slug = provider!.models.find((entry) => entry.aliases?.includes(model))?.slug ?? model;
       const family = slug.match(/^(gemini|claude|gpt)-/)?.[1];
       return exhausted.find((window) => {
         const pool = window.id.match(/^(gemini|3p)-/)?.[1];
@@ -173,6 +178,9 @@ export function resolveNewThreadModelSelection(input: {
   if (
     !provider ||
     !window ||
+    // Another machine's model runs only when the user picks it, never because of a limit.
+    provider.hostedOn !== undefined ||
+    fallback?.hostedOn !== undefined ||
     !fallback?.enabled ||
     !fallback.installed ||
     fallback.auth.status === "unauthenticated" ||
@@ -313,7 +321,7 @@ interface AccountReport {
 }
 
 const nativeReport = (provider: ServerProvider): AccountReport => ({
-  driver: provider.driver,
+  driver: limitsDriver(provider),
   email: provider.auth.email,
   workspaceId: provider.auth.workspaceId,
   usageLimits: provider.usageLimits,
@@ -355,7 +363,11 @@ const nativeRowKey = (
   resolveKey: ReturnType<typeof accountKeyResolver>,
   environmentId: EnvironmentId,
   provider: ServerProvider,
-) => resolveKey(nativeReport(provider)) ?? `${environmentId}:${provider.instanceId}`;
+) =>
+  // One row for a pool sign-in, however many machines use it, apart from every other login.
+  provider.hostedOn
+    ? `pool:${provider.hostedOn.environmentId}:${provider.hostedOn.instanceId}`
+    : (resolveKey(nativeReport(provider)) ?? `${environmentId}:${provider.instanceId}`);
 
 const hubRowKey = (
   resolveKey: ReturnType<typeof accountKeyResolver>,
@@ -508,10 +520,15 @@ export function collectLimitAccounts(presentations: LimitPresentations): readonl
     const label = presentation.entry.target.label;
     for (const provider of providersWithLimits(presentation.serverConfig?.providers ?? [])) {
       if (!provider.usageLimits || limitsNotice(provider.usageLimits) !== null) continue;
+      const driver = limitsDriver(provider);
+      const name = provider.displayName?.trim() || null;
       merge(nativeRowKey(resolveKey, environmentId, provider), {
         key: `${environmentId}:${provider.instanceId}`,
-        driver: provider.driver,
-        displayName: provider.displayName?.trim() || null,
+        driver,
+        // Named by its machine, so it reads apart from the same agent signed in here.
+        displayName: provider.hostedOn
+          ? `${name ?? PROVIDER_DISPLAY_NAMES[driver] ?? driver} · ${provider.hostedOn.label}`
+          : name,
         namedBy: { environmentId, instanceId: provider.instanceId },
         email: provider.auth.email,
         plan: provider.auth.label,
@@ -1199,6 +1216,29 @@ export function collectProviderUsageLimits(
 ): UsageLimitsReport | null {
   const selected = providers.find((provider) => provider.instanceId === instanceId);
   if (!selected) return null;
+  // Another machine's sign-in is never merged with, or listed beside, one made here.
+  if (selected.hostedOn) {
+    const [own] = providersWithLimits([selected]);
+    if (!own?.usageLimits) return null;
+    const driver = limitsDriver(own);
+    const name = own.displayName?.trim() || PROVIDER_DISPLAY_NAMES[driver] || String(driver);
+    return {
+      createdAt: DateTime.formatIso(DateTime.makeUnsafe(now)),
+      accounts: [
+        {
+          id: own.instanceId,
+          driver,
+          label: `${name} · ${selected.hostedOn.label}`,
+          instanceId: own.instanceId,
+          // The panel already puts the agent in front.
+          displayName: selected.hostedOn.label,
+          ...(own.accentColor ? { accentColor: own.accentColor } : {}),
+          limits: withOrderedWindows(driver, own.usageLimits),
+        },
+      ],
+      notices: [],
+    };
+  }
   // Only an instance sent to a hub is known to reach the accounts that hub routes its model to.
   const hubs = instanceHubs(selected, sources);
   const routes =

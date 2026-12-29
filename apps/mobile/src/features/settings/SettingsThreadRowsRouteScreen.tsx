@@ -118,6 +118,7 @@ function useSampleChipContent(): ThreadRowItemContent {
         driverKind: ProviderDriverKind.make("codex"),
         displayName: "Codex",
         showBadge: false,
+        initials: "CO",
       },
       iconUrl: null,
       nameLabel: null,

@@ -1289,3 +1289,34 @@ export function createEnvironmentRpcCommand<
     permissionAtom: permissions.permissionAtom,
   };
 }
+
+/**
+ * A cached read of a client-guarded method, such as one that returns what only some sessions may
+ * see. The reader's session is checked before the request leaves.
+ */
+export function createEnvironmentGuardedRpcQueryAtomFamily<
+  R,
+  ER,
+  TTag extends EnvironmentUnaryRpcTag & ClientGuardedRpcTag,
+>(
+  runtime: Atom.AtomRuntime<EnvironmentRegistry.EnvironmentRegistry | R, ER>,
+  options: {
+    readonly label: string;
+    readonly tag: TTag;
+    readonly idleTtlMs?: number;
+  },
+) {
+  return createEnvironmentQueryAtomFamily(runtime, {
+    label: options.label,
+    ...(options.idleTtlMs === undefined ? {} : { idleTtlMs: options.idleTtlMs }),
+    execute: (input: EnvironmentRpcInput<TTag>) =>
+      Effect.flatMap(AtomRegistry.AtomRegistry, (registry) =>
+        requestGuarded(options.tag, input).pipe(
+          Effect.provideService(RpcPermissionGuard, {
+            authorize: (id, method, payload) =>
+              createCommandPermissions(runtime, method).authorize(registry, id, payload),
+          }),
+        ),
+      ),
+  });
+}

@@ -89,6 +89,17 @@ function selectedSettingsRowId(detail: SelectedSplitDetail | null): string | nul
     case "AccessClient":
     case "PairingLink":
       return "access";
+    case "AgentPool":
+    case "AgentPoolJoin":
+    case "AgentPoolShare":
+    case "AgentPoolSetup":
+    case "AgentPoolInstructions":
+    case "AgentPoolSkill":
+    case "AgentPoolMcp":
+    case "AgentPoolSecret":
+    case "AgentPoolApprove":
+    case "AgentPoolIgnoredFilesSettings":
+      return "agent-pool";
     case "Notifications":
       return "notifications";
     case "General":
@@ -258,6 +269,18 @@ function settingsSections(input: {
             msg({ context: "settings search keyword" })`permissions`,
           ],
           open: openPage("Access"),
+        },
+        {
+          id: "agent-pool",
+          icon: "square.grid.2x2",
+          title: m(msg("Agent pool")),
+          disabled: input.environmentCount === 0,
+          terms: [
+            msg(
+              "share agents models other machines invite join leave shared instructions skills mcp",
+            ),
+          ],
+          open: openPage("AgentPool"),
         },
         {
           id: "notifications",

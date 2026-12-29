@@ -30,9 +30,14 @@ import {
   isProviderUpdateActive,
 } from "@t3tools/client-runtime/provider-update";
 import { providerPageStatus } from "@t3tools/client-runtime/provider-page-text";
-import { normalizeProviderAccentColor } from "@t3tools/client-runtime/state/provider-instance-display";
+import {
+  normalizeProviderAccentColor,
+  resolveProviderInstanceDisplayName,
+} from "@t3tools/client-runtime/state/provider-instance-display";
 import type { ProviderSecretSetting } from "@t3tools/client-runtime/provider-secret-forms";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { msg } from "gt-i18n";
 import { type StackNavigationProp, useNavigation, useRoute } from "nitro-ui-navigation";
@@ -80,7 +85,14 @@ import { ProviderModelsRow } from "./ProviderModelsRow.tsx";
 import { showReason } from "./ProblemRow.tsx";
 import { ProviderProgramSection, ProviderVersionSection } from "./ProviderProgram.tsx";
 import { ProviderStatusDot } from "./ProviderStatusDot.tsx";
-import { ProviderAccount, ProviderSignInKeySection } from "./ProvidersScreen.tsx";
+import { poolSignInProvider } from "@t3tools/client-runtime/agent-pool";
+import { agentPoolEnvironment } from "../../state/agentPool.ts";
+import { usePoolEnvironment } from "./agentPool.ts";
+import {
+  ProviderAccount,
+  ProviderSignInKeySection,
+  type ProviderSignInCommands,
+} from "./ProvidersScreen.tsx";
 import { ProviderUsageAccess } from "./ProviderUsageAccess.tsx";
 import { useProviderInstanceEditor } from "./useProviderInstanceEditor.ts";
 
@@ -379,6 +391,14 @@ function ProviderDetail(props: {
     ) : signInKey === null ? null : (
       <ProviderSignInKeySection key="account" signInKey={signInKey} />
     ),
+    provider && provider.hostedOn === undefined ? (
+      <PoolSignIn
+        key="pool-account"
+        environmentId={environmentId}
+        environmentLabel={environment.label}
+        provider={provider}
+      />
+    ) : null,
     <ProviderUsageAccess
       key="usage-access"
       instance={instance}
@@ -522,5 +542,47 @@ function ProviderDetail(props: {
         {sections}
       </ProviderPage>
     </>
+  );
+}
+
+const POOL_SIGN_IN: ProviderSignInCommands = {
+  state: agentPoolEnvironment.authState,
+  start: agentPoolEnvironment.startAuth,
+  respond: agentPoolEnvironment.respondAuth,
+  complete: agentPoolEnvironment.completeAuth,
+  cancel: agentPoolEnvironment.cancelAuth,
+  signOut: agentPoolEnvironment.signOut,
+};
+
+function PoolSignIn(props: {
+  readonly environmentId: EnvironmentId;
+  readonly environmentLabel: string;
+  readonly provider: ServerProvider;
+}) {
+  const m = useMessages();
+  const { data: pool } = usePoolEnvironment(props.environmentId);
+  const canSignIn = useAtomValue(
+    agentPoolEnvironment.startAuth.permissionAtom(props.environmentId),
+  );
+  const agent = pool?.shareableAgents.find(
+    (entry) => entry.instanceId === props.provider.instanceId,
+  );
+  const account = agent === undefined ? null : poolSignInProvider(props.provider, agent.blockedBy);
+  if (!canSignIn || account === null || pool?.poolId == null) return null;
+  const name = resolveProviderInstanceDisplayName(props.provider);
+  return (
+    <ProviderAccount
+      environmentId={props.environmentId}
+      environmentLabel={props.environmentLabel}
+      provider={account}
+      commands={POOL_SIGN_IN}
+      title={m(msg`Pool sign-in for ${{ agent: name }}`)}
+      signOutQuestion={m(
+        msg`Sign ${{ agent: name }} out of the pool on ${{ machine: props.environmentLabel }}? Threads on other machines stop using it. Your own sign-in stays.`,
+      )}
+      signOutWhenUnknown
+      signedOutText={m(msg("Not signed in for the pool yet."))}
+      always
+    />
   );
 }

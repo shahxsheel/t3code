@@ -329,6 +329,15 @@ describe("buildProjectGroups", () => {
     expect(opensOn(checked)).toBe("remote");
     expect(opensOn({ ...checked, models: [model] })).toBe("remote");
     expect(opensOn({ ...checked, models: [model], modelsRetained: true })).toBe("local");
+    // A shared agent is there to pick, so the thread stays with its project.
+    const hostedOn = {
+      environmentId: EnvironmentId.make("other"),
+      instanceId: provider.instanceId,
+      driver: provider.driver,
+      label: "Other",
+      online: true,
+    };
+    expect(opensOn({ ...provider, hostedOn })).toBe("local");
   });
 
   it("groups UNC checkouts against git's forward-slash UNC repository root", () => {

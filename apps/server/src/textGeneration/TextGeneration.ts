@@ -166,10 +166,26 @@ export const make = Effect.gen(function* () {
           "No text generation provider is available. Enable a provider that can generate text in Settings → Providers.",
       });
     }
+    // Still tried, as the snapshot can be stale, but its failure speaks of a program nobody set up.
+    const missing =
+      selected?.status === "error" &&
+      !selected.installed &&
+      selection.instanceId === selected.instanceId;
     return yield* installationGate.execute(
       selection.instanceId,
       resolveInstance(registry, operation, selection.instanceId).pipe(
         Effect.flatMap((service) => invoke(service, selection)),
+        Effect.mapError((error) =>
+          missing
+            ? new TextGenerationError({
+                operation,
+                detail: snapshots.some((provider) => provider.hostedOn !== undefined)
+                  ? "No agent on this machine can write titles or messages, and agents on other machines don't. Set one up in Settings → Providers."
+                  : "No agent on this machine can write titles or messages. Set one up in Settings → Providers.",
+                cause: error,
+              })
+            : error,
+        ),
       ),
     );
   });

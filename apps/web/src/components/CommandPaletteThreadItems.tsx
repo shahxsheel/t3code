@@ -50,7 +50,12 @@ import { threadOpens } from "~/state/threadOpens";
 
 type PaletteProviderEntry = Pick<
   ProviderInstanceEntry,
-  "driverKind" | "displayName" | "acpRegistryAgentId" | "acpRegistryIconUrl"
+  | "driverKind"
+  | "brandDriverKind"
+  | "machineLabel"
+  | "displayName"
+  | "acpRegistryAgentId"
+  | "acpRegistryIconUrl"
 >;
 
 function sameProviderEntries(
@@ -63,6 +68,8 @@ function sameProviderEntries(
     if (
       other === undefined ||
       other.driverKind !== entry.driverKind ||
+      other.brandDriverKind !== entry.brandDriverKind ||
+      other.machineLabel !== entry.machineLabel ||
       other.displayName !== entry.displayName ||
       other.acpRegistryAgentId !== entry.acpRegistryAgentId ||
       other.acpRegistryIconUrl !== entry.acpRegistryIconUrl
@@ -90,6 +97,8 @@ const providerEntryByEnvironmentAndInstanceIdAtom = Atom.make((get) => {
       : derived) {
       entries.set(`${environmentId}:${entry.instanceId}`, {
         driverKind: entry.driverKind,
+        brandDriverKind: entry.brandDriverKind,
+        machineLabel: entry.machineLabel,
         displayName: entry.displayName,
         acpRegistryAgentId: entry.acpRegistryAgentId,
         acpRegistryIconUrl: entry.acpRegistryIconUrl,
@@ -201,10 +210,11 @@ function useThreadActionItems(input: {
             isCurrent={
               thread.id === activeThread?.id && thread.environmentId === activeThread.environmentId
             }
-            driverKind={providerEntry?.driverKind ?? null}
+            driverKind={providerEntry?.brandDriverKind ?? providerEntry?.driverKind ?? null}
             providerDisplayName={
               thread.runtime?.providerName ?? providerEntry?.displayName ?? modelInstanceId
             }
+            providerMachineLabel={providerEntry?.machineLabel}
             acpRegistryAgentId={providerEntry?.acpRegistryAgentId}
             acpRegistryIconUrl={providerEntry?.acpRegistryIconUrl}
           />

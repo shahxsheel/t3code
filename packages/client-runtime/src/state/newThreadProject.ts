@@ -12,6 +12,7 @@ import {
   type ProjectGroupingSettings,
 } from "./projectGrouping.ts";
 import { isProviderSnapshotPickerReady } from "./providerInstanceDisplay.ts";
+import { isOnThisMachine } from "../agentPool.ts";
 
 type ProviderSettings = Pick<
   ServerConfig["settings"],
@@ -27,7 +28,8 @@ const isAwaitingFirstCheck = ({ installed, status, version }: ServerProvider) =>
 
 /**
  * Whether the project's machine has a provider that can start a thread. Null while that is
- * unknown: the machine is not connected, or a provider's first check is still pending.
+ * unknown: the machine is not connected, or a provider's first check is still pending. Also null
+ * where only a shared agent is listed: the user can pick it there, but it is never picked for them.
  */
 export function projectHasReadyProvider(
   connected: boolean,
@@ -42,18 +44,22 @@ export function projectHasReadyProvider(
 ): boolean | null {
   if (!connected || config === undefined) return null;
   const { managedPolicy, providers, settings } = config;
-  const usable = providers.filter(
+  const enabled = providers.filter(
     (provider) =>
       (!isProviderDriverKind(provider.driver) ||
         isManagedDriverAllowed(managedPolicy, provider.driver)) &&
       (settings
         ? resolveReportedProviderEnabled(settings, projectId, provider)
         : provider.enabled) &&
-      provider.availability !== "unavailable" &&
-      provider.auth.status !== "unauthenticated",
+      provider.availability !== "unavailable",
+  );
+  const usable = enabled.filter(
+    (provider) => isOnThisMachine(provider) && provider.auth.status !== "unauthenticated",
   );
   if (usable.some(isProviderSnapshotPickerReady)) return true;
-  return usable.some(isAwaitingFirstCheck) ? null : false;
+  if (usable.some(isAwaitingFirstCheck)) return null;
+  // `enabled` already says which are on for this project.
+  return enabled.some((provider) => !isOnThisMachine(provider)) ? null : false;
 }
 
 /**

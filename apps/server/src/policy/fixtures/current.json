@@ -159,6 +159,7 @@
     "worktreeLayoutCommands": false,
     "linkedEnvironments": false,
     "mcpGateway": false,
+    "agentPool": false,
     "providers": {
       "allowedDrivers": [
         "codex",
@@ -171,7 +172,8 @@
         "pi",
         "muse",
         "githubCopilot",
-        "acpRegistry"
+        "acpRegistry",
+        "agentPool"
       ],
       "instances": {
         "claudeAgent": {

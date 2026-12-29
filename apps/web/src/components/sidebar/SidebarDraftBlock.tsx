@@ -12,6 +12,7 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
+import { isInstanceInAgentSpace, type AgentSpace } from "@t3tools/client-runtime/state/agent-space";
 import { useShallow } from "zustand/react/shallow";
 import { composerDraftPreview } from "~/lib/terminalContext";
 import { cn } from "~/lib/utils";
@@ -298,6 +299,7 @@ export function useSidebarDrafts(
   routeDraftId: string | null,
   terminalLabels: ReadonlyMap<string, string>,
   excludedEnvironmentIds?: ReadonlySet<string>,
+  space: AgentSpace = "both",
 ): { draftIds: readonly DraftId[]; routeDraftComposer: ComposerThreadDraftState | null } {
   const [frozenRoute, setFrozenRoute] = useState<{
     routeDraftId: string | null;
@@ -318,6 +320,15 @@ export function useSidebarDrafts(
         if (
           scopedProjectKeys !== null &&
           !scopedProjectKeys.has(`${session.environmentId}:${session.projectId}`)
+        ) {
+          continue;
+        }
+        // A draft without a picked agent starts in whichever space is shown.
+        const composer = store.draftsByThreadKey[draftKey];
+        if (
+          composer?.modelSelectionExplicit === true &&
+          composer.activeProvider != null &&
+          !isInstanceInAgentSpace(composer.activeProvider, space)
         ) {
           continue;
         }

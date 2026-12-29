@@ -3198,6 +3198,7 @@ export function threadRowItemNode(
             displayName={agents.instance.displayName}
             accentColor={agents.instance.accentColor}
             showBadge={agents.instance.showBadge}
+            badgeText={agents.instance.initials}
             surfaceColor={tone.providerSurfaceColor}
           />
           {agents.nameLabel ? (

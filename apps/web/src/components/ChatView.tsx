@@ -1,3 +1,10 @@
+import { withMachineLabel } from "@t3tools/client-runtime/agent-pool";
+import {
+  POOL_CONTINUE_MESSAGE,
+  poolContinueOffer,
+  runsOnAnotherMachine,
+} from "@t3tools/client-runtime/agent-pool";
+import { usePoolIgnoredFilesGate } from "./settings/pool/PoolIgnoredFiles";
 import {
   composerRequiresModifier,
   composerShortcutEmpty,
@@ -298,6 +305,7 @@ import {
 import { useDeadlinePassed, useNowAfter, useNowAfterDeadlines } from "../hooks/useDeadline";
 import { usePanelAnimationSettings, usePanelPresence } from "../panelAnimations";
 import { useNewThreadHandler } from "../hooks/useHandleNewThread";
+import { useNewThreadAgentSpace } from "../state/agentSpace";
 import { useWorktreeRepositoryChoices } from "../hooks/useWorktreeRepositoryChoices";
 import { useRememberedWorktreeRepositories } from "../worktreeRepositoryChoiceStore";
 import { useActiveCopyReferenceReader } from "../hooks/useActiveCopyReferenceTarget";
@@ -483,7 +491,11 @@ import { ChatRightPanel } from "./chat/ChatRightPanel";
 import type { RightPanelTabsHandle } from "./RightPanelTabs";
 import { pastedSecretReferenceFiles } from "@t3tools/client-runtime/secret-request";
 import { useDraftEnvironmentRouting } from "./chat/useDraftEnvironmentRouting";
-import { branchMismatchBannerItem, extensionStatusBannerItem } from "./chat/ThreadActivityBanners";
+import {
+  branchMismatchBannerItem,
+  extensionStatusBannerItem,
+  poolContinueBannerItem,
+} from "./chat/ThreadActivityBanners";
 import { ThreadNow, ThreadSyncStatus } from "./chat/ThreadNow";
 import { threadRuntimeIsActive, type ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import { resolveUnstartedThreadModelSelection } from "@t3tools/client-runtime/state/unstarted-thread-model";
@@ -1285,11 +1297,6 @@ export default function ChatView(props: ChatViewProps) {
     recovery: activeThreadShell?.limitRecovery,
     snoozedUntil: activeThreadShell?.snoozedUntil,
   });
-  const timelineThreadError =
-    limitRecoveryRun !== null && visibleThreadError === serverRuntime?.lastError
-      ? null
-      : visibleThreadError;
-
   const [timelineAnchor, setTimelineAnchor] = useState<{
     readonly threadKey: string | null;
     readonly messageId: MessageId | null;
@@ -1667,13 +1674,19 @@ export default function ChatView(props: ChatViewProps) {
     activeProject?.id ?? null,
   );
   const activeThreadModelInstanceId = activeThread?.modelSelection.instanceId;
+  const newThreadSpace = useNewThreadAgentSpace(
+    environmentId,
+    !threadHasStarted(activeThread) && !composerModelSelectionExplicit,
+  );
   const { selectedProviderEntry, requestedDriverKind } = resolveComposerProviderSelection({
     entries: providerInstanceEntries,
+    space: newThreadSpace.space,
     candidateInstanceIds: [
       selectedProviderByThreadId,
       activeRuntime?.providerInstanceId,
       activeThreadModelInstanceId,
       activeProjectDefaultModelSelection?.instanceId,
+      ...newThreadSpace.candidateInstanceIds,
     ],
     lockedProvider,
     lockedInstanceId: activeRuntime?.providerInstanceId ?? activeThreadModelInstanceId,
@@ -1681,6 +1694,22 @@ export default function ChatView(props: ChatViewProps) {
   const selectedProvider = selectedProviderEntry?.driverKind ?? requestedDriverKind;
   const activeProviderInstanceId = selectedProviderEntry?.instanceId ?? null;
   const activeProviderStatus = selectedProviderEntry?.snapshot ?? null;
+  const poolFiles = usePoolIgnoredFilesGate({
+    environmentId,
+    projectId: activeThread?.projectId,
+    providers: providerStatuses,
+    instanceIds:
+      multipleModelSelections?.map((selection) => selection.instanceId) ??
+      (activeProviderInstanceId === null ? [] : [activeProviderInstanceId]),
+    thread:
+      isServerThread && activeThread
+        ? {
+            id: activeThread.id,
+            worktreePath: activeThread.worktreePath,
+            ranOn: activeRuntime?.providerInstanceId,
+          }
+        : undefined,
+  });
   const activeUsageModel =
     [
       composerModelSelectionApplies ? composerSelectedModelSelection : null,
@@ -2131,12 +2160,23 @@ export default function ChatView(props: ChatViewProps) {
     activeProviderStatus,
   );
   const providerStatusDismissed = useProviderStatusBannerDismissed(providerStatusDismissalKey);
-  const visibleProviderStatus = shouldShowProviderStatusBanner(
-    activeProviderStatus,
-    providerStatusDismissed,
-  )
-    ? activeProviderStatus
-    : null;
+  const machineOffline = activeProviderStatus?.hostedOn?.online === false;
+  // A message on its way is already newer than the stopped turn.
+  const poolContinue =
+    optimisticUserMessages.length > 0
+      ? null
+      : poolContinueOffer(activeThreadShell, serverProjection?.runs, providerStatuses);
+  // The recovery banners above the composer already explain these errors.
+  const timelineThreadError =
+    (limitRecoveryRun !== null || poolContinue !== null) &&
+    visibleThreadError === serverRuntime?.lastError
+      ? null
+      : visibleThreadError;
+  const visibleProviderStatus =
+    !(machineOffline && (isWorking || poolContinue !== null)) &&
+    shouldShowProviderStatusBanner(activeProviderStatus, providerStatusDismissed)
+      ? activeProviderStatus
+      : null;
   const hasTimelineTopBanner = Boolean(timelineThreadError) || visibleProviderStatus !== null;
   const activeProjectCwd = activeProject?.workspaceRoot ?? null;
   const activeThreadWorktreePath = activeThread?.worktreePath ?? null;
@@ -2172,9 +2212,12 @@ export default function ChatView(props: ChatViewProps) {
   const providerSubagentCatalogModel = providerSubagentModels.find(
     (model) => model.slug === providerSubagentModelSlug,
   );
-  const providerSubagentModelLabel = providerSubagentCatalogModel
-    ? getTriggerDisplayModelName(providerSubagentCatalogModel, selectedProviderEntry?.driverKind)
-    : formatModelSlugName(activeThread?.modelSelection.model ?? "");
+  const providerSubagentModelLabel = withMachineLabel(
+    providerSubagentCatalogModel
+      ? getTriggerDisplayModelName(providerSubagentCatalogModel, selectedProviderEntry?.driverKind)
+      : formatModelSlugName(activeThread?.modelSelection.model ?? ""),
+    selectedProviderEntry?.snapshot,
+  );
   const providerSubagentEffortLabel =
     activeThread === undefined
       ? null
@@ -3288,6 +3331,33 @@ export default function ChatView(props: ChatViewProps) {
     );
     const extensionStatusItems = extensionStatusBanner === null ? [] : [extensionStatusBanner];
     const usageLimitsItems = usageLimitsBanner === null ? [] : [usageLimitsBanner];
+    const poolFilesItems = poolFiles.bannerItem === null ? [] : [poolFiles.bannerItem];
+    const poolContinueItems =
+      poolContinue === null
+        ? []
+        : [
+            poolContinueBannerItem(
+              {
+                offer: poolContinue,
+                blockedReason: poolFiles.sendBlockReason,
+                disabled:
+                  !canOperateThread ||
+                  !clientSettingsHydrated ||
+                  activeEnvironmentUnavailable ||
+                  missingWorkspace !== null ||
+                  isSendBusy ||
+                  isRevertingCheckpoint,
+                onContinue: () =>
+                  void sendStandaloneCommand(
+                    POOL_CONTINUE_MESSAGE,
+                    gt`Failed to continue the turn.`,
+                    // Continuing must not take the thread out of Plan mode.
+                    activeThreadShell?.interactionMode,
+                  ),
+              },
+              messages,
+            ),
+          ];
     const projectCloneItems = projectCloneBannerItem === null ? [] : [projectCloneBannerItem];
     // An approval's feedback goes to that approval; the armed session waits for the next message.
     const freshSessionItems =
@@ -3309,6 +3379,8 @@ export default function ChatView(props: ChatViewProps) {
         ...fallbackItems,
         ...limitRecoveryItems,
         ...extensionStatusItems,
+        ...poolContinueItems,
+        ...poolFilesItems,
         ...usageLimitsItems,
         ...projectCloneItems,
         ...freshSessionItems,
@@ -3323,6 +3395,8 @@ export default function ChatView(props: ChatViewProps) {
       ...fallbackItems,
       ...limitRecoveryItems,
       ...extensionStatusItems,
+      ...poolContinueItems,
+      ...poolFilesItems,
       ...usageLimitsItems,
       ...projectCloneItems,
       ...freshSessionItems,
@@ -3542,10 +3616,14 @@ export default function ChatView(props: ChatViewProps) {
     serverConfig?.environment.capabilities.sideChats === true;
   const sideChat = useSideChat({
     threadRef: sideChatsOffered && isServerThread ? activeThreadRef : null,
-    readSettings: () => ({
-      runtimeMode,
-      modelSelection: composerRef.current?.getSendContext().selectedModelSelection,
-    }),
+    readSettings: () => {
+      const context = composerRef.current?.getSendContext();
+      return {
+        runtimeMode,
+        // A gone pick has another model standing in; the side chat keeps the thread's instead.
+        modelSelection: context?.poolPickBlocked ? undefined : context?.selectedModelSelection,
+      };
+    },
     onError: (message) => {
       if (activeThread) setThreadError(activeThread.id, message);
     },
@@ -3553,27 +3631,36 @@ export default function ChatView(props: ChatViewProps) {
   // An embedded thread's commands run in its host's terminal, which is the host's checkout.
   const runsOutsideHostCheckout =
     embedded && (activeThread?.worktreePath ?? null) !== panelHostWorktreePath;
+  // The server can't copy a conversation that lives on another machine.
+  const threadRunsElsewhere = runsOnAnotherMachine(
+    providerStatuses,
+    [activeRuntime?.providerInstanceId ?? activeThreadModelInstanceId].filter(
+      (instanceId) => instanceId != null,
+    ),
+  );
   // Main-thread surfaces show this reason; `/side` sent anyway gets it as a toast.
   const sideChatDisabledReason =
     activeThread?.lineage.sideChat === true
       ? gt`Side chats cannot start side chats.`
       : isSubagentThread
         ? gt`Subagent threads cannot start side chats.`
-        : serverConfig === null
-          ? gt`Side chats are not ready yet. Try again in a moment.`
-          : serverConfig.environment.capabilities.sideChats !== true
-            ? gt`Update this environment's T3 Code server to use side chats.`
-            : poppedOut
-              ? gt`Return to the main window to start a side chat.`
-              : sideChatsOffered && !isServerThread
-                ? gt`Side chats start after the first message.`
-                : sideChat.available &&
-                    orchestrationV2WorktreePending(
-                      activeThread?.worktreePath ?? null,
-                      serverProjection?.runs ?? [],
-                    )
-                  ? gt`Available once the thread's worktree is set up.`
-                  : null;
+        : threadRunsElsewhere
+          ? gt`Side chats aren't available with agents on other machines yet.`
+          : serverConfig === null
+            ? gt`Side chats are not ready yet. Try again in a moment.`
+            : serverConfig.environment.capabilities.sideChats !== true
+              ? gt`Update this environment's T3 Code server to use side chats.`
+              : poppedOut
+                ? gt`Return to the main window to start a side chat.`
+                : sideChatsOffered && !isServerThread
+                  ? gt`Side chats start after the first message.`
+                  : sideChat.available &&
+                      orchestrationV2WorktreePending(
+                        activeThread?.worktreePath ?? null,
+                        serverProjection?.runs ?? [],
+                      )
+                    ? gt`Available once the thread's worktree is set up.`
+                    : null;
   const openSideChatStable = useStableCallback(() => void sideChat.open());
   // The citation goes to the side chat's own draft, unsent; this thread's draft stays as it is.
   const askInSideChatStable = useStableCallback((citation: AssistantCitation) =>
@@ -3601,7 +3688,7 @@ export default function ChatView(props: ChatViewProps) {
       composerDraftTarget,
       setThreadError,
     });
-  const canForkInView = !embedded || sideThreadKind === "side-chat";
+  const canForkInView = (!embedded || sideThreadKind === "side-chat") && !threadRunsElsewhere;
   const forkEnabled = Boolean(
     activeThread &&
     canRunThreadCommand &&
@@ -4605,6 +4692,7 @@ export default function ChatView(props: ChatViewProps) {
                                     : ((missingWorkspace && !queuedRunEdit.isEditing
                                         ? gt`Workspace folder missing`
                                         : null) ??
+                                      poolFiles.sendBlockReason ??
                                       threadHandoffSendBlockReason(activeThreadShell, messages) ??
                                       (isEnvironmentChanging
                                         ? gt`Preparing machine`
@@ -5043,6 +5131,7 @@ export default function ChatView(props: ChatViewProps) {
         onConfirm={onConfirmRevertStable}
       />
       {embedded ? null : <LinkPullRequestDialogHost />}
+      {poolFiles.dialog}
       {/* A side chat's files open over its parent. A workflow step's thread has no parent chat. */}
       {!activeThreadRef ||
       (parentPanel && scopedThreadKey(parentPanel.hostRef) !== activeThreadKey) ? null : (

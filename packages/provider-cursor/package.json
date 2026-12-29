@@ -7,13 +7,17 @@
     "./settings": "./src/settings.ts",
     "./server": "./src/server.ts",
     "./testing": "./src/testing.ts",
+    "./server/status": "./src/server/status.ts",
+    "./server/CursorSdkCatalog": "./src/server/CursorSdkCatalog.ts",
     "./server/CursorAgentSdk": "./src/server/CursorAgentSdk.ts",
     "./server/CursorAgentSdkProcessRunner": "./src/server/CursorAgentSdkProcessRunner.ts",
     "./server/worker": "./src/server/CursorAgentSdkWorker.ts",
     "./server/accountUsage": "./src/server/accountUsage.ts",
     "./server/CursorAccountReader": "./src/server/CursorAccountReader.ts",
     "./server/CursorUsageAccounts": "./src/server/CursorUsageAccounts.ts",
-    "./server/CursorSdk": "./src/server/CursorSdk.ts"
+    "./server/CursorSdk": "./src/server/CursorSdk.ts",
+    "./server/sdk": "./src/server/sdk.ts",
+    "./server/adapter": "./src/server/adapter.ts"
   },
   "dependencies": {
     "@cursor/sdk": "1.7.0",

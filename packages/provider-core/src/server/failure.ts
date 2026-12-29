@@ -191,10 +191,29 @@ function curatedCauseMessages(cause: unknown): {
         case "CodexGoalObjectiveTooLongError":
         case "CodexAppServerUnresponsiveError":
         case "CodexAppServerRetiredError":
+        case "PoolCallError":
+        case "PoolHostUnreachableError":
+        case "PoolNotJoinedError":
+        case "PoolVersionMismatchError":
+        case "ProjectSyncError":
         case "ProviderSetupError":
         case "ProviderAdapterThreadInUseError":
         case "ProviderCompactionUnsupportedError":
           return { known: stringField(cause, "message"), category: categoryMessage() };
+        // Only an agent of another machine that is gone has a detail: why it can't be used.
+        case "ProviderAdapterRegistryLookupError": {
+          const detail = stringField(cause, "detail");
+          if (detail === undefined) break;
+          return { known: detail, category: categoryMessage() };
+        }
+        case "PoolSessionEndedError": {
+          const code = stringField(cause, "code");
+          return {
+            known: stringField(cause, "message"),
+            category: categoryMessage(),
+            ...(code === undefined ? {} : { code }),
+          };
+        }
         case "CodexAppServerRequestError": {
           // Only Codex's fixed-shape goal validation and managed-requirements
           // text is actionable and safe to show; other request error text stays hidden.
@@ -341,7 +360,7 @@ export function knownProviderFailureMessage(cause: unknown): string | undefined 
 
 function stringField(
   value: unknown,
-  key: "message" | "errorMessage" | "code" | "details" | "resetAt",
+  key: "message" | "errorMessage" | "code" | "detail" | "details" | "resetAt",
 ): string | undefined {
   if (typeof value !== "object" || value === null) return undefined;
   try {

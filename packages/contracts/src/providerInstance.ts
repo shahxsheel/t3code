@@ -1,7 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
-import { TrimmedNonEmptyString } from "./baseSchemas.ts";
+import { EnvironmentId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { SecretReference } from "./secretReference.ts";
 
 const PROVIDER_SLUG_MAX_CHARS = 64;
@@ -86,6 +86,31 @@ export const ProviderInstanceConfig = Schema.Struct({
   config: Schema.optionalKey(Schema.Unknown),
 });
 export type ProviderInstanceConfig = typeof ProviderInstanceConfig.Type;
+
+/**
+ * The driver of an agent that runs on another machine of the agent pool. Together with keeping
+ * `hostedOn` in `config` it is why no app or server that predates the pool can turn a remote agent
+ * into a local one: they keep both as they are, and an entry that lost its `config` doesn't start.
+ */
+export const AGENT_POOL_DRIVER = ProviderDriverKind.make("agentPool");
+
+/** How pool membership names its instances, so one that is gone can still be recognized. */
+export const pooledInstanceId = (hash: string) =>
+  ProviderInstanceId.make(`pool-${hash.slice(0, 20)}`);
+export const isPooledInstanceId = (instanceId: ProviderInstanceId) =>
+  /^pool-[0-9a-f]{20}$/u.test(instanceId);
+
+/** The machine a pooled agent is signed in on, and which of that machine's instances it is. */
+export const ProviderInstanceHostedOn = Schema.Struct({
+  environmentId: EnvironmentId,
+  instanceId: ProviderInstanceId,
+  driver: ProviderDriverKind,
+});
+export type ProviderInstanceHostedOn = typeof ProviderInstanceHostedOn.Type;
+
+/** The `config` of an `AGENT_POOL_DRIVER` instance. */
+export const AgentPoolInstanceConfig = Schema.Struct({ hostedOn: ProviderInstanceHostedOn });
+export type AgentPoolInstanceConfig = typeof AgentPoolInstanceConfig.Type;
 
 /** The user's answer recorded on an instance; a default instance with no entry gets one. */
 export const withProviderUsageAccess = (

@@ -111,6 +111,7 @@ export const startMachine = (
           Layer.succeed(DirectEndpoints.DirectEndpoints, {
             resolve: () => Effect.sync(ownEndpoints),
             resolveAvailable: () => Effect.sync(ownEndpoints),
+            subscribeChanges: Effect.succeed(Stream.empty),
           }),
           // T3 Connect as it is on a machine that isn't linked.
           Layer.succeed(ManagedEndpointRuntime.CloudManagedEndpointRuntime, {
